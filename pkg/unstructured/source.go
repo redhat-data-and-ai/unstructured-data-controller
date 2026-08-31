@@ -49,6 +49,7 @@ type DataSource interface {
 type S3BucketSource struct {
 	S3Client  *s3.Client
 	Bucket    string
+	Region    string
 	Prefix    string
 	OutputDir string
 }
@@ -77,8 +78,11 @@ func (s *S3BucketSource) SyncFilesToFilestore(ctx context.Context, fs *filestore
 			continue
 		}
 		file := RawFileMetadata{
-			FilePath: s.filestorePath(*object.Key),
-			UID:      *object.ETag,
+			FilePath:   s.filestorePath(*object.Key),
+			UID:        *object.ETag,
+			FileName:   path.Base(*object.Key),
+			FileURL:    fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", s.Bucket, s.Region, *object.Key),
+			SourceType: "s3",
 		}
 		logger.Info("storing file", "file", file.FilePath)
 		sourceFileMap[file.FilePath] = true
