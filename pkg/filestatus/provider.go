@@ -29,21 +29,41 @@ const (
 	StatusQuerierTypeSnowflake StatusQuerierType = "snowflake"
 )
 
+// StageMV locates one stage's per-file records. Names are as the pipeline
+// declares them; each querier applies its own identifier rules.
 type StageMV struct {
-	Name  string
-	Table string
+	Name     string
+	Type     string
+	Database string
+	Schema   string
+	Table    string
 }
 
 type QueryConfig struct {
-	Database     string
-	Schema       string
 	ProviderType StatusQuerierType
-	Stages       []StageMV
+	// Source is the SourceCrawler stage, whose table lists every file in the
+	// pipeline. The other stages are reported against it.
+	Source StageMV
+	// Stages are the other stages that record file status, in pipeline order.
+	Stages []StageMV
 }
 
+// StageState is how far a file got in one stage.
+type StageState string
+
+const (
+	StageSucceeded StageState = "succeeded"
+	StageFailed    StageState = "failed"
+	// StageNotReached means the stage has no record of the file, because the
+	// file has not got that far or never will.
+	StageNotReached StageState = "not_reached"
+)
+
 type StageStatus struct {
-	Name  string `json:"name"`
-	Error string `json:"error"`
+	Name   string     `json:"name"`
+	Type   string     `json:"type"`
+	Status StageState `json:"status"`
+	Error  string     `json:"error"`
 }
 
 type FileStatus struct {
@@ -79,5 +99,5 @@ type FileListResult struct {
 
 type StatusQuerier interface {
 	GetFileProcessingStatus(ctx context.Context, qc QueryConfig, params FileStatusParams) (*FileStatusResult, error)
-	ListPipelineFiles(ctx context.Context, database, schema, table string, limit int) ([]FileListResult, error)
+	ListPipelineFiles(ctx context.Context, stage StageMV, limit int) ([]FileListResult, error)
 }
