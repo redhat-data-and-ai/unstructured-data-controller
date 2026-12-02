@@ -364,6 +364,28 @@ func TestFolderIDFromURL(t *testing.T) {
 	}
 }
 
+// A folder ID ends up inside a Drive query and in filestore paths, so one
+// carrying anything but Drive's ID characters must be refused up front.
+func TestFolderIDFromURLRejectsInvalidIDs(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+	}{
+		{"an empty value", ""},
+		{"a bare id that would break out of the query term", "abc' or name contains 'x"},
+		{"a folder segment with an encoded apostrophe", "https://drive.google.com/drive/folders/abc%27x"},
+		{"a bare id with a dot", "abc.def"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := FolderIDFromURL(tt.in)
+			if !errors.Is(err, ErrInvalidID) {
+				t.Fatalf("FolderIDFromURL(%q) = %q, %v; want ErrInvalidID", tt.in, got, err)
+			}
+		})
+	}
+}
+
 func TestBuildSearchQueryScopesToFolders(t *testing.T) {
 	query, _ := BuildSearchQuery("report", []string{"root", "sub"})
 

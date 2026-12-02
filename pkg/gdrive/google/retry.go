@@ -29,7 +29,7 @@ import (
 )
 
 // withRetry retries the operation with exponential backoff on
-// retryable errors (429, 5xx). It respects the Retry-After header.
+// retryable errors (rate limits and 5xx). It respects the Retry-After header.
 func withRetry(
 	ctx context.Context,
 	maxRetries int,
@@ -81,13 +81,14 @@ func withRetry(
 	)
 }
 
-// isRetryable returns true for HTTP 429 and 5xx errors.
+// isRetryable returns true for rate limits (429, or a 403 with a rate-limit
+// reason) and 5xx errors.
 func isRetryable(err error) bool {
 	var apiErr *googleapi.Error
 	if !errors.As(err, &apiErr) {
 		return false
 	}
-	if apiErr.Code == 429 {
+	if isRateLimited(apiErr) {
 		return true
 	}
 	return apiErr.Code >= 500 && apiErr.Code < 600
@@ -96,7 +97,7 @@ func isRetryable(err error) bool {
 // retryDelay computes the backoff, respecting Retry-After if present.
 func retryDelay(err error, attempt int) time.Duration {
 	var apiErr *googleapi.Error
-	if errors.As(err, &apiErr) && apiErr.Code == 429 {
+	if errors.As(err, &apiErr) && isRateLimited(apiErr) {
 		if ra := apiErr.Header.Get("Retry-After"); ra != "" {
 			if secs, e := strconv.Atoi(ra); e == nil {
 				return time.Duration(secs) * time.Second

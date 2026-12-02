@@ -22,16 +22,41 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 
 	drive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/googleapi"
 )
 
+// ErrInvalidID means a Drive ID contains characters Drive never issues.
+var ErrInvalidID = errors.New("invalid Google Drive ID")
+
+// idPattern matches the characters Drive uses in file and folder IDs.
+var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// ValidID reports whether id is safe to use as a Drive ID in a query term or
+// as a filestore path segment.
+func ValidID(id string) bool {
+	return idPattern.MatchString(id)
+}
+
 // FolderIDFromURL parses a Google Drive folder URL and returns the folder ID.
 // Accepts "https://drive.google.com/drive/folders/<id>" with optional user
-// segment and query params, or a bare folder ID.
+// segment and query params, or a bare folder ID. Returns ErrInvalidID for an
+// ID with characters Drive does not use.
 func FolderIDFromURL(rawURL string) (string, error) {
+	folderID, err := parseFolderID(rawURL)
+	if err != nil {
+		return "", err
+	}
+	if !ValidID(folderID) {
+		return "", fmt.Errorf("%w: %q", ErrInvalidID, folderID)
+	}
+	return folderID, nil
+}
+
+func parseFolderID(rawURL string) (string, error) {
 	if !strings.Contains(rawURL, "/") {
 		return rawURL, nil
 	}
