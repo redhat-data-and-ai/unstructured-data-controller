@@ -44,9 +44,6 @@ type GoogleClient interface {
 	GetFileMetadata(
 		ctx context.Context, fileID string, maxRetries int,
 	) (*drive.File, error)
-	IsFolderAccessible(
-		ctx context.Context, folderID string,
-	) bool
 	DownloadFile(
 		ctx context.Context, fileID string, maxRetries int,
 	) (io.ReadCloser, error)
