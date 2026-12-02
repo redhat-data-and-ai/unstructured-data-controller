@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -34,14 +33,14 @@ type getPipelineProcessingStatusArgs struct {
 	PipelineName string `json:"pipeline_name" jsonschema:"Name of the UnstructuredDataPipeline. If not known, call list_unstructured_data_pipelines_for_user first."`
 	FileID       string `json:"file_id,omitempty" jsonschema:"Optional file ID to look up. Mutually exclusive with file_name."`
 	FileName     string `json:"file_name,omitempty" jsonschema:"Optional file name for fuzzy search (LIKE). Mutually exclusive with file_id."`
-	Status       string `json:"status,omitempty" jsonschema:"Optional filter. Set to 'failed' to show only files with at least one stage error."`
+	Status       string `json:"status,omitempty" jsonschema:"Optional filter. Set to 'failed' to return only files with at least one stage error. total_files and failed_files still count every matching file."`
 	Limit        int    `json:"limit,omitempty" jsonschema:"Max number of files to return. Defaults to 300 if not specified."`
 }
 
 func RegisterGetPipelineProcessingStatus(s *mcp.Server, k8sClient *k8sclient.Client, newQuerier func(filestatus.StatusQuerierType) (filestatus.StatusQuerier, error)) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "get_pipeline_processing_status",
-		Description: `Get file processing status across all configured pipeline stages for a given pipeline. Returns the error (if any) at each stage for each file, along with total and failed file counts.`,
+		Description: `Get file processing status across all configured pipeline stages for a given pipeline. For each file, returns every stage's name, type, status and error, along with total and failed file counts. Status is succeeded, failed, or not_reached when the stage has no record of the file: it has not got that far yet, or an earlier stage failed.`,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args getPipelineProcessingStatusArgs) (*mcp.CallToolResult, any, error) {
 		username := ""
 		if tokenInfo, ok := auth.TokenInfoFromContext(ctx); ok {
@@ -92,16 +91,13 @@ func RegisterGetPipelineProcessingStatus(s *mcp.Server, k8sClient *k8sclient.Cli
 			}, nil, nil
 		}
 
-		database := strings.ToUpper(strings.ReplaceAll(qc.Database, "-", "_"))
-		schema := strings.ToUpper(qc.Schema)
-
 		limit := args.Limit
 		if limit <= 0 {
 			limit = filestatus.MCPDefaultLimit
 		}
 
 		log.Info("querying file processing status",
-			"database", database, "schema", schema,
+			"provider", qc.ProviderType, "source_stage", qc.Source.Name, "other_stages", len(qc.Stages),
 			"file_id", args.FileID, "file_name", args.FileName, "status", args.Status, "limit", limit)
 
 		querier, err := newQuerier(qc.ProviderType)
@@ -113,12 +109,7 @@ func RegisterGetPipelineProcessingStatus(s *mcp.Server, k8sClient *k8sclient.Cli
 			}, nil, nil
 		}
 
-		result, err := querier.GetFileProcessingStatus(ctx,
-			filestatus.QueryConfig{
-				Database: database,
-				Schema:   schema,
-				Stages:   qc.Stages,
-			},
+		result, err := querier.GetFileProcessingStatus(ctx, *qc,
 			filestatus.FileStatusParams{
 				FileID:   args.FileID,
 				FileName: args.FileName,

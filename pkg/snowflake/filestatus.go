@@ -46,10 +46,10 @@ func (*SnowflakeQuerier) GetFileProcessingStatus(
 	}
 	offset := (params.Page - 1) * params.PageSize
 
-	stages := qc.Stages
-	if len(stages) == 0 {
-		return nil, errors.New("no stages configured")
+	if qc.Source.Table == "" {
+		return nil, errors.New("no source stage configured")
 	}
+	stages := statusStages(qc)
 
 	query, args := buildFileStatusQuery(qc, params, offset)
 
@@ -59,43 +59,44 @@ func (*SnowflakeQuerier) GetFileProcessingStatus(
 	return queryWithFunc(ctx, oauthToken, query, scanner, args...)
 }
 
-func buildFileStatusQuery(qc filestatus.QueryConfig, params filestatus.FileStatusParams, offset int) (string, []any) {
-	stages := qc.Stages
-	fq := func(name string) string {
-		return fmt.Sprintf("%s.%s.%s", qc.Database, qc.Schema, name)
-	}
+// statusStages lists the stages a file's status reports on, source first,
+// matching the s0..sN aliases of the status query.
+func statusStages(qc filestatus.QueryConfig) []filestatus.StageMV {
+	return append([]filestatus.StageMV{qc.Source}, qc.Stages...)
+}
 
-	// SELECT: common fields from s0, error from each stage
+func buildFileStatusQuery(qc filestatus.QueryConfig, params filestatus.FileStatusParams, offset int) (string, []any) {
+	stages := statusStages(qc)
+
+	// statuses columns: common fields from s0, then each stage's error, then each
+	// stage's FILE_ID as FOUND, which is NULL when that stage has no row for the file.
 	numStages := len(stages)
-	selectCols := make([]string, 0, 5+numStages+2)
-	selectCols = append(selectCols,
+	statusCols := make([]string, 0, fileStatusFixedCols+2*numStages)
+	statusCols = append(statusCols,
 		"s0.FILE_ID", "s0.FILE_PATH", "s0.FILE_NAME", "s0.FILE_URL", "s0.SOURCE_TYPE",
 	)
 	errorExprs := make([]string, 0, numStages)
 	for i := range stages {
-		selectCols = append(selectCols, fmt.Sprintf("s%d.ERROR AS ERROR_%d", i, i))
+		statusCols = append(statusCols, fmt.Sprintf("s%d.ERROR AS ERROR_%d", i, i))
 		errorExprs = append(errorExprs, fmt.Sprintf("ERROR_%d IS NOT NULL", i))
 	}
+	for i := range stages {
+		statusCols = append(statusCols, fmt.Sprintf("s%d.FILE_ID AS FOUND_%d", i, i))
+	}
 	failedCond := strings.Join(errorExprs, " OR ")
-	selectCols = append(selectCols,
-		"COUNT(*) OVER() AS TOTAL_COUNT",
-		fmt.Sprintf("SUM(CASE WHEN %s THEN 1 ELSE 0 END) OVER() AS FAILED_COUNT", failedCond),
-	)
 
 	// FROM: s0 with all common fields, subsequent stages LEFT JOIN on FILE_ID for error only.
 	// DISTINCT handles multi-row MVs (chunks, embeds).
 	from := fmt.Sprintf(
 		"(SELECT DISTINCT FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE, ERROR FROM %s) s0",
-		fq(stages[0].Table))
+		qualifiedTable(qc.Source))
 	for i := 1; i < len(stages); i++ {
 		from += fmt.Sprintf(
 			"\nLEFT JOIN (SELECT DISTINCT FILE_ID, ERROR FROM %s) s%d ON s0.FILE_ID = s%d.FILE_ID",
-			fq(stages[i].Table), i, i)
+			qualifiedTable(stages[i]), i, i)
 	}
 
-	query := fmt.Sprintf("SELECT %s\nFROM %s", strings.Join(selectCols, ", "), from)
-
-	// WHERE
+	// The search narrows the counts and the page alike; status narrows only the page.
 	var conditions []string
 	var args []any
 	if params.FileID != "" {
@@ -106,31 +107,62 @@ func buildFileStatusQuery(qc filestatus.QueryConfig, params filestatus.FileStatu
 		conditions = append(conditions, "s0.FILE_NAME LIKE ?")
 		args = append(args, "%"+params.FileName+"%")
 	}
-	if params.Status == "failed" {
-		conditions = append(conditions, "("+failedCond+")")
-	}
+	searchFilter := ""
 	if len(conditions) > 0 {
-		query += fmt.Sprintf("\nWHERE %s", strings.Join(conditions, " AND "))
+		searchFilter = "\nWHERE " + strings.Join(conditions, " AND ")
+	}
+	pageFilter := ""
+	if params.Status == "failed" {
+		pageFilter = "\nWHERE " + failedCond
 	}
 
-	query += fmt.Sprintf("\nORDER BY s0.FILE_ID\nLIMIT %d OFFSET %d", params.PageSize, offset)
+	// counts LEFT JOIN page, so the counts come back even when no file is on the page.
+	query := fmt.Sprintf(`WITH statuses AS (
+SELECT %s
+FROM %s%s
+),
+counts AS (
+SELECT COUNT(*) AS TOTAL_COUNT, COUNT(CASE WHEN %s THEN 1 END) AS FAILED_COUNT FROM statuses
+),
+page AS (
+SELECT * FROM statuses%s
+ORDER BY FILE_ID
+LIMIT %d OFFSET %d
+)
+SELECT page.*, counts.TOTAL_COUNT, counts.FAILED_COUNT
+FROM counts LEFT JOIN page ON TRUE
+ORDER BY page.FILE_ID`,
+		strings.Join(statusCols, ", "), from, searchFilter, failedCond, pageFilter, params.PageSize, offset)
 	return query, args
 }
 
-// Number of fixed columns before per-stage error columns: FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE.
+// qualifiedTable names a stage's table under that stage's own database and
+// schema, normalized the way every MCP tool normalizes Snowflake names.
+func qualifiedTable(stage filestatus.StageMV) string {
+	return fmt.Sprintf("%s.%s.%s",
+		strings.ToUpper(strings.ReplaceAll(stage.Database, "-", "_")),
+		strings.ToUpper(stage.Schema),
+		strings.ToUpper(stage.Table))
+}
+
+// Number of fixed columns before the per-stage columns: FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE.
 const fileStatusFixedCols = 5
 
 // scanFileStatusRows scans dynamically-columned rows into FileStatusResult.
 // Column order: FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE,
-// ERROR_0..ERROR_{N-1}, TOTAL_COUNT, FAILED_COUNT
+// ERROR_0..ERROR_{N-1}, FOUND_0..FOUND_{N-1}, TOTAL_COUNT, FAILED_COUNT.
+// Every row carries the counts.
 func scanFileStatusRows(rows *sql.Rows, stages []filestatus.StageMV) (*filestatus.FileStatusResult, error) {
 	numStages := len(stages)
-	numCols := fileStatusFixedCols + numStages + 2
+	foundStart := fileStatusFixedCols + numStages
+	countsStart := foundStart + numStages
+	numCols := countsStart + 2
 
 	result := &filestatus.FileStatusResult{
 		Files: make([]filestatus.FileStatus, 0),
 	}
 
+	countsRead := false
 	for rows.Next() {
 		values := make([]sql.NullString, numCols)
 		ptrs := make([]any, numCols)
@@ -141,38 +173,32 @@ func scanFileStatusRows(rows *sql.Rows, stages []filestatus.StageMV) (*filestatu
 			return nil, fmt.Errorf("failed to scan row: %w", err)
 		}
 
-		if result.SourceType == "" {
-			result.SourceType = values[4].String
-		}
-		if result.TotalFiles == 0 {
-			count, err := strconv.Atoi(values[fileStatusFixedCols+numStages].String)
+		if !countsRead {
+			total, err := strconv.Atoi(values[countsStart].String)
 			if err != nil {
 				return nil, fmt.Errorf("failed to parse total_count: %w", err)
 			}
-			result.TotalFiles = count
-		}
-		if result.FailedFiles == 0 {
-			count, err := strconv.Atoi(values[fileStatusFixedCols+numStages+1].String)
+			failed, err := strconv.Atoi(values[countsStart+1].String)
 			if err != nil {
 				return nil, fmt.Errorf("failed to parse failed_count: %w", err)
 			}
-			result.FailedFiles = count
+			result.TotalFiles, result.FailedFiles = total, failed
+			countsRead = true
+		}
+		// An empty page still returns one row, to carry the counts.
+		if !values[0].Valid {
+			continue
 		}
 
-		stageStatuses := make([]filestatus.StageStatus, numStages)
-		for i, stage := range stages {
-			stageStatuses[i] = filestatus.StageStatus{
-				Name:  stage.Name,
-				Error: values[fileStatusFixedCols+i].String,
-			}
+		if result.SourceType == "" {
+			result.SourceType = values[4].String
 		}
-
 		result.Files = append(result.Files, filestatus.FileStatus{
 			FileID:   values[0].String,
 			FilePath: values[1].String,
 			FileName: values[2].String,
 			FileURL:  values[3].String,
-			Stages:   stageStatuses,
+			Stages:   stageStatuses(stages, values[fileStatusFixedCols:foundStart], values[foundStart:countsStart]),
 		})
 	}
 
@@ -183,8 +209,32 @@ func scanFileStatusRows(rows *sql.Rows, stages []filestatus.StageMV) (*filestatu
 	return result, nil
 }
 
+// stageStatuses reports each stage's outcome for one file. errorCols and
+// foundCols must hold one entry per stage, in the same order.
+func stageStatuses(stages []filestatus.StageMV, errorCols, foundCols []sql.NullString) []filestatus.StageStatus {
+	statuses := make([]filestatus.StageStatus, len(stages))
+	for i, stage := range stages {
+		var state filestatus.StageState
+		switch {
+		case !foundCols[i].Valid:
+			state = filestatus.StageNotReached
+		case errorCols[i].Valid: // the same test FAILED_COUNT uses
+			state = filestatus.StageFailed
+		default:
+			state = filestatus.StageSucceeded
+		}
+		statuses[i] = filestatus.StageStatus{
+			Name:   stage.Name,
+			Type:   stage.Type,
+			Status: state,
+			Error:  errorCols[i].String,
+		}
+	}
+	return statuses
+}
+
 func (*SnowflakeQuerier) ListPipelineFiles(
-	ctx context.Context, database, schema, table string, limit int,
+	ctx context.Context, stage filestatus.StageMV, limit int,
 ) ([]filestatus.FileListResult, error) {
 	oauthToken, ok := auth.AccessTokenFromContext(ctx)
 	if !ok {
@@ -195,8 +245,8 @@ func (*SnowflakeQuerier) ListPipelineFiles(
 		limit = filestatus.MCPDefaultLimit
 	}
 	query := fmt.Sprintf(
-		`SELECT FILE_ID, FILE_PATH, FILE_NAME, FILE_URL FROM %s.%s.%s ORDER BY FILE_ID LIMIT %d`,
-		database, schema, table, limit,
+		`SELECT FILE_ID, FILE_PATH, FILE_NAME, FILE_URL FROM %s ORDER BY FILE_ID LIMIT %d`,
+		qualifiedTable(stage), limit,
 	)
 	return queryRows[filestatus.FileListResult](ctx, oauthToken, query)
 }

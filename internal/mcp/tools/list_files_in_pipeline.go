@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -38,7 +37,7 @@ type listFilesInPipelineArgs struct {
 func RegisterListFilesInPipeline(s *mcp.Server, k8sClient *k8sclient.Client, newQuerier func(filestatus.StatusQuerierType) (filestatus.StatusQuerier, error)) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "list_files_in_pipeline",
-		Description: `List all files in a pipeline's first stage. Returns file_id, file_path, file_name, and file_url.`,
+		Description: `List all files found by a pipeline's SourceCrawler stage. Returns file_id, file_path, file_name, and file_url.`,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args listFilesInPipelineArgs) (*mcp.CallToolResult, any, error) {
 		username := ""
 		if tokenInfo, ok := auth.TokenInfoFromContext(ctx); ok {
@@ -91,18 +90,14 @@ func RegisterListFilesInPipeline(s *mcp.Server, k8sClient *k8sclient.Client, new
 			}, nil, nil
 		}
 
-		database := strings.ToUpper(strings.ReplaceAll(qc.Database, "-", "_"))
-		schema := strings.ToUpper(qc.Schema)
-		table := strings.ToUpper(qc.Stages[0].Table)
-
 		limit := args.Limit
 		if limit <= 0 {
 			limit = filestatus.MCPDefaultLimit
 		}
 
-		log.Info("querying pipeline files", "database", database, "schema", schema, "table", table, "limit", limit)
+		log.Info("querying pipeline files", "stage", qc.Source.Name, "table", qc.Source.Table, "limit", limit)
 
-		files, err := querier.ListPipelineFiles(ctx, database, schema, table, limit)
+		files, err := querier.ListPipelineFiles(ctx, qc.Source, limit)
 		if err != nil {
 			log.Error("failed to list pipeline files", "error", err)
 			return &mcp.CallToolResult{
