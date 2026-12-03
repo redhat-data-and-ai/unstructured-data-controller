@@ -59,6 +59,14 @@ func RegisterGetPipelineProcessingStatus(s *mcp.Server, k8sClient *k8sclient.Cli
 			}, nil, nil
 		}
 
+		if !isPipelineAllowed(ctx, args.PipelineName) {
+			log.Error("pipeline not in per-client allow-list", "pipeline_name", args.PipelineName)
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("Error: pipeline %q is not accessible in this session.", args.PipelineName)}},
+				IsError: true,
+			}, nil, nil
+		}
+
 		if args.FileID != "" && args.FileName != "" {
 			return &mcp.CallToolResult{
 				Content: []mcp.Content{&mcp.TextContent{Text: "Error: file_id and file_name are mutually exclusive. Provide only one."}},

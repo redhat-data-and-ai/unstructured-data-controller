@@ -611,11 +611,11 @@ func (r *ChunksGeneratorReconciler) reconcileChunkJob(ctx context.Context, job o
 	case err != nil && !errors.Is(err, docling.ErrChunkTaskEnded):
 		// As far as we can tell the task is alive and still holds its slot,
 		// so the next pass collects the same id rather than starting again.
-		return r.failStuckChunkJob(ctx, job, chunksGeneratorCR,
+		return r.failStuckChunkJob(ctx, job, chunksGeneratorCR, inputPath, outputPath, fs,
 			fmt.Errorf("collecting the chunking task for %s: %w", job.FilePath, err))
 
 	case err != nil:
-		return r.failChunkJob(ctx, job, chunksGeneratorCR, err)
+		return r.failChunkJob(ctx, job, chunksGeneratorCR, inputPath, outputPath, fs, err)
 
 	case result.Pending():
 		logger.Info("chunking task is still running", "file", job.FilePath, "taskID", job.TaskID)
@@ -627,7 +627,7 @@ func (r *ChunksGeneratorReconciler) reconcileChunkJob(ctx context.Context, job o
 	// the job with its id would have the next pass collect it again.
 	if err := storeChunks(ctx, convertedFile, job.ChunksGeneratorConfig, result.Chunks,
 		chunksGeneratorCR.Spec.DependsOn[0].Name, job.FilePath, chunksFilePath, fs); err != nil {
-		return r.failChunkJob(ctx, job, chunksGeneratorCR, err)
+		return r.failChunkJob(ctx, job, chunksGeneratorCR, inputPath, outputPath, fs, err)
 	}
 	logger.Info("stored chunks for file", "file", job.FilePath, "taskID", job.TaskID, "chunks", len(result.Chunks))
 
@@ -678,7 +678,7 @@ func chunksAlreadyWritten(
 // with it. The client is shared with conversion, so that slot is lost to both
 // stages until the process restarts.
 func (r *ChunksGeneratorReconciler) failStuckChunkJob(ctx context.Context, job operatorv1alpha1.ChunkJob,
-	chunksGeneratorCR *operatorv1alpha1.ChunksGenerator, cause error) error {
+	chunksGeneratorCR *operatorv1alpha1.ChunksGenerator, inputPath, outputPath string, fs *filestore.FileStore, cause error) error {
 	created, err := time.Parse(time.RFC3339, job.CreatedOn)
 	// An unparseable timestamp is treated as old. It can only come from a
 	// job this controller did not write, and leaving it pinned is worse.
@@ -686,7 +686,7 @@ func (r *ChunksGeneratorReconciler) failStuckChunkJob(ctx context.Context, job o
 		return cause
 	}
 
-	return r.failChunkJob(ctx, job, chunksGeneratorCR,
+	return r.failChunkJob(ctx, job, chunksGeneratorCR, inputPath, outputPath, fs,
 		fmt.Errorf("chunking task unreachable for over %s: %w", maxChunkTaskAge, cause))
 }
 
@@ -695,7 +695,7 @@ func (r *ChunksGeneratorReconciler) failStuckChunkJob(ctx context.Context, job o
 // as "start this again and carry the count"; the count lives nowhere else, so
 // dropping the job here would retry forever.
 func (r *ChunksGeneratorReconciler) failChunkJob(ctx context.Context, job operatorv1alpha1.ChunkJob,
-	chunksGeneratorCR *operatorv1alpha1.ChunksGenerator, cause error) error {
+	chunksGeneratorCR *operatorv1alpha1.ChunksGenerator, inputPath, outputPath string, fs *filestore.FileStore, cause error) error {
 	logger := log.FromContext(ctx)
 
 	if job.Attempts >= maxDoclingChunkingAttempts {
@@ -704,6 +704,7 @@ func (r *ChunksGeneratorReconciler) failChunkJob(ctx context.Context, job operat
 		// other file from being written.
 		logger.Error(cause, "giving up on chunking file, attempt limit reached",
 			"file", job.FilePath, "attempts", job.Attempts)
+		storeChunkingFailure(ctx, fs, chunksGeneratorCR, job.FilePath, inputPath, outputPath, cause)
 		return controllerutils.StatusPatch(ctx, r.Client, chunksGeneratorCR, func() {
 			chunksGeneratorCR.AddPermanentlyFailingFile(job.FilePath)
 			chunksGeneratorCR.DeleteJobByFilePath(job.FilePath)

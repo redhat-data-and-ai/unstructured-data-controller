@@ -122,14 +122,15 @@ SELECT %s
 FROM %s%s
 ),
 counts AS (
-SELECT COUNT(*) AS TOTAL_COUNT, COUNT(CASE WHEN %s THEN 1 END) AS FAILED_COUNT FROM statuses
+SELECT COUNT(*) AS TOTAL_COUNT, COUNT(CASE WHEN %s THEN 1 END) AS FAILED_COUNT,
+MAX(SOURCE_TYPE) AS PIPELINE_SOURCE_TYPE FROM statuses
 ),
 page AS (
 SELECT * FROM statuses%s
 ORDER BY FILE_ID
 LIMIT %d OFFSET %d
 )
-SELECT page.*, counts.TOTAL_COUNT, counts.FAILED_COUNT
+SELECT page.*, counts.TOTAL_COUNT, counts.FAILED_COUNT, counts.PIPELINE_SOURCE_TYPE
 FROM counts LEFT JOIN page ON TRUE
 ORDER BY page.FILE_ID`,
 		strings.Join(statusCols, ", "), from, searchFilter, failedCond, pageFilter, params.PageSize, offset)
@@ -150,13 +151,13 @@ const fileStatusFixedCols = 5
 
 // scanFileStatusRows scans dynamically-columned rows into FileStatusResult.
 // Column order: FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE,
-// ERROR_0..ERROR_{N-1}, FOUND_0..FOUND_{N-1}, TOTAL_COUNT, FAILED_COUNT.
-// Every row carries the counts.
+// ERROR_0..ERROR_{N-1}, FOUND_0..FOUND_{N-1}, TOTAL_COUNT, FAILED_COUNT,
+// PIPELINE_SOURCE_TYPE. Every row carries the counts and the source type.
 func scanFileStatusRows(rows *sql.Rows, stages []filestatus.StageMV) (*filestatus.FileStatusResult, error) {
 	numStages := len(stages)
 	foundStart := fileStatusFixedCols + numStages
 	countsStart := foundStart + numStages
-	numCols := countsStart + 2
+	numCols := countsStart + 3
 
 	result := &filestatus.FileStatusResult{
 		Files: make([]filestatus.FileStatus, 0),
@@ -183,6 +184,7 @@ func scanFileStatusRows(rows *sql.Rows, stages []filestatus.StageMV) (*filestatu
 				return nil, fmt.Errorf("failed to parse failed_count: %w", err)
 			}
 			result.TotalFiles, result.FailedFiles = total, failed
+			result.SourceType = values[countsStart+2].String
 			countsRead = true
 		}
 		// An empty page still returns one row, to carry the counts.
@@ -190,9 +192,6 @@ func scanFileStatusRows(rows *sql.Rows, stages []filestatus.StageMV) (*filestatu
 			continue
 		}
 
-		if result.SourceType == "" {
-			result.SourceType = values[4].String
-		}
 		result.Files = append(result.Files, filestatus.FileStatus{
 			FileID:   values[0].String,
 			FilePath: values[1].String,

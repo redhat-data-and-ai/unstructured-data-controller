@@ -293,12 +293,6 @@ func (c *Client) releaseTask(taskID string) {
 	}
 }
 
-// IsAcquiredTask returns true if the taskID was acquired by this process.
-func (c *Client) IsAcquiredTask(taskID string) bool {
-	_, ok := c.acquiredTasks.Load(taskID)
-	return ok
-}
-
 func (c *Client) convertSourceAsyncEndpoint() (string, error) {
 	return url.JoinPath(c.ClientConfig.URL, "/v1/convert/source/async")
 }
