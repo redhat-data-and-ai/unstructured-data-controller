@@ -286,13 +286,6 @@ func storePageImages(ctx context.Context,
 func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job operatorv1alpha1.Job, documentProcessorCR *operatorv1alpha1.DocumentProcessor, inputPath, outputPath string, fs *filestore.FileStore) error {
 	logger := log.FromContext(ctx)
 
-	if !doclingClient.IsAcquiredTask(job.TaskID) {
-		logger.Info("stale job detected, removing", "taskID", job.TaskID, "filePath", job.FilePath)
-		return controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
-			documentProcessorCR.DeleteJobByFilePath(job.FilePath)
-		})
-	}
-
 	doclingTaskStatus, doclingResponse, err := doclingClient.GetConvertedFile(ctx, job.TaskID)
 	if err != nil {
 		return err
@@ -429,7 +422,6 @@ func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFi
 	// fetch the raw file metadata
 	rawMeta, err := getRawFileMetadata(ctx, rawFilePath, fs)
 	if err != nil {
-		logger.Error(err, "Failed to get raw file metadata")
 		return err
 	}
 
@@ -508,7 +500,6 @@ func (r *DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFi
 	// fetch the raw file metadata
 	rawMeta, err := getRawFileMetadata(ctx, rawFilePath, fs)
 	if err != nil {
-		logger.Error(err, "Failed to get raw file metadata")
 		return false, err
 	}
 	fileUID := rawMeta.UID
@@ -660,18 +651,14 @@ func existingJobDecision(
 }
 
 func getRawFileMetadata(ctx context.Context, rawFilePath string, fs *filestore.FileStore) (*unstructured.RawFileMetadata, error) {
-	logger := log.FromContext(ctx)
 	metaDataFileRaw, err := fs.Retrieve(ctx, unstructured.MetadataPath(rawFilePath))
 	if err != nil {
-		logger.Error(err, "Failed to retrieve metadata file")
-		return nil, err
+		return nil, fmt.Errorf("reading metadata for %s: %w", rawFilePath, err)
 	}
 
 	metaDataFile := &unstructured.RawFileMetadata{}
-	err = json.Unmarshal(metaDataFileRaw, metaDataFile)
-	if err != nil {
-		logger.Error(err, "Failed to unmarshal metadata file")
-		return nil, err
+	if err := json.Unmarshal(metaDataFileRaw, metaDataFile); err != nil {
+		return nil, fmt.Errorf("decoding metadata for %s: %w", rawFilePath, err)
 	}
 
 	return metaDataFile, nil
