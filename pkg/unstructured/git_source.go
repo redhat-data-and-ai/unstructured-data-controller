@@ -134,6 +134,7 @@ func (*GitSource) storeFile(
 		return false, err
 	}
 
+	contentChanged := true
 	if fileExists && metadataExists {
 		metadata, err := fs.Retrieve(ctx, metadataPath)
 		if err != nil {
@@ -143,14 +144,19 @@ func (*GitSource) storeFile(
 		if err := json.Unmarshal(metadata, &existingFile); err != nil {
 			return false, err
 		}
-		if existingFile.UID == file.UID {
+		if existingFile == *file {
 			logger.V(1).Info("git file unchanged, skipping", "file", storagePath)
 			return false, nil
 		}
+		// Same content under another revision still needs its metadata
+		// refreshed, since the file URL names the revision.
+		contentChanged = existingFile.UID != file.UID
 	}
 
-	if err := fs.Store(ctx, storagePath, content); err != nil {
-		return false, fmt.Errorf("failed to store file %s: %w", storagePath, err)
+	if contentChanged {
+		if err := fs.Store(ctx, storagePath, content); err != nil {
+			return false, fmt.Errorf("failed to store file %s: %w", storagePath, err)
+		}
 	}
 
 	metadataData, err := json.Marshal(file)
@@ -161,5 +167,5 @@ func (*GitSource) storeFile(
 		return false, fmt.Errorf("failed to store metadata for %s: %w", storagePath, err)
 	}
 
-	return true, nil
+	return contentChanged, nil
 }

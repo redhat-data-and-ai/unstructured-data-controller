@@ -139,7 +139,9 @@ func queryRowsIn[T any](
 }
 
 // queryWithFunc is like queryRows but accepts a custom scanner for queries
-// whose columns are not known at compile time.
+// whose columns are not known at compile time. It retries for the same reasons
+// as queryRows: each attempt opens a fresh connection for new result URLs, only
+// retryable errors are retried, and the backoff grows 3s then 6s.
 func queryWithFunc[T any](
 	ctx context.Context, oauthToken, query string,
 	scanFn func(*sql.Rows) (T, error), args ...any,

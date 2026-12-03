@@ -435,7 +435,7 @@ func needsEmbedding(ctx context.Context, chunksFilePath string, vectorEmbeddings
 		return false, err
 	}
 
-	if chunkedFile.ChunksDocument.Chunks == nil {
+	if chunkedFile.ChunksDocument != nil && chunkedFile.ChunksDocument.Chunks == nil {
 		logger.Info("chunks file has no chunks (upstream failure), skipping embedding", "file", chunksFilePath)
 		return false, nil
 	}
