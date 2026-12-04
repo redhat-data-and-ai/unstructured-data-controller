@@ -25,9 +25,10 @@ import (
 )
 
 // Garbage collection deletes every stored file the crawl did not see, so it
-// must only run when nothing went unread: a folder the crawl could not list
-// would otherwise have all its files deleted although they still exist.
-func TestUnreadableItems(t *testing.T) {
+// must not run when a folder went unread: all its files would be deleted
+// although they still exist. An unreadable file hides only itself, so a
+// dangling shortcut to one must not keep collection off for good.
+func TestUnreadableFolders(t *testing.T) {
 	complete := &gdrive.CrawlResult{Records: []gdrive.CrawlRecord{{FileID: "file-1", Status: "successful"}}}
 
 	tests := []struct {
@@ -51,20 +52,26 @@ func TestUnreadableItems(t *testing.T) {
 			want: 1,
 		},
 		{
-			name: "a file and both kinds of shortcut target",
+			name: "a shortcut target folder that could not be read",
 			crawls: []*gdrive.CrawlResult{{InaccessibleItems: gdrive.InaccessibleItems{
-				Files:                 []gdrive.InaccessibleFile{{FileID: "f"}},
 				ShortcutTargetFolders: []gdrive.InaccessibleShortcutFolder{{TargetFolderID: "t"}},
-				ShortcutTargetFiles:   []gdrive.InaccessibleShortcutFile{{TargetFileID: "u"}},
 			}}},
-			want: 3,
+			want: 1,
+		},
+		{
+			name: "an unreadable file or shortcut target file leaves no folder unread",
+			crawls: []*gdrive.CrawlResult{complete, {InaccessibleItems: gdrive.InaccessibleItems{
+				Files:               []gdrive.InaccessibleFile{{FileID: "f"}},
+				ShortcutTargetFiles: []gdrive.InaccessibleShortcutFile{{TargetFileID: "u"}},
+			}}},
+			want: 0,
 		},
 		{name: "no roots crawled and none failed", want: 0},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, unreadableItems(tt.failedRoots, tt.crawls))
+			assert.Equal(t, tt.want, unreadableFolders(tt.failedRoots, tt.crawls))
 		})
 	}
 }

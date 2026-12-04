@@ -323,7 +323,9 @@ func TestGetPipelineDriveSearchConfigUsesAControllerLevelAccount(t *testing.T) {
 		`"refresh_token":"token"}`)
 	controllerConfig := func(declared bool, verified metav1.ConditionStatus) *operatorv1alpha1.ControllerConfig {
 		config := &operatorv1alpha1.ControllerConfig{
-			ObjectMeta: metav1.ObjectMeta{Name: operatorv1alpha1.ControllerConfigName, Namespace: namespace},
+			ObjectMeta: metav1.ObjectMeta{
+				Name: operatorv1alpha1.ControllerConfigName, Namespace: namespace, Generation: 2,
+			},
 			Spec: operatorv1alpha1.ControllerConfigSpec{
 				SecretRef:         "operator-secret",
 				GoogleDriveConfig: &operatorv1alpha1.GoogleDriveControllerConfig{},
@@ -334,9 +336,14 @@ func TestGetPipelineDriveSearchConfigUsesAControllerLevelAccount(t *testing.T) {
 		}
 		config.Status.Conditions = []metav1.Condition{{
 			Type: operatorv1alpha1.GoogleDriveWorkspaceUserCondition, Status: verified, Reason: "Checked",
+			ObservedGeneration: config.Generation,
 		}}
 		return config
 	}
+	// The account was verified before the ControllerConfig last changed, for
+	// example before workspaceUser.email named another address.
+	verifiedForEarlierSpec := controllerConfig(true, metav1.ConditionTrue)
+	verifiedForEarlierSpec.Status.Conditions[0].ObservedGeneration = verifiedForEarlierSpec.Generation - 1
 
 	tests := []struct {
 		name       string
@@ -361,6 +368,12 @@ func TestGetPipelineDriveSearchConfigUsesAControllerLevelAccount(t *testing.T) {
 			config:     controllerConfig(true, metav1.ConditionFalse),
 			secretData: map[string][]byte{google.ControllerWorkspaceUser.SecretKey: userCredential},
 			wantErr:    "is not verified",
+		},
+		{
+			name:       "an account verified for an earlier generation is refused",
+			config:     verifiedForEarlierSpec,
+			secretData: map[string][]byte{google.ControllerWorkspaceUser.SecretKey: userCredential},
+			wantErr:    "has not been verified since it last changed",
 		},
 		{
 			name:       "a missing key is refused",
