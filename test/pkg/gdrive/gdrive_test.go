@@ -250,6 +250,18 @@ func loadExpectedWarnings(t *testing.T) []string {
 	return ids
 }
 
+// fileRecords drops the folder and shortcut records the crawler also emits,
+// leaving the files the fixtures describe.
+func fileRecords(records []gdrive.CrawlRecord) []gdrive.CrawlRecord {
+	var files []gdrive.CrawlRecord
+	for _, r := range records {
+		if r.Kind == gdrive.KindFile {
+			files = append(files, r)
+		}
+	}
+	return files
+}
+
 func recordsByFileID(
 	records []gdrive.CrawlRecord,
 ) map[string]gdrive.CrawlRecord {
@@ -307,7 +319,7 @@ func TestCrawlFolders(t *testing.T) {
 		require.NoError(t, err,
 			"CrawlFolder should not error for %s", folderID)
 
-		allRecords = append(allRecords, result.Records...)
+		allRecords = append(allRecords, fileRecords(result.Records)...)
 		mergedInaccessible.Folders = append(
 			mergedInaccessible.Folders,
 			result.InaccessibleItems.Folders...)
@@ -450,7 +462,7 @@ func TestFullPipeline(t *testing.T) {
 		result, err := client.CrawlFolder(
 			context.Background(), folderID, []string{}, 3)
 		require.NoError(t, err)
-		allRecords = append(allRecords, result.Records...)
+		allRecords = append(allRecords, fileRecords(result.Records)...)
 		mergedInaccessible.Folders = append(
 			mergedInaccessible.Folders,
 			result.InaccessibleItems.Folders...)
