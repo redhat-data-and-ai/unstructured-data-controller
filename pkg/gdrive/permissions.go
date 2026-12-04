@@ -18,6 +18,7 @@ package gdrive
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -25,11 +26,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/cache"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive/ldap"
 )
 
+// unresolvedTTL is how long an address that is not a single LDAP user is
+// remembered, so a new account or alias is picked up without a restart.
+const unresolvedTTL = time.Hour
+
 // GetFilePermissions retrieves all permissions for a given file ID.
-// It filters out service accounts, expands Google group memberships,
-// and resolves user identities via LDAP when configured.
+// It filters out service accounts, expands Google group memberships, and
+// resolves every user and group member address to an LDAP uid. An address that
+// is not a single LDAP user gets no permission, and an LDAP failure returns an
+// error so the file keeps its previously stored permissions.
 // Returns permissions, a list of warning messages (if any), and an error.
 func (c *Client) GetFilePermissions(
 	ctx context.Context,
@@ -55,54 +63,30 @@ func (c *Client) GetFilePermissions(
 	for _, p := range permissions {
 		switch p.Type {
 		case "user":
-			if strings.Contains(
-				p.EmailAddress, "iam.gserviceaccount.com") {
+			if isServiceAccount(p.EmailAddress) {
 				skippedServiceAccounts++
 				continue
 			}
-			uid := p.DisplayName
-
-			// Check cache first, then fall back to LDAP lookup
-			userCacheKey := fmt.Sprintf("ldap_user_%s", p.EmailAddress)
-			userCacheValue, err := c.cacheClient.Get(
-				ctx, userCacheKey)
-			if err == nil {
-				// Cache hit
-				if s, ok := userCacheValue.(string); ok {
-					uid = s
-				}
-				logger.V(1).Info("user LDAP data found in cache",
-					"email", p.EmailAddress,
-				)
-			} else {
-				// Cache miss - query LDAP
-				userData, err := c.ldapClient.GetUserByEmail(
-					ctx, p.EmailAddress)
-				if err == nil {
-					if u, ok := userData["uid"].(string); ok {
-						uid = u
-					}
-					logger.V(1).Info("user LDAP data fetched and cached",
-						"email", p.EmailAddress,
-						"uid", uid,
-					)
-				} else {
-					logger.V(1).Info("LDAP lookup failed, using display name",
-						"email", p.EmailAddress,
-						"error", err.Error(),
-					)
-				}
-				// Update cache regardless of LDAP success
-				_ = c.cacheClient.Set(
-					ctx, userCacheKey, uid, cache.NoExpiration)
+			if p.EmailAddress == "" {
+				warnings = append(warnings, "user permission with empty email address")
+				continue
 			}
 
-			permission := Permission{
+			uid, err := c.resolveUID(ctx, p.EmailAddress)
+			if err != nil {
+				return nil, warnings, err
+			}
+			if uid == "" {
+				warnings = append(warnings, fmt.Sprintf(
+					"no permission for %s: not the address of a single LDAP user", p.EmailAddress))
+				continue
+			}
+
+			permissionsList = append(permissionsList, Permission{
 				Type: p.Type,
 				Role: p.Role,
 				UID:  uid,
-			}
-			permissionsList = append(permissionsList, permission)
+			})
 
 		case "group":
 			if p.EmailAddress == "" {
@@ -112,100 +96,41 @@ func (c *Client) GetFilePermissions(
 				continue
 			}
 
-			var groupPermissions []Permission
-			var groupMembers []string
-			cacheHit := false
-
-			groupCacheKey := fmt.Sprintf(
-				"google_group_%s", p.EmailAddress)
-			groupCacheValue, err := c.cacheClient.Get(
-				ctx, groupCacheKey)
-			if err == nil {
-				groupMembersRes, ok := groupCacheValue.(*[]string)
-				if ok {
-					groupMembers = *groupMembersRes
-					cacheHit = true
-				}
-			} else {
-				// Use singleflight to ensure only one API call per group
-				result, err, shared := c.groupFlight.Do(
-					groupCacheKey, func() (any, error) {
-						// Double-check cache after acquiring lock
-						if cachedValue, err := c.cacheClient.Get(
-							ctx, groupCacheKey); err == nil {
-							if members, ok := cachedValue.(*[]string); ok {
-								return *members, nil
-							}
-						}
-
-						members, err := c.globalGoogleClient.GetGroupMembers(
-							ctx, p.EmailAddress)
-						if err != nil {
-							return nil, err
-						}
-
-						// Store in cache
-						_ = c.cacheClient.Set(
-							ctx, groupCacheKey, &members,
-							cache.NoExpiration)
-						return members, nil
-					})
-
-				if err != nil {
-					if strings.Contains(
-						p.EmailAddress, "hangouts-chat") {
-						msg := fmt.Sprintf(
-							"hangouts-chat group skipped: %s",
-							p.EmailAddress)
-						logger.Info(msg,
-							"groupEmail", p.EmailAddress,
-						)
-						warnings = append(warnings, msg)
-						continue
-					}
-
-					logger.Error(err, "failed to get group members",
+			members, source, err := c.groupMembers(ctx, p.EmailAddress)
+			if err != nil {
+				if strings.Contains(
+					p.EmailAddress, "hangouts-chat") {
+					msg := fmt.Sprintf(
+						"hangouts-chat group skipped: %s",
+						p.EmailAddress)
+					logger.Info(msg,
 						"groupEmail", p.EmailAddress,
 					)
-
-					return nil, warnings, err
+					warnings = append(warnings, msg)
+					continue
 				}
-				if members, ok := result.([]string); ok {
-					groupMembers = members
-				}
-
-				if shared {
-					logger.V(1).Info(
-						"group members request deduplicated "+
-							"via singleflight",
-						"groupEmail", p.EmailAddress,
-					)
-				}
+				return nil, warnings, err
 			}
 
-			source := "API"
-			if cacheHit {
-				source = "cache"
+			uids, skipped, err := c.resolveMembers(ctx, members)
+			if err != nil {
+				return nil, warnings, fmt.Errorf(
+					"resolving members of group %s: %w", p.EmailAddress, err)
 			}
 			logger.Info("expanded group permissions",
 				"groupEmail", p.EmailAddress,
-				"memberCount", len(groupMembers),
+				"memberCount", len(members),
+				"skippedMembers", skipped,
 				"source", source,
 			)
 
-			groupPermissions = make(
-				[]Permission, 0, len(groupMembers))
-			for _, member := range groupMembers {
-				permission := Permission{
+			for _, uid := range uids {
+				permissionsList = append(permissionsList, Permission{
 					Type: "user",
 					Role: p.Role,
-					UID:  member,
-				}
-				groupPermissions = append(
-					groupPermissions, permission)
+					UID:  uid,
+				})
 			}
-			permissionsList = append(
-				permissionsList, groupPermissions...)
 
 		case "domain":
 			permission := Permission{
@@ -231,4 +156,127 @@ func (c *Client) GetFilePermissions(
 	)
 
 	return permissionsList, warnings, nil
+}
+
+// groupMembers returns the transitive member addresses of a group, and whether
+// they came from the cache or the API.
+func (c *Client) groupMembers(ctx context.Context, groupEmail string) ([]string, string, error) {
+	groupCacheKey := fmt.Sprintf("google_group_%s", groupEmail)
+	if cached, err := c.cacheClient.Get(ctx, groupCacheKey); err == nil {
+		if members, ok := cached.(*[]string); ok {
+			return *members, "cache", nil
+		}
+	}
+
+	// Use singleflight to ensure only one API call per group
+	result, err, shared := c.groupFlight.Do(groupCacheKey, func() (any, error) {
+		// Double-check cache after acquiring lock
+		if cached, err := c.cacheClient.Get(ctx, groupCacheKey); err == nil {
+			if members, ok := cached.(*[]string); ok {
+				return *members, nil
+			}
+		}
+
+		members, err := c.globalGoogleClient.GetGroupMembers(ctx, groupEmail)
+		if err != nil {
+			return nil, err
+		}
+		c.cacheSet(ctx, groupCacheKey, &members, cache.NoExpiration)
+		return members, nil
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	if shared {
+		log.FromContext(ctx).V(1).Info("group members request deduplicated via singleflight",
+			"groupEmail", groupEmail,
+		)
+	}
+
+	members, ok := result.([]string)
+	if !ok {
+		return nil, "", fmt.Errorf("unexpected group members type %T for %s", result, groupEmail)
+	}
+	return members, "API", nil
+}
+
+// resolveMembers maps group member addresses to LDAP uids. Service accounts,
+// nested groups and addresses outside the directory are skipped and counted.
+func (c *Client) resolveMembers(ctx context.Context, members []string) ([]string, int, error) {
+	uids := make([]string, 0, len(members))
+	skipped := 0
+	for _, member := range members {
+		if member == "" || isServiceAccount(member) {
+			skipped++
+			continue
+		}
+		uid, err := c.resolveUID(ctx, member)
+		if err != nil {
+			return nil, 0, err
+		}
+		if uid == "" {
+			skipped++
+			continue
+		}
+		uids = append(uids, uid)
+	}
+	return uids, skipped, nil
+}
+
+// resolveUID maps an email address to the LDAP uid that the row access policy
+// matches. It returns "" when the address is not a single LDAP user, and an
+// error when LDAP could not answer; errors are never cached.
+func (c *Client) resolveUID(ctx context.Context, email string) (string, error) {
+	userCacheKey := "ldap_user_" + strings.ToLower(email)
+	if cached, err := c.cacheClient.Get(ctx, userCacheKey); err == nil {
+		if uid, ok := cached.(string); ok {
+			return uid, nil
+		}
+	}
+
+	result, err, _ := c.userFlight.Do(userCacheKey, func() (any, error) {
+		return c.lookupUID(ctx, userCacheKey, email)
+	})
+	if err != nil {
+		return "", err
+	}
+	uid, ok := result.(string)
+	if !ok {
+		return "", fmt.Errorf("unexpected LDAP lookup result type %T for %s", result, email)
+	}
+	return uid, nil
+}
+
+// lookupUID asks LDAP for the uid of the user owning email and caches the answer.
+func (c *Client) lookupUID(ctx context.Context, userCacheKey, email string) (string, error) {
+	userData, err := c.ldapClient.GetUserByEmail(ctx, email)
+	switch {
+	case errors.Is(err, ldap.ErrNoUserFound), errors.Is(err, ldap.ErrAmbiguousUser):
+		log.FromContext(ctx).V(1).Info("address is not a single LDAP user",
+			"email", email,
+			"reason", err.Error(),
+		)
+		c.cacheSet(ctx, userCacheKey, "", unresolvedTTL)
+		return "", nil
+	case err != nil:
+		return "", fmt.Errorf("looking up %s in LDAP: %w", email, err)
+	}
+
+	uid, ok := userData["uid"].(string)
+	if !ok || uid == "" {
+		return "", fmt.Errorf("LDAP entry for %s has no uid: ldapConfig.attributes must include uid", email)
+	}
+	c.cacheSet(ctx, userCacheKey, uid, cache.NoExpiration)
+	return uid, nil
+}
+
+// cacheSet stores a value, logging rather than failing when the cache refuses it.
+func (c *Client) cacheSet(ctx context.Context, key string, value any, ttl time.Duration) {
+	if err := c.cacheClient.Set(ctx, key, value, ttl); err != nil {
+		log.FromContext(ctx).Error(err, "failed to cache value", "key", key)
+	}
+}
+
+func isServiceAccount(email string) bool {
+	return strings.Contains(email, "iam.gserviceaccount.com")
 }

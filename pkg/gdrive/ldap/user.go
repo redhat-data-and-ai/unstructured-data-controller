@@ -20,12 +20,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	ldap "github.com/go-ldap/ldap/v3"
 )
 
 var (
 	ErrNoUserFound = errors.New("no LDAP entries found for user")
+	// ErrAmbiguousUser is returned when a lookup matches more than one entry.
+	ErrAmbiguousUser = errors.New("more than one LDAP entry matches the user")
 )
 
 // parseLDAPEntry extracts configured attribute values from an LDAP entry.
@@ -41,29 +44,27 @@ func (l *LDAPConn) parseLDAPEntry(entry *ldap.Entry) map[string]any {
 	return userData
 }
 
-// executeSearch executes an LDAP search request and returns parsed results.
+// executeSearch runs a search that must identify a single user, returning
+// ErrNoUserFound for no match and ErrAmbiguousUser for more than one.
 func (l *LDAPConn) executeSearch(_ context.Context, searchRequest *ldap.SearchRequest) (map[string]any, error) {
-	conn := l.getConn()
-	if conn == nil {
-		return nil, errors.New("LDAP connection is nil")
+	conn, err := l.getConn()
+	if err != nil {
+		return nil, err
 	}
 
 	resp, err := conn.Search(searchRequest)
 	if err != nil {
-		var ldapErr *ldap.Error
-		if errors.As(err, &ldapErr) {
-			if ldapErr.ResultCode == ldap.LDAPResultNoSuchObject {
-				return nil, ErrNoUserFound
-			}
-		}
 		return nil, err
 	}
 
-	if len(resp.Entries) == 0 {
+	switch len(resp.Entries) {
+	case 0:
 		return nil, ErrNoUserFound
+	case 1:
+		return l.parseLDAPEntry(resp.Entries[0]), nil
+	default:
+		return nil, ErrAmbiguousUser
 	}
-
-	return l.parseLDAPEntry(resp.Entries[0]), nil
 }
 
 // GetUserByID retrieves user data from LDAP using a user ID.
@@ -79,13 +80,25 @@ func (l *LDAPConn) GetUserByID(ctx context.Context, userID string) (map[string]a
 		nil,
 	)
 
-	return l.executeSearch(ctx, searchRequest)
+	userData, err := l.executeSearch(ctx, searchRequest)
+	// The search base is the user's own DN, so its absence means no such user.
+	if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+		return nil, ErrNoUserFound
+	}
+	return userData, err
 }
 
-// GetUserByEmail retrieves user data from LDAP using an email address.
-// It searches the base user DN subtree using the configured email attribute.
+// GetUserByEmail retrieves the user whose mail or configured email attribute
+// equals email. A missing search base is returned as an error, not as
+// ErrNoUserFound, so a misconfigured directory cannot pass for absent users.
 func (l *LDAPConn) GetUserByEmail(ctx context.Context, email string) (map[string]any, error) {
-	emailFilter := fmt.Sprintf("(%s=%s)", l.emailAttribute, ldap.EscapeFilter(email))
+	escaped := ldap.EscapeFilter(email)
+	emailFilter := fmt.Sprintf("(mail=%s)", escaped)
+	if !strings.EqualFold(l.emailAttribute, "mail") {
+		// Drive reports whichever address a file was shared with, which may be
+		// the primary address or an alias kept in a separate attribute.
+		emailFilter = fmt.Sprintf("(|%s(%s=%s))", emailFilter, l.emailAttribute, escaped)
+	}
 	filter := fmt.Sprintf("(&%s%s)", l.userSearchFilter, emailFilter)
 
 	searchRequest := ldap.NewSearchRequest(
