@@ -3,6 +3,7 @@ module github.com/redhat-data-and-ai/unstructured-data-controller
 go 1.26.10
 
 require (
+	cloud.google.com/go/auth v0.23.0
 	github.com/aws/aws-sdk-go-v2 v1.41.9
 	github.com/aws/aws-sdk-go-v2/config v1.32.20
 	github.com/aws/aws-sdk-go-v2/credentials v1.19.19
@@ -30,7 +31,6 @@ require (
 )
 
 require (
-	cloud.google.com/go/auth v0.23.0 // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.2.8 // indirect
 	cloud.google.com/go/compute/metadata v0.9.0 // indirect
 	dario.cat/mergo v1.0.2 // indirect

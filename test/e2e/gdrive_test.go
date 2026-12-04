@@ -331,7 +331,7 @@ func TestGoogleDriveCrawler(t *testing.T) {
 		}
 		// Crawling never expands groups, so the same client stands in for
 		// the group reader.
-		client, err = gdrive.NewClient(googleClient, googleClient, nil, nil)
+		client, err = gdrive.NewClient(googleClient, googleClient, nil, nil, "")
 		if err != nil {
 			t.Fatalf("creating gdrive client: %v", err)
 		}

@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -27,9 +28,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/internal/controller/controllerutils"
@@ -216,7 +220,7 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		// fetch LDAP password from secret if provided
 		ldapPassword := string(secret.Data["LDAP_PASSWORD"])
 
-		lc, err := ldap.InitLDAP(ldap.Config{
+		if err := openLDAPClient(ldap.Config{
 			Server:           ldapCfg.Server,
 			GroupDN:          ldapCfg.GroupDN,
 			UserDN:           ldapCfg.UserDN,
@@ -226,12 +230,10 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			Attributes:       ldapCfg.Attributes,
 			BindUserName:     ldapCfg.BindUserName,
 			BindPassword:     ldapPassword,
-		})
-		if err != nil {
+		}, ldap.InitLDAP); err != nil {
 			logger.Error(err, "failed to initialize LDAP client, will retry")
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
-		LDAPClient = lc
 
 		cc, err := pkgcache.New(&pkgcache.Config{
 			Driver: pkgcache.DriverMemory,
@@ -250,13 +252,25 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	GoogleDriveControllerCfg = config.Spec.GoogleDriveConfig
 
 	if credJSON, ok := secret.Data["GROUPS_READER_GOOGLE_SERVICE_ACCOUNT_JSON"]; ok {
-		globalClient, err := google.NewClientFromJSON(ctx, credJSON)
+		globalClient, err := newGroupsReaderClient(ctx, credJSON)
 		if err != nil {
 			logger.Error(err, "failed to create global Google client for group resolution")
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
 		GlobalGoogleClient = globalClient
 		logger.Info("Global Google client initialized for group membership resolution")
+	}
+
+	// A failed account goes on its own condition and never fails the reconcile:
+	// the rest of the config is still good for every other pipeline.
+	accountChecks := verifyGoogleDriveAccounts(ctx, config.Spec.GoogleDriveConfig, secret.Data,
+		probeGoogleAccount(googleDriveMaxRetries(config.Spec.GoogleDriveConfig)))
+	publishGoogleDriveAccounts(accountChecks)
+	for _, check := range accountChecks {
+		if check.account.declared {
+			logger.Info("checked controller-level Google Drive account",
+				"account", check.source.ControllerAccountField(), "reason", check.condition.Reason)
+		}
 	}
 
 	if config.Spec.UnstructuredDataPipelineResyncInterval != nil {
@@ -266,24 +280,82 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	if config.Status.LastAppliedGeneration == config.Generation && config.IsHealthy() {
 		logger.Info("config already reconciled for current generation, skipping status update")
-		return ctrl.Result{}, nil
+	} else {
+		config.UpdateStatus(nil)
+		if err := r.Status().Update(ctx, &config); err != nil {
+			return ctrl.Result{}, err
+		}
+		logger.Info("successfully updated controllerConfig CR status", "status", config.Status)
 	}
 
-	config.UpdateStatus(nil)
-	if err := r.Status().Update(ctx, &config); err != nil {
+	// Patched on every reconcile, so an account condition that changed is
+	// written even when the config itself was already up to date.
+	if err := controllerutils.StatusPatch(ctx, r.Client, &config, func() {
+		setGoogleDriveAccountConditions(&config, accountChecks)
+	}); err != nil {
 		return ctrl.Result{}, err
 	}
-
-	logger.Info("successfully updated controllerConfig CR status", "status", config.Status)
+	if googleDriveAccountsNeedRetry(accountChecks) {
+		return ctrl.Result{RequeueAfter: googleDriveAccountRetryInterval}, nil
+	}
 	return ctrl.Result{}, nil
+}
+
+// googleDriveMaxRetries is the retry budget for Google API calls, as the
+// SourceCrawler reads it.
+func googleDriveMaxRetries(driveConfig *operatorv1alpha1.GoogleDriveControllerConfig) int {
+	if driveConfig == nil || driveConfig.MaxRetries == 0 {
+		return 3
+	}
+	return driveConfig.MaxRetries
+}
+
+// ldapClientConfig is the configuration LDAPClient was opened with.
+var ldapClientConfig ldap.Config
+
+// openLDAPClient sets LDAPClient, reusing the open client while its
+// configuration is unchanged. Replaced clients stay open for the crawls still
+// holding them, so reopening on every reconcile would leak a connection per
+// Google Drive account retry.
+func openLDAPClient(cfg ldap.Config, initLDAP func(ldap.Config) (ldap.Client, error)) error {
+	if LDAPClient != nil && reflect.DeepEqual(cfg, ldapClientConfig) {
+		return nil
+	}
+	ldapClient, err := initLDAP(cfg)
+	if err != nil {
+		return err
+	}
+	LDAPClient = ldapClient
+	ldapClientConfig = cfg
+	return nil
+}
+
+// newGroupsReaderClient builds the client that expands Google groups. It has to
+// be a service account, because only those get the Cloud Identity scope.
+func newGroupsReaderClient(ctx context.Context, credentialsJSON []byte) (google.GoogleClient, error) {
+	credential, err := google.ParseCredential(credentialsJSON, google.ServiceAccount)
+	if err != nil {
+		return nil, fmt.Errorf("groups reader credential: %w", err)
+	}
+	groupsClient, err := google.NewClientFromCredential(ctx, credential)
+	if err != nil {
+		return nil, fmt.Errorf("groups reader client: %w", err)
+	}
+	return groupsClient, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *ControllerConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	labelPredicate := controllerutils.ForceReconcilePredicate()
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&operatorv1alpha1.ControllerConfig{}).
-		WithEventFilter(predicate.Or(predicate.GenerationChangedPredicate{}, labelPredicate)).
+		// On For() rather than WithEventFilter, which would also gate the watches
+		// below: a Secret's data change does not bump its generation.
+		For(&operatorv1alpha1.ControllerConfig{},
+			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, labelPredicate))).
+		Watches(&corev1.Secret{},
+			handler.EnqueueRequestsFromMapFunc(r.controllerConfigsForSecret),
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
+		WatchesRawSource(source.Channel(googleDriveAccountRecheck, &handler.EnqueueRequestForObject{})).
 		Named("controllerconfig").
 		Complete(r)
 }

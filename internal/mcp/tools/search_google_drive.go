@@ -237,7 +237,7 @@ On error: report the exact error to the user and STOP. Do NOT retry with other p
 			return toolError(log, "failed to resolve pipeline Drive config", err, message), nil, nil
 		}
 
-		driveClient, err := google.NewClientFromJSON(ctx, driveConfig.CredentialsJSON)
+		driveClient, err := google.NewClientFromCredential(ctx, driveConfig.Credential)
 		if err != nil {
 			return toolError(log, "failed to create Drive client", err,
 				fmt.Sprintf("Error: could not reach Google Drive for pipeline %q.", args.PipelineName)), nil, nil
@@ -257,8 +257,8 @@ On error: report the exact error to the user and STOP. Do NOT retry with other p
 			// Worth its own message: this is a misconfiguration an administrator
 			// can fix, and it otherwise looks like the corpus is simply empty.
 			if errors.Is(err, gdrive.ErrFolderUnreachable) {
-				return toolError(log, "a configured folder is not shared with the service account", err,
-					fmt.Sprintf("Error: pipeline %q names a Google Drive folder its service account cannot open. Ask an administrator to share the folder with it.",
+				return toolError(log, "a configured folder is not shared with the pipeline's Google account", err,
+					fmt.Sprintf("Error: pipeline %q names a Google Drive folder its Google account cannot open. Ask an administrator to share the folder with that account.",
 						args.PipelineName)), nil, nil
 			}
 			return toolError(log, "failed to expand the pipeline's folder tree", err,

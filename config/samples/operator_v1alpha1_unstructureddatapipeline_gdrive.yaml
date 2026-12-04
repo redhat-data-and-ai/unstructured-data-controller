@@ -17,6 +17,10 @@ spec:
           skipFolders:
             - pattern: "_indexes"
             - pattern: "_synthesized"
+          # Where the crawl's Google credential comes from: pipelineSecret (the
+          # pipeline Secret, the default), controllerServiceAccount or
+          # controllerWorkspaceUser (accounts declared in ControllerConfig).
+          credentialsFrom: pipelineSecret
     - name: convert
       type: DocumentProcessor
       dependsOn:
