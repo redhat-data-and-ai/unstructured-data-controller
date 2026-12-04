@@ -162,19 +162,15 @@ func (c *Client) GetFilePermissions(
 // they came from the cache or the API.
 func (c *Client) groupMembers(ctx context.Context, groupEmail string) ([]string, string, error) {
 	groupCacheKey := fmt.Sprintf("google_group_%s", groupEmail)
-	if cached, err := c.cacheClient.Get(ctx, groupCacheKey); err == nil {
-		if members, ok := cached.(*[]string); ok {
-			return *members, "cache", nil
-		}
+	if members, ok := c.cachedMembers(ctx, groupCacheKey); ok {
+		return members, "cache", nil
 	}
 
 	// Use singleflight to ensure only one API call per group
 	result, err, shared := c.groupFlight.Do(groupCacheKey, func() (any, error) {
 		// Double-check cache after acquiring lock
-		if cached, err := c.cacheClient.Get(ctx, groupCacheKey); err == nil {
-			if members, ok := cached.(*[]string); ok {
-				return *members, nil
-			}
+		if members, ok := c.cachedMembers(ctx, groupCacheKey); ok {
+			return members, nil
 		}
 
 		members, err := c.globalGoogleClient.GetGroupMembers(ctx, groupEmail)
@@ -228,10 +224,8 @@ func (c *Client) resolveMembers(ctx context.Context, members []string) ([]string
 // error when LDAP could not answer; errors are never cached.
 func (c *Client) resolveUID(ctx context.Context, email string) (string, error) {
 	userCacheKey := "ldap_user_" + strings.ToLower(email)
-	if cached, err := c.cacheClient.Get(ctx, userCacheKey); err == nil {
-		if uid, ok := cached.(string); ok {
-			return uid, nil
-		}
+	if uid, ok := c.cachedUID(ctx, userCacheKey); ok {
+		return uid, nil
 	}
 
 	result, err, _ := c.userFlight.Do(userCacheKey, func() (any, error) {
@@ -270,6 +264,32 @@ func (c *Client) lookupUID(ctx context.Context, userCacheKey, email string) (str
 	return uid, nil
 }
 
+// cachedUID returns the uid cached for an address. The cache reports a miss as
+// an error, and any other cache failure is treated as a miss too: LDAP and the
+// Drive API stay the source of truth, so a broken cache only costs lookups.
+func (c *Client) cachedUID(ctx context.Context, key string) (string, bool) {
+	cached, err := c.cacheClient.Get(ctx, key)
+	if err != nil {
+		return "", false
+	}
+	uid, ok := cached.(string)
+	return uid, ok
+}
+
+// cachedMembers returns a group's cached member addresses, treating a cache
+// error as a miss like cachedUID.
+func (c *Client) cachedMembers(ctx context.Context, key string) ([]string, bool) {
+	cached, err := c.cacheClient.Get(ctx, key)
+	if err != nil {
+		return nil, false
+	}
+	members, ok := cached.(*[]string)
+	if !ok {
+		return nil, false
+	}
+	return *members, true
+}
+
 // cacheSet stores a value, logging rather than failing when the cache refuses it.
 func (c *Client) cacheSet(ctx context.Context, key string, value any, ttl time.Duration) {
 	if err := c.cacheClient.Set(ctx, key, value, ttl); err != nil {
@@ -277,6 +297,12 @@ func (c *Client) cacheSet(ctx context.Context, key string, value any, ttl time.D
 	}
 }
 
+// isServiceAccount reports whether email is a Google Cloud service account,
+// judged by its domain rather than by a substring anywhere in the address.
 func isServiceAccount(email string) bool {
-	return strings.Contains(email, "iam.gserviceaccount.com")
+	at := strings.LastIndex(email, "@")
+	if at < 0 {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(email[at+1:]), ".iam.gserviceaccount.com")
 }

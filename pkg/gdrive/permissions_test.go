@@ -105,9 +105,10 @@ func userGrant(email, role string) *drive.Permission {
 
 func TestGetFilePermissionsResolvesAddressesThroughLDAP(t *testing.T) {
 	directory := map[string]string{
-		"jdoe@example.com":   "jdoe",
-		"john@example.com":   "jdoe", // an alias of jdoe
-		"asmith@example.com": "asmith",
+		"jdoe@example.com":                    "jdoe",
+		"john@example.com":                    "jdoe", // an alias of jdoe
+		"asmith@example.com":                  "asmith",
+		"iam.gserviceaccount.com@example.com": "svc-team",
 	}
 
 	tests := []struct {
@@ -150,6 +151,11 @@ func TestGetFilePermissionsResolvesAddressesThroughLDAP(t *testing.T) {
 			permissions:  []*drive.Permission{userGrant("crawler@project.iam.gserviceaccount.com", "reader")},
 			want:         []Permission{},
 			wantNoLookup: true,
+		},
+		{
+			name:        "an address that only contains the service account domain is looked up",
+			permissions: []*drive.Permission{userGrant("iam.gserviceaccount.com@example.com", "reader")},
+			want:        []Permission{{Type: "user", Role: "reader", UID: "svc-team"}},
 		},
 		{
 			name:         "a user permission without an address is skipped",
@@ -354,6 +360,65 @@ func TestGetFilePermissionsExpandsEachGroupOnce(t *testing.T) {
 	}
 	if googleClient.groupCalls != 1 {
 		t.Errorf("group expansions = %d, want 1 with the second served from the cache", googleClient.groupCalls)
+	}
+}
+
+// failingReadCache stores values but fails every read.
+type failingReadCache struct{ cache.Cache }
+
+func (failingReadCache) Get(context.Context, string) (any, error) {
+	return nil, errors.New("cache unavailable")
+}
+
+func TestGetFilePermissionsTreatsACacheFailureAsAMiss(t *testing.T) {
+	googleClient := &stubGoogle{
+		permissions: []*drive.Permission{
+			userGrant("jdoe@example.com", "reader"),
+			{Type: "group", Role: "writer", EmailAddress: "team@example.com"},
+		},
+		groups: map[string][]string{"team@example.com": {"asmith@example.com"}},
+	}
+	stub := &stubLDAP{uids: map[string]string{"jdoe@example.com": "jdoe", "asmith@example.com": "asmith"}}
+	client, recorder := newTestClient(t, googleClient, stub)
+	client.cacheClient = failingReadCache{Cache: recorder}
+
+	for range 2 {
+		got, _, err := client.GetFilePermissions(context.Background(), "file-1", 1)
+		if err != nil {
+			t.Fatalf("GetFilePermissions() error = %v", err)
+		}
+		want := []Permission{
+			{Type: "user", Role: "reader", UID: "jdoe"},
+			{Type: "user", Role: "writer", UID: "asmith"},
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("permissions = %+v, want %+v", got, want)
+		}
+	}
+	if len(stub.lookups) != 4 || googleClient.groupCalls != 2 {
+		t.Errorf("LDAP lookups = %d, group expansions = %d, want every read to fall through (4, 2)",
+			len(stub.lookups), googleClient.groupCalls)
+	}
+}
+
+func TestIsServiceAccount(t *testing.T) {
+	tests := []struct {
+		email string
+		want  bool
+	}{
+		{email: "robot@project.iam.gserviceaccount.com", want: true},
+		{email: "Robot@Project.IAM.GServiceAccount.com", want: true},
+		{email: "iam.gserviceaccount.com@example.com", want: false},
+		{email: "jdoe@example.com", want: false},
+		{email: "not-an-address", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.email, func(t *testing.T) {
+			if got := isServiceAccount(tt.email); got != tt.want {
+				t.Errorf("isServiceAccount(%q) = %v, want %v", tt.email, got, tt.want)
+			}
+		})
 	}
 }
 
