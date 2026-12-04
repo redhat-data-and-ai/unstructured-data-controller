@@ -21,9 +21,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/awsclienthandler"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/filestatus"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -297,4 +299,61 @@ func s3Destination(pipeline *operatorv1alpha1.UnstructuredDataPipeline) *operato
 		return &stage.DestinationSyncerConfig.S3DestinationConfig
 	}
 	return nil
+}
+
+func (c *Client) GetFileStatusQueryConfig(
+	ctx context.Context, name string,
+) (*filestatus.QueryConfig, error) {
+	pipeline := &operatorv1alpha1.UnstructuredDataPipeline{}
+	err := c.client.Get(ctx, client.ObjectKey{
+		Namespace: pipelineNamespace(),
+		Name:      name,
+	}, pipeline)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get pipeline %q: %w", name, err)
+	}
+	return fileStatusQueryConfig(pipeline)
+}
+
+// fileStatusQueryConfig splits the pipeline's stages that record their files in
+// Snowflake into the source, the first SourceCrawler among them wherever the
+// spec lists it, and the rest in pipeline order. Errors if no SourceCrawler
+// stage records its files.
+func fileStatusQueryConfig(pipeline *operatorv1alpha1.UnstructuredDataPipeline) (*filestatus.QueryConfig, error) {
+	sourceIndex := slices.IndexFunc(pipeline.Spec.Stages, func(stage operatorv1alpha1.PipelineStage) bool {
+		return stage.Type == operatorv1alpha1.StageTypeSourceCrawler && recordsFilesInSnowflake(stage)
+	})
+	if sourceIndex < 0 {
+		return nil, fmt.Errorf("pipeline %q has no SourceCrawler stage with a Snowflake query config", pipeline.Name)
+	}
+	source := pipeline.Spec.Stages[sourceIndex]
+
+	cfg := &filestatus.QueryConfig{
+		ProviderType: filestatus.StatusQuerierType(source.QueryConfig.Type),
+		Source:       snowflakeStageMV(source),
+	}
+	for i, stage := range pipeline.Spec.Stages {
+		if i == sourceIndex || !recordsFilesInSnowflake(stage) {
+			continue
+		}
+		cfg.Stages = append(cfg.Stages, snowflakeStageMV(stage))
+	}
+	return cfg, nil
+}
+
+func recordsFilesInSnowflake(stage operatorv1alpha1.PipelineStage) bool {
+	return stage.QueryConfig != nil && stage.QueryConfig.Snowflake != nil
+}
+
+// snowflakeStageMV locates a stage's records by its own database and schema,
+// which need not match any other stage's. The stage must have a Snowflake query config.
+func snowflakeStageMV(stage operatorv1alpha1.PipelineStage) filestatus.StageMV {
+	snowflakeQuery := stage.QueryConfig.Snowflake
+	return filestatus.StageMV{
+		Name:     stage.Name,
+		Type:     string(stage.Type),
+		Database: snowflakeQuery.Database,
+		Schema:   snowflakeQuery.Schema,
+		Table:    snowflakeQuery.Table,
+	}
 }
