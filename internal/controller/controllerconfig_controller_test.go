@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -25,6 +26,8 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/yaml"
+
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive/ldap"
 )
 
 const operatorSecretSamplePath = "../../config/samples/unstructured-secret.yaml"
@@ -87,5 +90,80 @@ func TestSampleSecretDeclaresNoUnreadVLMKey(t *testing.T) {
 		}
 		assert.Contains(t, []string{"VLM_API_KEY", vlmPipelineAPIKeySecretKey}, key,
 			"the sample declares a model credential no code reads")
+	}
+}
+
+// fakeLDAPClient stands in for an open LDAP client. The tests never call it.
+type fakeLDAPClient struct{ ldap.Client }
+
+func TestOpenLDAPClient(t *testing.T) {
+	openConfig := ldap.Config{
+		Server:       "ldap://ldap.example.com:389",
+		BindUserName: "reader",
+		BindPassword: "bind-password-under-test",
+		Attributes:   []string{"uid", "mail"},
+	}
+	rotatedPassword := openConfig
+	rotatedPassword.BindPassword = "rotated-password-under-test"
+	errDial := errors.New("dial failed")
+	openClient := &fakeLDAPClient{}
+
+	tests := []struct {
+		name       string
+		openClient ldap.Client
+		cfg        ldap.Config
+		initErr    error
+		wantOpened bool
+	}{
+		{name: "the first reconcile opens a client", cfg: openConfig, wantOpened: true},
+		{name: "an unchanged configuration keeps the open client", openClient: openClient, cfg: openConfig},
+		{
+			name:       "a rotated bind password opens a new client",
+			openClient: openClient,
+			cfg:        rotatedPassword,
+			wantOpened: true,
+		},
+		{
+			name:       "a client that fails to open leaves the previous one in place",
+			openClient: openClient,
+			cfg:        rotatedPassword,
+			initErr:    errDial,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			previousClient, previousConfig := LDAPClient, ldapClientConfig
+			t.Cleanup(func() { LDAPClient, ldapClientConfig = previousClient, previousConfig })
+			LDAPClient, ldapClientConfig = tt.openClient, openConfig
+
+			newClient := &fakeLDAPClient{}
+			initCalls := 0
+			initLDAP := func(ldap.Config) (ldap.Client, error) {
+				initCalls++
+				if tt.initErr != nil {
+					return nil, tt.initErr
+				}
+				return newClient, nil
+			}
+
+			err := openLDAPClient(tt.cfg, initLDAP)
+			if tt.initErr != nil {
+				require.ErrorIs(t, err, tt.initErr)
+				assert.Same(t, openClient, LDAPClient)
+				assert.Equal(t, openConfig, ldapClientConfig,
+					"the failed configuration must not be recorded, or the next reconcile would not retry it")
+				return
+			}
+			require.NoError(t, err)
+			if tt.wantOpened {
+				assert.Equal(t, 1, initCalls)
+				assert.Same(t, newClient, LDAPClient)
+				assert.Equal(t, tt.cfg, ldapClientConfig)
+				return
+			}
+			assert.Zero(t, initCalls, "an unchanged configuration must not open another connection")
+			assert.Same(t, openClient, LDAPClient)
+		})
 	}
 }

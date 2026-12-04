@@ -241,6 +241,19 @@ type FailedRootFolder struct {
 	Error    string
 }
 
+// unreadableItems counts what a crawl could not read: failed root folders, and
+// folders, files or shortcut targets inside the roots that did crawl.
+func unreadableItems(failedRoots []FailedRootFolder, crawls []*gdrive.CrawlResult) int {
+	count := len(failedRoots)
+	for _, crawl := range crawls {
+		count += len(crawl.InaccessibleItems.Folders) +
+			len(crawl.InaccessibleItems.Files) +
+			len(crawl.InaccessibleItems.ShortcutTargetFolders) +
+			len(crawl.InaccessibleItems.ShortcutTargetFiles)
+	}
+	return count
+}
+
 // GDriveSource implements DataSource for Google Drive folders.
 type GDriveSource struct {
 	GDriveClient        *gdrive.Client
@@ -288,6 +301,7 @@ func (g *GDriveSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.F
 	// Merge and filter crawl records to only successful non-folder files
 	var fileRecords []gdrive.CrawlRecord
 	seen := make(map[string]bool)
+	crawls := make([]*gdrive.CrawlResult, 0, len(results))
 	for i, r := range results {
 		if r.err != nil {
 			logger.Error(r.err, "folder crawl failed", "folderID", g.FolderIDs[i])
@@ -297,6 +311,7 @@ func (g *GDriveSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.F
 			})
 			continue
 		}
+		crawls = append(crawls, r.result)
 		for _, record := range r.result.Records {
 			if record.Status != "successful" {
 				continue
@@ -318,7 +333,7 @@ func (g *GDriveSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.F
 	}
 
 	if len(g.FailedRootFolders) == len(g.FolderIDs) {
-		return nil, errors.New("all configured root folders are inaccessible (service account may lack access)")
+		return nil, errors.New("all configured root folders are inaccessible (the pipeline's Google account may lack access)")
 	}
 
 	logger.Info("gdrive crawl complete, starting file download",
@@ -374,9 +389,13 @@ func (g *GDriveSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.F
 	}
 	_ = dlGroup.Wait()
 
-	// Phase 3: Garbage collection — delete files and permissions no longer in source
-	localFiles, err := fs.ListFilesInPath(ctx, g.OutputDir)
-	if err != nil {
+	// Phase 3: Garbage collection: delete files and permissions no longer in source.
+	// Only after a crawl that read every folder: the files under one it could not
+	// read are missing from currentFiles, yet may well still exist.
+	if unreadable := unreadableItems(g.FailedRootFolders, crawls); unreadable > 0 {
+		logger.Info("skipping garbage collection, the crawl could not read every folder",
+			"unreadableItems", unreadable, "outputDir", g.OutputDir)
+	} else if localFiles, err := fs.ListFilesInPath(ctx, g.OutputDir); err != nil {
 		logger.Error(err, "failed to list files in filestore for gc", "outputDir", g.OutputDir)
 	} else {
 		permissionsPrefix := path.Join(g.OutputDir, "permissions") + "/"

@@ -14,6 +14,14 @@ rules:
   - get
   - list
   - watch
+# Read ControllerConfig to find a controller-level Google account a pipeline
+# crawls with, whether the controller has verified it, and the Secret it is in.
+- apiGroups:
+  - operator.dataverse.redhat.com
+  resources:
+  - controllerconfigs
+  verbs:
+  - get
 # Read the destination credentials a pipeline names, to fetch the page image
 # a citation points at.
 #

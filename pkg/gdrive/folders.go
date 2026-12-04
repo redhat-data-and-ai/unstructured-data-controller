@@ -64,8 +64,8 @@ const MaxScopedFolders = 250
 var ErrTooManyFolders = errors.New("folder tree is too large to search in one query")
 
 // ErrFolderUnreachable means a declared folder could not be read, usually
-// because nobody shared it with the service account.
-var ErrFolderUnreachable = errors.New("folder is not reachable by the service account")
+// because nobody shared it with the pipeline's Google account.
+var ErrFolderUnreachable = errors.New("folder is not reachable by the pipeline's Google account")
 
 // SubfolderLister lists the folders directly inside a folder, and names one.
 //

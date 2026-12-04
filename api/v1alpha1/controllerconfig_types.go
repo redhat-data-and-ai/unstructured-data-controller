@@ -41,6 +41,8 @@ import (
 //	    maxRetries: 3
 //	    concurrentFolders: 5
 //	    concurrentDownloads: 10
+//	    workspaceUser:                       # optional, for credentialsFrom: controllerWorkspaceUser
+//	      email: drive-crawler@example.com
 //	status:
 //	  conditions:
 //	    - type: ConfigReady
@@ -49,6 +51,12 @@ import (
 
 const (
 	ConfigCondition = "ConfigReady"
+	// GoogleDriveServiceAccountCondition reports whether googleDriveConfig.serviceAccount is usable.
+	GoogleDriveServiceAccountCondition = "GoogleDriveServiceAccountReady"
+	// GoogleDriveWorkspaceUserCondition reports whether googleDriveConfig.workspaceUser is usable.
+	GoogleDriveWorkspaceUserCondition = "GoogleDriveWorkspaceUserReady"
+	// ControllerConfigName is the name every reconciler looks the ControllerConfig up by.
+	ControllerConfigName = "controllerconfig"
 )
 
 // ControllerConfigSpec defines the desired state of ControllerConfig.
@@ -156,6 +164,76 @@ type GoogleDriveControllerConfig struct {
 	// ConcurrentDownloads is the maximum number of files to download concurrently. Defaults to 10.
 	// +optional
 	ConcurrentDownloads int `json:"concurrentDownloads,omitempty"`
+	// ServiceAccount declares a GCP service account that pipelines crawl with when
+	// they set credentialsFrom: controllerServiceAccount. Its key is read from
+	// GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON in the controller Secret.
+	// +kubebuilder:validation:XValidation:rule="self.email.endsWith('.gserviceaccount.com')",message="serviceAccount.email must be a service account address"
+	// +optional
+	ServiceAccount *GoogleDriveAccount `json:"serviceAccount,omitempty"`
+	// WorkspaceUser declares a Google Workspace user that pipelines crawl with when
+	// they set credentialsFrom: controllerWorkspaceUser. Unlike a service account it
+	// belongs to the organization, so folders in Shared Drives closed to outside
+	// sharing can be shared with it. Its OAuth client and refresh token are read
+	// from GOOGLE_DRIVE_WORKSPACE_USER_JSON in the controller Secret.
+	// +kubebuilder:validation:XValidation:rule="!self.email.endsWith('.gserviceaccount.com')",message="workspaceUser.email must be a user address, not a service account"
+	// +optional
+	WorkspaceUser *GoogleDriveAccount `json:"workspaceUser,omitempty"`
+}
+
+// GoogleDriveAccount is a Google account the controller crawls with on behalf of pipelines.
+type GoogleDriveAccount struct {
+	// Email is the account's address. A credential that belongs to any other
+	// account is refused, which catches a key or token minted for the wrong one.
+	// +kubebuilder:validation:MinLength=3
+	Email string `json:"email"`
+}
+
+// DeclaredAccount returns the account a controller-level credentials source
+// names, or nil when ControllerConfig does not declare it.
+func (c *GoogleDriveControllerConfig) DeclaredAccount(source GoogleDriveCredentialsSource) *GoogleDriveAccount {
+	if c == nil {
+		return nil
+	}
+	switch source {
+	case CredentialsFromControllerServiceAccount:
+		return c.ServiceAccount
+	case CredentialsFromControllerWorkspaceUser:
+		return c.WorkspaceUser
+	default:
+		return nil
+	}
+}
+
+// IsControllerAccount reports whether the source names an account declared in
+// ControllerConfig rather than the pipeline Secret.
+func (s GoogleDriveCredentialsSource) IsControllerAccount() bool {
+	return s.ConditionType() != ""
+}
+
+// ControllerAccountField is the googleDriveConfig field of ControllerConfig that
+// declares the source's account, or "" for pipelineSecret.
+func (s GoogleDriveCredentialsSource) ControllerAccountField() string {
+	switch s {
+	case CredentialsFromControllerServiceAccount:
+		return "serviceAccount"
+	case CredentialsFromControllerWorkspaceUser:
+		return "workspaceUser"
+	default:
+		return ""
+	}
+}
+
+// ConditionType is the ControllerConfig condition reporting whether the source's
+// account is usable, or "" for pipelineSecret.
+func (s GoogleDriveCredentialsSource) ConditionType() string {
+	switch s {
+	case CredentialsFromControllerServiceAccount:
+		return GoogleDriveServiceAccountCondition
+	case CredentialsFromControllerWorkspaceUser:
+		return GoogleDriveWorkspaceUserCondition
+	default:
+		return ""
+	}
 }
 
 // LDAPConfig holds configuration for connecting to an LDAP server for identity resolution.

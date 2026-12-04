@@ -83,6 +83,45 @@ spec:
                     description: MaxRetries is the maximum number of retries for Google
                       API calls. Defaults to 3.
                     type: integer
+                  serviceAccount:
+                    description: |-
+                      ServiceAccount declares a GCP service account that pipelines crawl with when
+                      they set credentialsFrom: controllerServiceAccount. Its key is read from
+                      GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON in the controller Secret.
+                    properties:
+                      email:
+                        description: |-
+                          Email is the account's address. A credential that belongs to any other
+                          account is refused, which catches a key or token minted for the wrong one.
+                        minLength: 3
+                        type: string
+                    required:
+                    - email
+                    type: object
+                    x-kubernetes-validations:
+                    - message: serviceAccount.email must be a service account address
+                      rule: self.email.endsWith('.gserviceaccount.com')
+                  workspaceUser:
+                    description: |-
+                      WorkspaceUser declares a Google Workspace user that pipelines crawl with when
+                      they set credentialsFrom: controllerWorkspaceUser. Unlike a service account it
+                      belongs to the organization, so folders in Shared Drives closed to outside
+                      sharing can be shared with it. Its OAuth client and refresh token are read
+                      from GOOGLE_DRIVE_WORKSPACE_USER_JSON in the controller Secret.
+                    properties:
+                      email:
+                        description: |-
+                          Email is the account's address. A credential that belongs to any other
+                          account is refused, which catches a key or token minted for the wrong one.
+                        minLength: 3
+                        type: string
+                    required:
+                    - email
+                    type: object
+                    x-kubernetes-validations:
+                    - message: workspaceUser.email must be a user address, not a service
+                        account
+                      rule: '!self.email.endsWith(''.gserviceaccount.com'')'
                 type: object
               ldapConfig:
                 description: ldap

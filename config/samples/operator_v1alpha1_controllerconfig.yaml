@@ -31,3 +31,10 @@ spec:
   #   maxRetries: 3
   #   concurrentFolders: 5
   #   concurrentDownloads: 10
+  #   # Optional accounts pipelines can crawl with via credentialsFrom. Each
+  #   # credential is read from the Secret named by secretRef and must belong
+  #   # to the address declared here.
+  #   serviceAccount:            # GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON
+  #     email: crawler@your-project.iam.gserviceaccount.com
+  #   workspaceUser:             # GOOGLE_DRIVE_WORKSPACE_USER_JSON
+  #     email: drive-crawler@example.com
