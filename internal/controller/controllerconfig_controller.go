@@ -152,6 +152,11 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		if err := r.Get(ctx,
 			types.NamespacedName{Name: config.Spec.SecretRef, Namespace: req.Namespace}, secret); err != nil {
 			logger.Error(err, fmt.Sprintf("error fetching secret %s, retrying in 10 seconds", config.Spec.SecretRef))
+			// The controller-level accounts' credentials are in this Secret, so
+			// none stays usable while it cannot be read.
+			if _, patchErr := r.reconcileGoogleDriveAccounts(ctx, &config, nil); patchErr != nil {
+				return ctrl.Result{}, patchErr
+			}
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
 	}
@@ -219,20 +224,8 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	// the rest of the config is still good for every other pipeline. Checked
 	// before the steps below that can return early, so a removed or replaced
 	// account never stays usable while one of them keeps failing.
-	accountChecks := verifyGoogleDriveAccounts(ctx, config.Spec.GoogleDriveConfig, secret.Data,
-		probeGoogleAccount(googleDriveMaxRetries(config.Spec.GoogleDriveConfig)))
-	publishGoogleDriveAccounts(accountChecks)
-	for _, check := range accountChecks {
-		if check.account.declared {
-			logger.Info("checked controller-level Google Drive account",
-				"account", check.source.ControllerAccountField(), "reason", check.condition.Reason)
-		}
-	}
-	// Patched on every reconcile, so an account condition that changed is
-	// written even when the config itself was already up to date.
-	if err := controllerutils.StatusPatch(ctx, r.Client, &config, func() {
-		setGoogleDriveAccountConditions(&config, accountChecks)
-	}); err != nil {
+	accountChecks, err := r.reconcileGoogleDriveAccounts(ctx, &config, secret.Data)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -259,15 +252,18 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
 
-		cacheBuilt, err := setCacheClient(cacheRevision{
-			generation:     config.Generation,
-			forceReconcile: config.Labels[controllerutils.ForceReconcileLabel],
-		}, ldapOpened)
+		_, forceReconcile := config.Labels[controllerutils.ForceReconcileLabel]
+		cacheBuilt, err := setCacheClient(config.Generation, forceReconcile, ldapOpened)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		if cacheBuilt {
 			logger.Info("LDAP client and cache initialized")
+		}
+		if forceReconcile {
+			if err := r.removeForceReconcileLabel(ctx, &config); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 	}
 
@@ -299,10 +295,47 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		logger.Info("successfully updated controllerConfig CR status", "status", config.Status)
 	}
 
-	if googleDriveAccountsNeedRetry(accountChecks) {
-		return ctrl.Result{RequeueAfter: googleDriveAccountRetryInterval}, nil
+	return ctrl.Result{RequeueAfter: googleDriveAccountsRetryAfter(accountChecks)}, nil
+}
+
+// reconcileGoogleDriveAccounts checks the controller-level Google Drive accounts
+// against secretData, publishes the result to SourceCrawlers and records it on
+// the ControllerConfig.
+func (r *ControllerConfigReconciler) reconcileGoogleDriveAccounts(
+	ctx context.Context, config *operatorv1alpha1.ControllerConfig, secretData map[string][]byte,
+) ([]googleDriveAccountCheck, error) {
+	logger := log.FromContext(ctx)
+	accountChecks := verifyGoogleDriveAccounts(ctx, config.Spec.GoogleDriveConfig, secretData,
+		probeGoogleAccount(googleDriveMaxRetries(config.Spec.GoogleDriveConfig)))
+	publishGoogleDriveAccounts(accountChecks)
+	for _, check := range accountChecks {
+		if check.account.declared {
+			logger.Info("checked controller-level Google Drive account",
+				"account", check.source.ControllerAccountField(), "reason", check.condition.Reason)
+		}
 	}
-	return ctrl.Result{}, nil
+	// Patched on every reconcile, so an account condition that changed is
+	// written even when the config itself was already up to date.
+	if err := controllerutils.StatusPatch(ctx, r.Client, config, func() {
+		setGoogleDriveAccountConditions(config, accountChecks)
+	}); err != nil {
+		return nil, err
+	}
+	return accountChecks, nil
+}
+
+// removeForceReconcileLabel removes the force-reconcile label once the reconcile
+// has acted on it. The label's predicate only fires when the label is added, so
+// this makes adding it again a fresh request.
+func (r *ControllerConfigReconciler) removeForceReconcileLabel(
+	ctx context.Context, config *operatorv1alpha1.ControllerConfig,
+) error {
+	patch := client.MergeFrom(config.DeepCopy())
+	delete(config.Labels, controllerutils.ForceReconcileLabel)
+	if err := r.Patch(ctx, config, patch); err != nil {
+		return fmt.Errorf("removing the %s label: %w", controllerutils.ForceReconcileLabel, err)
+	}
+	return nil
 }
 
 // googleDriveMaxRetries is the retry budget for Google API calls, as the
@@ -368,21 +401,15 @@ func openLDAPClient(cfg ldap.Config, initLDAP func(ldap.Config) (ldap.Client, er
 	return true, nil
 }
 
-// cacheRevision is the ControllerConfig state CacheClient was built for.
-type cacheRevision struct {
-	generation     int64
-	forceReconcile string
-}
+// cacheBuiltForGeneration is the ControllerConfig generation CacheClient was built for.
+var cacheBuiltForGeneration int64
 
-// cacheBuiltFor is the revision CacheClient was built for.
-var cacheBuiltFor cacheRevision
-
-// setCacheClient builds a new CacheClient when LDAP reopened or the config was
-// edited or force-reconciled, and reports whether it did. Group memberships are
-// cached with no expiry, so an edit or force-reconcile is how an admin
-// refreshes them; account retries and Secret changes keep the shared cache.
-func setCacheClient(revision cacheRevision, ldapOpened bool) (bool, error) {
-	if !ldapOpened && CacheClient != nil && revision == cacheBuiltFor {
+// setCacheClient builds a new CacheClient when LDAP reopened, the config was
+// edited or a force-reconcile was requested, and reports whether it did. Group
+// memberships are cached with no expiry, so an edit or force-reconcile is how an
+// admin refreshes them; account retries and Secret changes keep the shared cache.
+func setCacheClient(generation int64, forceReconcile, ldapOpened bool) (bool, error) {
+	if !ldapOpened && !forceReconcile && CacheClient != nil && generation == cacheBuiltForGeneration {
 		return false, nil
 	}
 	cacheClient, err := pkgcache.New(&pkgcache.Config{
@@ -396,7 +423,7 @@ func setCacheClient(revision cacheRevision, ldapOpened bool) (bool, error) {
 		return false, fmt.Errorf("failed to create cache client: %w", err)
 	}
 	CacheClient = cacheClient
-	cacheBuiltFor = revision
+	cacheBuiltForGeneration = generation
 	return true, nil
 }
 

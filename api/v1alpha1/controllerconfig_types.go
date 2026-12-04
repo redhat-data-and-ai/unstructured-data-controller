@@ -174,7 +174,8 @@ type GoogleDriveControllerConfig struct {
 	// they set credentialsFrom: controllerWorkspaceUser. Unlike a service account it
 	// belongs to the organization, so folders in Shared Drives closed to outside
 	// sharing can be shared with it. Its OAuth client and refresh token are read
-	// from GOOGLE_DRIVE_WORKSPACE_USER_JSON in the controller Secret.
+	// from GOOGLE_DRIVE_WORKSPACE_USER_JSON in the controller Secret. Use an
+	// account that no person signs in as: crawls leave it out of every file's readers.
 	// +kubebuilder:validation:XValidation:rule="!self.email.endsWith('.gserviceaccount.com')",message="workspaceUser.email must be a user address, not a service account"
 	// +optional
 	WorkspaceUser *GoogleDriveAccount `json:"workspaceUser,omitempty"`

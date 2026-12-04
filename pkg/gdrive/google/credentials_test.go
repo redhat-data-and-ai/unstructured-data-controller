@@ -34,6 +34,7 @@ import (
 
 	"cloud.google.com/go/auth"
 	drive "google.golang.org/api/drive/v3"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 )
 
@@ -401,18 +402,20 @@ func TestNewClientFromCredentialBuildsGroupLookupsOnlyForServiceAccounts(t *test
 func TestGetGroupMembersFailsWithoutGroupAccess(t *testing.T) {
 	client := &Client{}
 
-	if _, err := client.GetGroupMembers(context.Background(), "team@example.com"); err == nil {
-		t.Fatal("expected an error from a client with no Cloud Identity service")
+	_, err := client.GetGroupMembers(context.Background(), "team@example.com")
+	if err == nil || !strings.Contains(err.Error(), "group lookup needs a client built from a service account") {
+		t.Fatalf("GetGroupMembers() error = %v, want one saying a service account is needed", err)
 	}
 }
 
 func TestAccountEmailAsksDrive(t *testing.T) {
 	tests := []struct {
-		name    string
-		status  int
-		body    string
-		want    string
-		wantErr bool
+		name        string
+		status      int
+		body        string
+		want        string
+		wantErr     string
+		wantAPICode int
 	}{
 		{
 			name:   "Drive reports the address",
@@ -420,12 +423,18 @@ func TestAccountEmailAsksDrive(t *testing.T) {
 			body:   `{"user":{"emailAddress":"` + testUserEmail + `"}}`,
 			want:   testUserEmail,
 		},
-		{name: "Drive reports no address", status: http.StatusOK, body: `{"user":{}}`, wantErr: true},
 		{
-			name:    "Drive refuses the token",
-			status:  http.StatusUnauthorized,
-			body:    `{"error":{"code":401,"message":"Invalid Credentials"}}`,
-			wantErr: true,
+			name:    "Drive reports no address",
+			status:  http.StatusOK,
+			body:    `{"user":{}}`,
+			wantErr: "drive reported no address for this credential",
+		},
+		{
+			name:        "Drive refuses the token",
+			status:      http.StatusUnauthorized,
+			body:        `{"error":{"code":401,"message":"Invalid Credentials"}}`,
+			wantErr:     "failed to read the account address from Drive",
+			wantAPICode: http.StatusUnauthorized,
 		},
 	}
 
@@ -451,9 +460,13 @@ func TestAccountEmailAsksDrive(t *testing.T) {
 			client := &Client{driveService: service}
 
 			got, err := client.AccountEmail(context.Background(), 0)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("AccountEmail() = %q, want an error", got)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("AccountEmail() = %q, %v; want an error containing %q", got, err, tt.wantErr)
+				}
+				var apiErr *googleapi.Error
+				if tt.wantAPICode != 0 && (!errors.As(err, &apiErr) || apiErr.Code != tt.wantAPICode) {
+					t.Errorf("AccountEmail() error = %v, want it to wrap a Drive %d", err, tt.wantAPICode)
 				}
 				return
 			}

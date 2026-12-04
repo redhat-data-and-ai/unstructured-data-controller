@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/auth"
 	"github.com/stretchr/testify/assert"
@@ -30,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive/google"
@@ -88,12 +90,12 @@ func TestVerifyGoogleDriveAccount(t *testing.T) {
 	secretData := map[string][]byte{google.ControllerWorkspaceUser.SecretKey: testUserCredentialJSON}
 
 	tests := []struct {
-		name       string
-		secretData map[string][]byte
-		probe      accountProbe
-		wantReason string
-		wantUsable bool
-		wantRetry  bool
+		name           string
+		secretData     map[string][]byte
+		probe          accountProbe
+		wantReason     string
+		wantUsable     bool
+		wantRetryAfter time.Duration
 	}{
 		{
 			name:       "an accepted credential for the declared address is verified",
@@ -129,18 +131,20 @@ func TestVerifyGoogleDriveAccount(t *testing.T) {
 			wantReason: reasonAccountMismatch,
 		},
 		{
-			name:       "a token Google rejects",
-			secretData: secretData,
-			probe:      probeReturning("", fmt.Errorf("AccountEmail: %w", errTokenRejected)),
-			wantReason: reasonAccountTokenRejected,
+			// Usually for good, but a brand-new key is rejected for a while too,
+			// and nothing else would ever check it again.
+			name:           "a token Google rejects",
+			secretData:     secretData,
+			probe:          probeReturning("", fmt.Errorf("AccountEmail: %w", errTokenRejected)),
+			wantReason:     reasonAccountTokenRejected,
+			wantRetryAfter: googleDriveTokenRecheckInterval,
 		},
 		{
-			// Unlike the others, this may pass on its own, so it is retried.
-			name:       "Drive cannot be reached",
-			secretData: secretData,
-			probe:      probeReturning("", errors.New("dial tcp: connection refused")),
-			wantReason: reasonAccountVerificationFailed,
-			wantRetry:  true,
+			name:           "Drive cannot be reached",
+			secretData:     secretData,
+			probe:          probeReturning("", errors.New("dial tcp: connection refused")),
+			wantReason:     reasonAccountVerificationFailed,
+			wantRetryAfter: googleDriveAccountRetryInterval,
 		},
 	}
 
@@ -155,9 +159,90 @@ func TestVerifyGoogleDriveAccount(t *testing.T) {
 			assert.Equal(t, operatorv1alpha1.GoogleDriveWorkspaceUserCondition, check.condition.Type)
 			assert.Equal(t, tt.wantUsable, check.account.credential != nil)
 			assert.Equal(t, tt.wantUsable, check.condition.Status == metav1.ConditionTrue)
-			assert.Equal(t, tt.wantRetry, googleDriveAccountsNeedRetry(checks))
+			assert.Equal(t, tt.wantRetryAfter, googleDriveAccountsRetryAfter(checks))
 		})
 	}
+}
+
+func TestGoogleDriveAccountsRetryAfter(t *testing.T) {
+	rejected := googleDriveAccountCheck{retryAfter: googleDriveTokenRecheckInterval}
+	unreachable := googleDriveAccountCheck{retryAfter: googleDriveAccountRetryInterval}
+	verified := googleDriveAccountCheck{}
+
+	tests := []struct {
+		name   string
+		checks []googleDriveAccountCheck
+		want   time.Duration
+	}{
+		{name: "the sooner of two retries wins", checks: []googleDriveAccountCheck{rejected, unreachable}, want: time.Minute},
+		{name: "a check with no retry does not cancel another's", checks: []googleDriveAccountCheck{verified, rejected},
+			want: 10 * time.Minute},
+		{name: "nothing to retry", checks: []googleDriveAccountCheck{verified, verified}, want: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, googleDriveAccountsRetryAfter(tt.checks))
+		})
+	}
+}
+
+// Crawls that failed while an account was unusable are woken when its condition
+// turns True, and on no other ControllerConfig change.
+func TestGoogleDriveAccountBecameReady(t *testing.T) {
+	configWith := func(conditions ...metav1.Condition) *operatorv1alpha1.ControllerConfig {
+		return &operatorv1alpha1.ControllerConfig{Status: operatorv1alpha1.ControllerConfigStatus{Conditions: conditions}}
+	}
+	condition := func(conditionType string, status metav1.ConditionStatus) metav1.Condition {
+		return metav1.Condition{Type: conditionType, Status: status}
+	}
+	workspaceUser := operatorv1alpha1.GoogleDriveWorkspaceUserCondition
+
+	tests := []struct {
+		name          string
+		before, after *operatorv1alpha1.ControllerConfig
+		want          bool
+	}{
+		{
+			name:   "an account fixed after it failed",
+			before: configWith(condition(workspaceUser, metav1.ConditionFalse)),
+			after:  configWith(condition(workspaceUser, metav1.ConditionTrue)),
+			want:   true,
+		},
+		{
+			name:   "an account declared and verified",
+			before: configWith(),
+			after:  configWith(condition(operatorv1alpha1.GoogleDriveServiceAccountCondition, metav1.ConditionTrue)),
+			want:   true,
+		},
+		{
+			name:   "an account verified again",
+			before: configWith(condition(workspaceUser, metav1.ConditionTrue)),
+			after:  configWith(condition(workspaceUser, metav1.ConditionTrue)),
+		},
+		{
+			name:   "an account that stopped being usable",
+			before: configWith(condition(workspaceUser, metav1.ConditionTrue)),
+			after:  configWith(condition(workspaceUser, metav1.ConditionFalse)),
+		},
+		{
+			name:   "another condition turning True",
+			before: configWith(condition(operatorv1alpha1.ConfigCondition, metav1.ConditionFalse)),
+			after:  configWith(condition(operatorv1alpha1.ConfigCondition, metav1.ConditionTrue)),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := googleDriveAccountBecameReady().Update(event.UpdateEvent{ObjectOld: tt.before, ObjectNew: tt.after})
+			assert.Equal(t, tt.want, got)
+		})
+	}
+
+	t.Run("a ControllerConfig seen for the first time", func(t *testing.T) {
+		created := configWith(condition(workspaceUser, metav1.ConditionTrue))
+		assert.False(t, googleDriveAccountBecameReady().Create(event.CreateEvent{Object: created}))
+	})
 }
 
 // Nothing is checked, and nothing is reported, for an account no one declared.
@@ -307,8 +392,10 @@ func TestGoogleDriveAccountError(t *testing.T) {
 // code under test makes.
 type fakeReader struct {
 	client.Client
-	secret  *corev1.Secret
-	configs []operatorv1alpha1.ControllerConfig
+	secret   *corev1.Secret
+	configs  []operatorv1alpha1.ControllerConfig
+	crawlers []operatorv1alpha1.SourceCrawler
+	listErr  error
 }
 
 func (f *fakeReader) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
@@ -321,16 +408,26 @@ func (f *fakeReader) Get(_ context.Context, key client.ObjectKey, obj client.Obj
 }
 
 func (f *fakeReader) List(_ context.Context, list client.ObjectList, opts ...client.ListOption) error {
-	configs, ok := list.(*operatorv1alpha1.ControllerConfigList)
-	if !ok {
-		return fmt.Errorf("unexpected List of %T", list)
+	if f.listErr != nil {
+		return f.listErr
 	}
 	listOptions := &client.ListOptions{}
 	listOptions.ApplyOptions(opts)
-	for _, config := range f.configs {
-		if config.Namespace == listOptions.Namespace {
-			configs.Items = append(configs.Items, config)
+	switch items := list.(type) {
+	case *operatorv1alpha1.ControllerConfigList:
+		for _, config := range f.configs {
+			if config.Namespace == listOptions.Namespace {
+				items.Items = append(items.Items, config)
+			}
 		}
+	case *operatorv1alpha1.SourceCrawlerList:
+		for _, crawler := range f.crawlers {
+			if crawler.Namespace == listOptions.Namespace {
+				items.Items = append(items.Items, crawler)
+			}
+		}
+	default:
+		return fmt.Errorf("unexpected List of %T", list)
 	}
 	return nil
 }
@@ -411,5 +508,66 @@ func TestSourceCrawlerGoogleDriveCredential(t *testing.T) {
 	t.Run("an unknown source is refused", func(t *testing.T) {
 		_, err := reconciler.googleDriveCredential(context.Background(), crawler, "somewhere")
 		require.ErrorContains(t, err, "unsupported credentialsFrom")
+	})
+}
+
+// When a controller-level account turns usable, only the crawls that failed on it
+// are woken: a healthy crawl would otherwise crawl Drive again for nothing.
+func TestFindControllerAccountDependents(t *testing.T) {
+	failed := []metav1.Condition{{Type: operatorv1alpha1.SourceCrawlerCondition, Status: metav1.ConditionFalse}}
+	ready := []metav1.Condition{{Type: operatorv1alpha1.SourceCrawlerCondition, Status: metav1.ConditionTrue}}
+	driveCrawler := func(name string, credentialsFrom operatorv1alpha1.GoogleDriveCredentialsSource,
+		conditions []metav1.Condition) operatorv1alpha1.SourceCrawler {
+		return operatorv1alpha1.SourceCrawler{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testDriveNamespace},
+			Spec: operatorv1alpha1.SourceCrawlerSpec{SourceCrawlerConfig: operatorv1alpha1.SourceCrawlerConfig{
+				Type:              operatorv1alpha1.TypeGoogleDrive,
+				GoogleDriveConfig: &operatorv1alpha1.GoogleDriveConfig{CredentialsFrom: &credentialsFrom},
+			}},
+			Status: operatorv1alpha1.SourceCrawlerStatus{Conditions: conditions},
+		}
+	}
+	gitCrawler := operatorv1alpha1.SourceCrawler{
+		ObjectMeta: metav1.ObjectMeta{Name: "git", Namespace: testDriveNamespace},
+		Spec: operatorv1alpha1.SourceCrawlerSpec{SourceCrawlerConfig: operatorv1alpha1.SourceCrawlerConfig{
+			Type: operatorv1alpha1.TypeGit,
+		}},
+		Status: operatorv1alpha1.SourceCrawlerStatus{Conditions: failed},
+	}
+	elsewhere := driveCrawler("elsewhere", operatorv1alpha1.CredentialsFromControllerWorkspaceUser, failed)
+	elsewhere.Namespace = "elsewhere"
+	config := &operatorv1alpha1.ControllerConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: operatorv1alpha1.ControllerConfigName, Namespace: testDriveNamespace},
+		Status: operatorv1alpha1.ControllerConfigStatus{Conditions: []metav1.Condition{
+			{Type: operatorv1alpha1.GoogleDriveWorkspaceUserCondition, Status: metav1.ConditionTrue},
+			{Type: operatorv1alpha1.GoogleDriveServiceAccountCondition, Status: metav1.ConditionFalse},
+		}},
+	}
+
+	t.Run("wakes failed crawls on the account now usable", func(t *testing.T) {
+		reconciler := &SourceCrawlerReconciler{Client: &fakeReader{crawlers: []operatorv1alpha1.SourceCrawler{
+			driveCrawler("failed-on-user", operatorv1alpha1.CredentialsFromControllerWorkspaceUser, failed),
+			driveCrawler("ready-on-user", operatorv1alpha1.CredentialsFromControllerWorkspaceUser, ready),
+			driveCrawler("failed-on-service-account", operatorv1alpha1.CredentialsFromControllerServiceAccount, failed),
+			driveCrawler("failed-on-pipeline-secret", operatorv1alpha1.CredentialsFromPipelineSecret, failed),
+			gitCrawler,
+			elsewhere,
+		}}}
+
+		requests := reconciler.findControllerAccountDependents(context.Background(), config)
+
+		require.Len(t, requests, 1)
+		assert.Equal(t, types.NamespacedName{Namespace: testDriveNamespace, Name: "failed-on-user"}, requests[0].NamespacedName)
+	})
+
+	t.Run("wakes nothing when the crawls cannot be listed", func(t *testing.T) {
+		reconciler := &SourceCrawlerReconciler{Client: &fakeReader{
+			crawlers: []operatorv1alpha1.SourceCrawler{
+				driveCrawler("failed-on-user", operatorv1alpha1.CredentialsFromControllerWorkspaceUser, failed),
+			},
+			listErr: errors.New("cache not synced"),
+		}}
+
+		assert.Empty(t, reconciler.findControllerAccountDependents(context.Background(), config))
 	})
 }

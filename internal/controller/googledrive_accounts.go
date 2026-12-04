@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
@@ -44,13 +45,19 @@ const (
 	reasonAccountMismatch          = "AccountMismatch"
 	reasonAccountTokenRejected     = "TokenRejected"
 	// reasonAccountVerificationFailed covers anything else, such as Drive being
-	// unreachable, and is the only one retried.
+	// unreachable.
 	reasonAccountVerificationFailed = "VerificationFailed"
 )
 
-// googleDriveAccountRetryInterval is how soon an account whose check failed for
-// a passing reason is checked again.
-const googleDriveAccountRetryInterval = time.Minute
+const (
+	// googleDriveAccountRetryInterval is how soon an account whose check failed
+	// for a passing reason is checked again.
+	googleDriveAccountRetryInterval = time.Minute
+	// googleDriveTokenRecheckInterval is how soon a token Google rejected is
+	// tried again. Most rejections are for good, but a key used moments after it
+	// was created, or signed on a skewed clock, is rejected too.
+	googleDriveTokenRecheckInterval = 10 * time.Minute
+)
 
 // controllerGoogleDriveSources are the credentialsFrom values that name an
 // account declared in ControllerConfig.
@@ -85,7 +92,9 @@ type googleDriveAccountCheck struct {
 	account googleDriveAccount
 	// condition is empty when the account is not declared.
 	condition metav1.Condition
-	retry     bool
+	// retryAfter is how soon to check again; zero waits for a change to the
+	// Secret or the spec.
+	retryAfter time.Duration
 }
 
 // accountProbe uses a credential against Google and returns the address it acts as.
@@ -152,11 +161,13 @@ func verifyGoogleDriveAccount(
 	email, err := probe(ctx, credential)
 	if err != nil {
 		if google.IsTokenRejected(err) {
-			return failedAccountCheck(source, reasonAccountTokenRejected,
+			check := failedAccountCheck(source, reasonAccountTokenRejected,
 				fmt.Errorf("the credential was rejected by Google and has to be minted again: %w", err))
+			check.retryAfter = googleDriveTokenRecheckInterval
+			return check
 		}
 		check := failedAccountCheck(source, reasonAccountVerificationFailed, err)
-		check.retry = true
+		check.retryAfter = googleDriveAccountRetryInterval
 		return check
 	}
 	if !strings.EqualFold(email, declared.Email) {
@@ -215,8 +226,37 @@ func setGoogleDriveAccountConditions(config *operatorv1alpha1.ControllerConfig, 
 	}
 }
 
-func googleDriveAccountsNeedRetry(checks []googleDriveAccountCheck) bool {
-	return slices.ContainsFunc(checks, func(check googleDriveAccountCheck) bool { return check.retry })
+// googleDriveAccountsRetryAfter is the soonest any check asked to be repeated,
+// or zero when none did.
+func googleDriveAccountsRetryAfter(checks []googleDriveAccountCheck) time.Duration {
+	var soonest time.Duration
+	for _, check := range checks {
+		if check.retryAfter > 0 && (soonest == 0 || check.retryAfter < soonest) {
+			soonest = check.retryAfter
+		}
+	}
+	return soonest
+}
+
+// googleDriveAccountBecameReady passes a ControllerConfig update in which a
+// controller-level Google Drive account condition turned True.
+func googleDriveAccountBecameReady() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(update event.UpdateEvent) bool {
+			oldConfig, oldOK := update.ObjectOld.(*operatorv1alpha1.ControllerConfig)
+			newConfig, newOK := update.ObjectNew.(*operatorv1alpha1.ControllerConfig)
+			if !oldOK || !newOK {
+				return false
+			}
+			return slices.ContainsFunc(controllerGoogleDriveSources, func(source operatorv1alpha1.GoogleDriveCredentialsSource) bool {
+				return !meta.IsStatusConditionTrue(oldConfig.Status.Conditions, source.ConditionType()) &&
+					meta.IsStatusConditionTrue(newConfig.Status.Conditions, source.ConditionType())
+			})
+		},
+	}
 }
 
 // controllerGoogleDriveCredential returns the credential of the verified account
