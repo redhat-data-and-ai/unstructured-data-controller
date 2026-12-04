@@ -162,7 +162,7 @@ func (c *Client) crawlCollectEntries(
 			MimeType:     folderMimeType,
 			RootFolderID: s.rootFolderID,
 			Status:       "error",
-			Reason:       "folder not accessible by service account",
+			Reason:       "folder not accessible by the pipeline's Google account",
 		})
 		return
 	}

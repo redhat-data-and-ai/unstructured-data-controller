@@ -25,8 +25,11 @@ import (
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/awsclienthandler"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive/google"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -168,19 +171,15 @@ func (c *Client) GetPipelineDestination(ctx context.Context, name string) (*Dest
 	}, nil
 }
 
-// DriveSearchCredentialKey is the secret key holding the Google service
-// account JSON a pipeline crawls and searches Drive with.
-const DriveSearchCredentialKey = "SOURCE_GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON"
-
 // DriveSearchConfig is what the MCP server needs to run a live Drive search for
 // a pipeline.
 type DriveSearchConfig struct {
-	// CredentialsJSON is the pipeline's own Google service account key. The
-	// search runs as that account.
-	CredentialsJSON []byte
+	// Credential is the pipeline's own Google credential, the same one its
+	// crawler uses. The search runs as that account.
+	Credential *google.Credential
 	// FolderIDs are the roots declared by the pipeline. The search is confined
 	// to these and their subfolders, so it covers the pipeline's corpus rather
-	// than everything the service account happens to be able to see.
+	// than everything the account happens to be able to see.
 	FolderIDs []string
 	// SkipFolderNames are folder names the crawler skips, applied to the search
 	// too so both agree on what the corpus is.
@@ -221,17 +220,9 @@ func (c *Client) GetPipelineDriveSearchConfig(ctx context.Context, name string) 
 				"cannot be filtered: add queryConfig.snowflake to stage %q", name, stage.Name)
 	}
 
-	if pipeline.Spec.SecretRef == "" {
-		return nil, fmt.Errorf("pipeline %q names no secret to read its Drive credentials from", name)
-	}
-	secret := &corev1.Secret{}
-	key := client.ObjectKey{Namespace: namespace, Name: pipeline.Spec.SecretRef}
-	if err := c.client.Get(ctx, key, secret); err != nil {
-		return nil, fmt.Errorf("failed to get secret for pipeline %q: %w", name, err)
-	}
-	credentialsJSON, ok := secret.Data[DriveSearchCredentialKey]
-	if !ok || len(credentialsJSON) == 0 {
-		return nil, fmt.Errorf("secret for pipeline %q has no %s", name, DriveSearchCredentialKey)
+	credential, err := c.driveSearchCredential(ctx, namespace, pipeline, gdriveConfig.CredentialsSource())
+	if err != nil {
+		return nil, err
 	}
 
 	// Refused rather than skipped: a folder we cannot resolve would quietly
@@ -252,7 +243,7 @@ func (c *Client) GetPipelineDriveSearchConfig(ctx context.Context, name string) 
 	}
 
 	return &DriveSearchConfig{
-		CredentialsJSON: credentialsJSON,
+		Credential:      credential,
 		FolderIDs:       folderIDs,
 		SkipFolderNames: skipNames,
 		StageName:       stage.Name,
@@ -262,6 +253,80 @@ func (c *Client) GetPipelineDriveSearchConfig(ctx context.Context, name string) 
 			Table:    stage.QueryConfig.Snowflake.Table,
 		},
 	}, nil
+}
+
+// driveSearchCredential reads exactly the credential the pipeline's Drive stage
+// names, so the search runs as the account the crawler uses.
+func (c *Client) driveSearchCredential(
+	ctx context.Context,
+	namespace string,
+	pipeline *operatorv1alpha1.UnstructuredDataPipeline,
+	credentialsSource operatorv1alpha1.GoogleDriveCredentialsSource,
+) (*google.Credential, error) {
+	if credentialsSource.IsControllerAccount() {
+		return c.controllerDriveCredential(ctx, namespace, pipeline.Name, credentialsSource)
+	}
+	if credentialsSource != operatorv1alpha1.CredentialsFromPipelineSecret {
+		return nil, fmt.Errorf("pipeline %q has unsupported credentialsFrom %q", pipeline.Name, credentialsSource)
+	}
+
+	if pipeline.Spec.SecretRef == "" {
+		return nil, fmt.Errorf("pipeline %q names no secret to read its Drive credentials from", pipeline.Name)
+	}
+	secret := &corev1.Secret{}
+	key := client.ObjectKey{Namespace: namespace, Name: pipeline.Spec.SecretRef}
+	if err := c.client.Get(ctx, key, secret); err != nil {
+		return nil, fmt.Errorf("failed to get secret for pipeline %q: %w", pipeline.Name, err)
+	}
+	credential, err := google.PipelineCredential(secret.Data)
+	if err != nil {
+		return nil, fmt.Errorf("secret for pipeline %q: %w", pipeline.Name, err)
+	}
+	return credential, nil
+}
+
+// controllerDriveCredential reads a controller-level account's credential from
+// the controller Secret. It only uses one the controller has verified: checking
+// the address again on every search would cost a Drive call each time.
+func (c *Client) controllerDriveCredential(
+	ctx context.Context,
+	namespace, pipelineName string,
+	credentialsSource operatorv1alpha1.GoogleDriveCredentialsSource,
+) (*google.Credential, error) {
+	config := &operatorv1alpha1.ControllerConfig{}
+	configKey := client.ObjectKey{Namespace: namespace, Name: operatorv1alpha1.ControllerConfigName}
+	if err := c.client.Get(ctx, configKey, config); err != nil {
+		return nil, fmt.Errorf("failed to get ControllerConfig for pipeline %q: %w", pipelineName, err)
+	}
+	field := credentialsSource.ControllerAccountField()
+	if config.Spec.GoogleDriveConfig.DeclaredAccount(credentialsSource) == nil {
+		return nil, fmt.Errorf("pipeline %q uses %s, but ControllerConfig declares no %s",
+			pipelineName, credentialsSource, field)
+	}
+	condition := meta.FindStatusCondition(config.Status.Conditions, credentialsSource.ConditionType())
+	if condition == nil || condition.Status != metav1.ConditionTrue {
+		return nil, fmt.Errorf("pipeline %q uses %s, but ControllerConfig's %s is not verified: see its %s condition",
+			pipelineName, credentialsSource, field, credentialsSource.ConditionType())
+	}
+	// A condition from an earlier generation verified the address declared then.
+	if condition.ObservedGeneration != config.Generation {
+		return nil, fmt.Errorf("pipeline %q uses %s, but ControllerConfig's %s has not been verified since it last changed",
+			pipelineName, credentialsSource, field)
+	}
+
+	secret := &corev1.Secret{}
+	if err := c.client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: config.Spec.SecretRef}, secret); err != nil {
+		return nil, fmt.Errorf("failed to get the controller secret for pipeline %q: %w", pipelineName, err)
+	}
+	account := google.ControllerWorkspaceUser
+	if credentialsSource == operatorv1alpha1.CredentialsFromControllerServiceAccount {
+		account = google.ControllerServiceAccount
+	}
+	credential, err := account.Credential(secret.Data)
+	if err != nil {
+		return nil, fmt.Errorf("controller secret for pipeline %q: %w", pipelineName, err)
+	}
+	return credential, nil
 }
 
 // driveSearchStage returns the Google Drive source config of the first stage

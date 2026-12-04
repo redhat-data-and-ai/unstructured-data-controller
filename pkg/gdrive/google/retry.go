@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"time"
 
@@ -81,7 +82,8 @@ func withRetry(
 	)
 }
 
-// isRetryable returns true for HTTP 429 and 5xx errors.
+// isRetryable returns true for HTTP 429, 5xx, and the 403s Drive uses for rate
+// limits, which every product crawling as one shared account will hit.
 func isRetryable(err error) bool {
 	var apiErr *googleapi.Error
 	if !errors.As(err, &apiErr) {
@@ -89,6 +91,11 @@ func isRetryable(err error) bool {
 	}
 	if apiErr.Code == 429 {
 		return true
+	}
+	if apiErr.Code == 403 {
+		return slices.ContainsFunc(apiErr.Errors, func(item googleapi.ErrorItem) bool {
+			return item.Reason == "userRateLimitExceeded" || item.Reason == "rateLimitExceeded"
+		})
 	}
 	return apiErr.Code >= 500 && apiErr.Code < 600
 }
