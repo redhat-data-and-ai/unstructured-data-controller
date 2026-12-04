@@ -131,7 +131,7 @@ func retryUnlessTimeout(ctx context.Context, resp *http.Response, err error) (bo
 func cappedJitterBackoff(minWait, maxWait time.Duration, attempt int, resp *http.Response) time.Duration {
 	wait := retryablehttp.DefaultBackoff(minWait, maxWait, attempt, resp)
 	if wait > 0 {
-		wait += time.Duration(rand.Int64N(int64(wait)/2 + 1))
+		wait += time.Duration(rand.Int64N(int64(wait)/2 + 1)) //nolint:gosec // G404: jitter, not a secret
 	}
 	return min(wait, maxWait)
 }
