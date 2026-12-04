@@ -17,8 +17,10 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -159,7 +161,7 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if config.Spec.DoclingHTTPTimeout != nil {
 		httpTimeout = time.Duration(*config.Spec.DoclingHTTPTimeout) * time.Second
 	}
-	doclingConfig := &docling.ClientConfig{
+	doclingConfig := docling.ClientConfig{
 		URL:                   config.Spec.DoclingServeURL,
 		MaxConcurrentRequests: int64(config.Spec.MaxConcurrentDoclingTasks),
 		HTTPTimeout:           httpTimeout,
@@ -167,12 +169,10 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if doclingKey := string(secret.Data["DOCLING_USER_KEY"]); doclingKey != "" {
 		doclingConfig.Key = doclingKey
 	}
-	doclingClient = docling.NewClientFromURL(doclingConfig)
+	setDoclingClient(doclingConfig)
 
 	// initialize langchain client
-	langchainClient = langchain.NewClient(langchain.ClientConfig{
-		MaxConcurrentRequests: int64(config.Spec.MaxConcurrentLangchainTasks),
-	})
+	setLangchainClient(int64(config.Spec.MaxConcurrentLangchainTasks))
 
 	logger.Info(fmt.Sprintf("Data storage bucket: %s, Data storage directory: %s", dataStorageBucket, dataStorageDirectory))
 
@@ -194,12 +194,14 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		Model("nomic-ai/nomic-embed-text-v1.5"): config.Spec.NomicEndpoint,
 		Model("gemini-embedding-2"):             config.Spec.GeminiEndpoint,
 	}
+	credentials := make(map[Model]ModelCredentials, len(modelMap))
 	for model, secretKeys := range modelMap {
-		embeddingModelCredentials[model] = ModelCredentials{
+		credentials[model] = ModelCredentials{
 			Endpoint: endpointFromSpec[model],
 			APIKey:   string(secret.Data[secretKeys.APIKey]),
 		}
 	}
+	setEmbeddingModelCredentials(credentials)
 
 	// VLM credentials for picture description
 	vlmAPIKey = strings.TrimSpace(string(secret.Data["VLM_API_KEY"]))
@@ -213,6 +215,27 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		apiURL: stringValue(config.Spec.VLMPipelineAPIURL),
 	})
 
+	// A failed account goes on its own condition and never fails the reconcile:
+	// the rest of the config is still good for every other pipeline. Checked
+	// before the steps below that can return early, so a removed or replaced
+	// account never stays usable while one of them keeps failing.
+	accountChecks := verifyGoogleDriveAccounts(ctx, config.Spec.GoogleDriveConfig, secret.Data,
+		probeGoogleAccount(googleDriveMaxRetries(config.Spec.GoogleDriveConfig)))
+	publishGoogleDriveAccounts(accountChecks)
+	for _, check := range accountChecks {
+		if check.account.declared {
+			logger.Info("checked controller-level Google Drive account",
+				"account", check.source.ControllerAccountField(), "reason", check.condition.Reason)
+		}
+	}
+	// Patched on every reconcile, so an account condition that changed is
+	// written even when the config itself was already up to date.
+	if err := controllerutils.StatusPatch(ctx, r.Client, &config, func() {
+		setGoogleDriveAccountConditions(&config, accountChecks)
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// initialize LDAP client and cache if configured
 	if config.Spec.LDAPConfig != nil && config.Spec.LDAPConfig.Server != "" {
 		ldapCfg := *config.Spec.LDAPConfig
@@ -220,7 +243,7 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		// fetch LDAP password from secret if provided
 		ldapPassword := string(secret.Data["LDAP_PASSWORD"])
 
-		if err := openLDAPClient(ldap.Config{
+		ldapOpened, err := openLDAPClient(ldap.Config{
 			Server:           ldapCfg.Server,
 			GroupDN:          ldapCfg.GroupDN,
 			UserDN:           ldapCfg.UserDN,
@@ -230,46 +253,34 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			Attributes:       ldapCfg.Attributes,
 			BindUserName:     ldapCfg.BindUserName,
 			BindPassword:     ldapPassword,
-		}, ldap.InitLDAP); err != nil {
+		}, ldap.InitLDAP)
+		if err != nil {
 			logger.Error(err, "failed to initialize LDAP client, will retry")
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
 
-		cc, err := pkgcache.New(&pkgcache.Config{
-			Driver: pkgcache.DriverMemory,
-			InMemory: &inmemory.Config{
-				DefaultExpiration: -1,
-				CleanupInterval:   -1,
-			},
-		})
+		cacheBuilt, err := setCacheClient(cacheRevision{
+			generation:     config.Generation,
+			forceReconcile: config.Labels[controllerutils.ForceReconcileLabel],
+		}, ldapOpened)
 		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("failed to create cache client: %w", err)
+			return ctrl.Result{}, err
 		}
-		CacheClient = cc
-		logger.Info("LDAP client and cache initialized")
+		if cacheBuilt {
+			logger.Info("LDAP client and cache initialized")
+		}
 	}
 
 	GoogleDriveControllerCfg = config.Spec.GoogleDriveConfig
 
 	if credJSON, ok := secret.Data["GROUPS_READER_GOOGLE_SERVICE_ACCOUNT_JSON"]; ok {
-		globalClient, err := newGroupsReaderClient(ctx, credJSON)
+		built, err := setGroupsReaderClient(ctx, credJSON)
 		if err != nil {
 			logger.Error(err, "failed to create global Google client for group resolution")
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
-		GlobalGoogleClient = globalClient
-		logger.Info("Global Google client initialized for group membership resolution")
-	}
-
-	// A failed account goes on its own condition and never fails the reconcile:
-	// the rest of the config is still good for every other pipeline.
-	accountChecks := verifyGoogleDriveAccounts(ctx, config.Spec.GoogleDriveConfig, secret.Data,
-		probeGoogleAccount(googleDriveMaxRetries(config.Spec.GoogleDriveConfig)))
-	publishGoogleDriveAccounts(accountChecks)
-	for _, check := range accountChecks {
-		if check.account.declared {
-			logger.Info("checked controller-level Google Drive account",
-				"account", check.source.ControllerAccountField(), "reason", check.condition.Reason)
+		if built {
+			logger.Info("Global Google client initialized for group membership resolution")
 		}
 	}
 
@@ -288,13 +299,6 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		logger.Info("successfully updated controllerConfig CR status", "status", config.Status)
 	}
 
-	// Patched on every reconcile, so an account condition that changed is
-	// written even when the config itself was already up to date.
-	if err := controllerutils.StatusPatch(ctx, r.Client, &config, func() {
-		setGoogleDriveAccountConditions(&config, accountChecks)
-	}); err != nil {
-		return ctrl.Result{}, err
-	}
 	if googleDriveAccountsNeedRetry(accountChecks) {
 		return ctrl.Result{RequeueAfter: googleDriveAccountRetryInterval}, nil
 	}
@@ -310,24 +314,108 @@ func googleDriveMaxRetries(driveConfig *operatorv1alpha1.GoogleDriveControllerCo
 	return driveConfig.MaxRetries
 }
 
+// doclingClientConfig is the configuration doclingClient was built with.
+var doclingClientConfig docling.ClientConfig
+
+// setDoclingClient sets doclingClient, keeping the current one while its
+// configuration is unchanged. Tasks in flight hold slots on that client's
+// semaphore, so a new client would let docling run more than its limit.
+func setDoclingClient(cfg docling.ClientConfig) {
+	if doclingClient != nil && cfg == doclingClientConfig {
+		return
+	}
+	doclingClientConfig = cfg
+	doclingClient = docling.NewClientFromURL(&cfg)
+}
+
+// setLangchainClient sets langchainClient, keeping the current one while its
+// limit is unchanged, for the same reason as setDoclingClient.
+func setLangchainClient(maxConcurrentRequests int64) {
+	if langchainClient != nil && langchainClient.ClientConfig.MaxConcurrentRequests == maxConcurrentRequests {
+		return
+	}
+	langchainClient = langchain.NewClient(langchain.ClientConfig{MaxConcurrentRequests: maxConcurrentRequests})
+}
+
+// setEmbeddingModelCredentials replaces embeddingModelCredentials when they
+// change. It swaps in the new map instead of writing into the current one,
+// because the embeddings reconciler reads it concurrently and a concurrent map
+// write crashes the process.
+func setEmbeddingModelCredentials(credentials map[Model]ModelCredentials) {
+	if maps.Equal(credentials, embeddingModelCredentials) {
+		return
+	}
+	embeddingModelCredentials = credentials
+}
+
 // ldapClientConfig is the configuration LDAPClient was opened with.
 var ldapClientConfig ldap.Config
 
 // openLDAPClient sets LDAPClient, reusing the open client while its
-// configuration is unchanged. Replaced clients stay open for the crawls still
-// holding them, so reopening on every reconcile would leak a connection per
-// Google Drive account retry.
-func openLDAPClient(cfg ldap.Config, initLDAP func(ldap.Config) (ldap.Client, error)) error {
+// configuration is unchanged, and reports whether it opened a new one.
+// Replaced clients stay open for the crawls still holding them, so reopening on
+// every reconcile would leak a connection per Google Drive account retry.
+func openLDAPClient(cfg ldap.Config, initLDAP func(ldap.Config) (ldap.Client, error)) (bool, error) {
 	if LDAPClient != nil && reflect.DeepEqual(cfg, ldapClientConfig) {
-		return nil
+		return false, nil
 	}
 	ldapClient, err := initLDAP(cfg)
 	if err != nil {
-		return err
+		return false, err
 	}
 	LDAPClient = ldapClient
 	ldapClientConfig = cfg
-	return nil
+	return true, nil
+}
+
+// cacheRevision is the ControllerConfig state CacheClient was built for.
+type cacheRevision struct {
+	generation     int64
+	forceReconcile string
+}
+
+// cacheBuiltFor is the revision CacheClient was built for.
+var cacheBuiltFor cacheRevision
+
+// setCacheClient builds a new CacheClient when LDAP reopened or the config was
+// edited or force-reconciled, and reports whether it did. Group memberships are
+// cached with no expiry, so an edit or force-reconcile is how an admin
+// refreshes them; account retries and Secret changes keep the shared cache.
+func setCacheClient(revision cacheRevision, ldapOpened bool) (bool, error) {
+	if !ldapOpened && CacheClient != nil && revision == cacheBuiltFor {
+		return false, nil
+	}
+	cacheClient, err := pkgcache.New(&pkgcache.Config{
+		Driver: pkgcache.DriverMemory,
+		InMemory: &inmemory.Config{
+			DefaultExpiration: -1,
+			CleanupInterval:   -1,
+		},
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to create cache client: %w", err)
+	}
+	CacheClient = cacheClient
+	cacheBuiltFor = revision
+	return true, nil
+}
+
+// groupsReaderCredential is the key GlobalGoogleClient was built from.
+var groupsReaderCredential []byte
+
+// setGroupsReaderClient sets GlobalGoogleClient, keeping the current one while
+// its key is unchanged, and reports whether it built a new one.
+func setGroupsReaderClient(ctx context.Context, credentialsJSON []byte) (bool, error) {
+	if GlobalGoogleClient != nil && bytes.Equal(credentialsJSON, groupsReaderCredential) {
+		return false, nil
+	}
+	groupsClient, err := newGroupsReaderClient(ctx, credentialsJSON)
+	if err != nil {
+		return false, err
+	}
+	GlobalGoogleClient = groupsClient
+	groupsReaderCredential = credentialsJSON
+	return true, nil
 }
 
 // newGroupsReaderClient builds the client that expands Google groups. It has to

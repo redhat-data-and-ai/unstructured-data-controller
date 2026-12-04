@@ -29,6 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -302,9 +303,15 @@ func (c *Client) controllerDriveCredential(
 		return nil, fmt.Errorf("pipeline %q uses %s, but ControllerConfig declares no %s",
 			pipelineName, credentialsSource, field)
 	}
-	if !meta.IsStatusConditionTrue(config.Status.Conditions, credentialsSource.ConditionType()) {
+	condition := meta.FindStatusCondition(config.Status.Conditions, credentialsSource.ConditionType())
+	if condition == nil || condition.Status != metav1.ConditionTrue {
 		return nil, fmt.Errorf("pipeline %q uses %s, but ControllerConfig's %s is not verified: see its %s condition",
 			pipelineName, credentialsSource, field, credentialsSource.ConditionType())
+	}
+	// A condition from an earlier generation verified the address declared then.
+	if condition.ObservedGeneration != config.Generation {
+		return nil, fmt.Errorf("pipeline %q uses %s, but ControllerConfig's %s has not been verified since it last changed",
+			pipelineName, credentialsSource, field)
 	}
 
 	secret := &corev1.Secret{}
