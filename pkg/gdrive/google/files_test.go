@@ -18,13 +18,16 @@ package google
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
 	drive "google.golang.org/api/drive/v3"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 )
 
@@ -123,8 +126,12 @@ func TestGetFilePermissionsFailsWhenALaterPageFails(t *testing.T) {
 
 	permissions, err := client.GetFilePermissions(context.Background(), "file-id", 0)
 
-	if err == nil {
-		t.Fatalf("GetFilePermissions() = %v, want an error", permissions)
+	var apiErr *googleapi.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusForbidden {
+		t.Fatalf("GetFilePermissions() = %v, %v; want the later page's 403", permissions, err)
+	}
+	if want := "failed to get permissions for file file-id"; !strings.Contains(err.Error(), want) {
+		t.Errorf("GetFilePermissions() error = %v, want it to contain %q", err, want)
 	}
 	if permissions != nil {
 		t.Errorf("GetFilePermissions() returned %d permissions alongside the error", len(permissions))

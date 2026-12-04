@@ -26,6 +26,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -599,8 +600,39 @@ func (r *SourceCrawlerReconciler) findSecretDependents(ctx context.Context, obj 
 	return requests
 }
 
-// SetupWithManager registers watches on all downstream pipeline stages and secrets so that
-// changes to any dependency trigger a reconcile of the owning SourceCrawler.
+// findControllerAccountDependents maps a ControllerConfig to the failed Google
+// Drive SourceCrawlers whose controller-level account it now reports usable, so
+// they run again rather than wait out their error backoff.
+func (r *SourceCrawlerReconciler) findControllerAccountDependents(ctx context.Context, obj client.Object) []reconcile.Request {
+	config, ok := obj.(*operatorv1alpha1.ControllerConfig)
+	if !ok {
+		return nil
+	}
+	list := &operatorv1alpha1.SourceCrawlerList{}
+	if err := r.List(ctx, list, client.InNamespace(config.Namespace)); err != nil {
+		log.FromContext(ctx).Error(err, "failed to list SourceCrawlers for a usable Google Drive account")
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range list.Items {
+		crawler := &list.Items[i]
+		driveConfig := crawler.Spec.SourceCrawlerConfig.GoogleDriveConfig
+		if crawler.Spec.SourceCrawlerConfig.Type != operatorv1alpha1.TypeGoogleDrive || driveConfig == nil {
+			continue
+		}
+		credentialsSource := driveConfig.CredentialsSource()
+		if credentialsSource.IsControllerAccount() &&
+			meta.IsStatusConditionTrue(config.Status.Conditions, credentialsSource.ConditionType()) &&
+			meta.IsStatusConditionFalse(crawler.Status.Conditions, operatorv1alpha1.SourceCrawlerCondition) {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(crawler)})
+		}
+	}
+	return requests
+}
+
+// SetupWithManager registers watches on all downstream pipeline stages, secrets and the
+// ControllerConfig's Google Drive accounts so that changes to any dependency trigger a
+// reconcile of the owning SourceCrawler.
 func (r *SourceCrawlerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&operatorv1alpha1.SourceCrawler{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
@@ -609,6 +641,8 @@ func (r *SourceCrawlerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&operatorv1alpha1.VectorEmbeddingsGenerator{}, handler.EnqueueRequestsFromMapFunc(r.findDependents), builder.WithPredicates(controllerutils.FilesProcessedChangedPredicate{})).
 		Watches(&operatorv1alpha1.DestinationSyncer{}, handler.EnqueueRequestsFromMapFunc(r.findDependents), builder.WithPredicates(controllerutils.FilesProcessedChangedPredicate{})).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.findSecretDependents)).
+		Watches(&operatorv1alpha1.ControllerConfig{}, handler.EnqueueRequestsFromMapFunc(r.findControllerAccountDependents),
+			builder.WithPredicates(googleDriveAccountBecameReady())).
 		Named("sourcecrawler").
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: controllerutils.ConcurrencyOverride(controllerutils.EnvConcurrencySourceCrawler),

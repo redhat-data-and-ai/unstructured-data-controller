@@ -242,13 +242,14 @@ type FailedRootFolder struct {
 }
 
 // unreadableFolders counts the folders a crawl could not list: failed root
-// folders, and folders or shortcut target folders inside the roots that did
-// crawl. An unreadable file or shortcut target file does not count: it hides
-// only itself, so one that stays unreadable must not stop collection for good.
+// folders, and folders inside the roots that did crawl. Neither an unreadable
+// file nor a shortcut target counts: either can stay unreadable indefinitely,
+// such as a shortcut to a folder never shared with the crawl's account, and
+// must not stop collection for good.
 func unreadableFolders(failedRoots []FailedRootFolder, crawls []*gdrive.CrawlResult) int {
 	count := len(failedRoots)
 	for _, crawl := range crawls {
-		count += len(crawl.InaccessibleItems.Folders) + len(crawl.InaccessibleItems.ShortcutTargetFolders)
+		count += len(crawl.InaccessibleItems.Folders)
 	}
 	return count
 }

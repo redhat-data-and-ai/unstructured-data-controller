@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"reflect"
 	"strings"
@@ -30,13 +31,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/internal/controller/controllerutils"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/awsclienthandler"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/docling"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive/google"
@@ -368,11 +372,13 @@ func TestSetGroupsReaderClient(t *testing.T) {
 }
 
 // reconcileClient serves one ControllerConfig and its Secret, and keeps the
-// status the reconciler writes back.
+// labels and status the reconciler writes back. A nil secret is not found.
 type reconcileClient struct {
 	client.Client
-	config *operatorv1alpha1.ControllerConfig
-	secret *corev1.Secret
+	config         *operatorv1alpha1.ControllerConfig
+	secret         *corev1.Secret
+	patchErr       error
+	statusPatchErr error
 }
 
 func (c *reconcileClient) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
@@ -380,10 +386,25 @@ func (c *reconcileClient) Get(_ context.Context, key client.ObjectKey, obj clien
 	case *operatorv1alpha1.ControllerConfig:
 		c.config.DeepCopyInto(target)
 	case *corev1.Secret:
+		if c.secret == nil {
+			return apierrors.NewNotFound(corev1.Resource("secrets"), key.Name)
+		}
 		c.secret.DeepCopyInto(target)
 	default:
 		return fmt.Errorf("unexpected Get of %T %s", obj, key)
 	}
+	return nil
+}
+
+func (c *reconcileClient) Patch(_ context.Context, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+	if c.patchErr != nil {
+		return c.patchErr
+	}
+	config, ok := obj.(*operatorv1alpha1.ControllerConfig)
+	if !ok {
+		return fmt.Errorf("unexpected patch of %T", obj)
+	}
+	c.config.Labels = maps.Clone(config.Labels)
 	return nil
 }
 
@@ -397,6 +418,9 @@ type reconcileStatusWriter struct {
 func (w reconcileStatusWriter) Patch(
 	_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption,
 ) error {
+	if w.owner.statusPatchErr != nil {
+		return w.owner.statusPatchErr
+	}
 	return w.store(obj)
 }
 
@@ -423,6 +447,7 @@ func restoreControllerConfigGlobals(t *testing.T) {
 	embeddings, apiKey, apiURL, modelID := embeddingModelCredentials, vlmAPIKey, vlmAPIURL, vlmModelID
 	vlmPipeline := vlmPipelineCfg.Load()
 	ldapClient, ldapConfig, driveConfig := LDAPClient, ldapClientConfig, GoogleDriveControllerCfg
+	cacheClient, cacheGeneration := CacheClient, cacheBuiltForGeneration
 	s3Client := awsclienthandler.FileStoreS3Client
 	t.Cleanup(func() {
 		dataStorageBucket, dataStorageDirectory, controllerConfigSecretRef, controllerConfigNamespace =
@@ -431,12 +456,14 @@ func restoreControllerConfigGlobals(t *testing.T) {
 		embeddingModelCredentials, vlmAPIKey, vlmAPIURL, vlmModelID = embeddings, apiKey, apiURL, modelID
 		vlmPipelineCfg.Store(vlmPipeline)
 		LDAPClient, ldapClientConfig, GoogleDriveControllerCfg = ldapClient, ldapConfig, driveConfig
+		CacheClient, cacheBuiltForGeneration = cacheClient, cacheGeneration
 		awsclienthandler.FileStoreS3Client = s3Client
 	})
 }
 
-// The accounts are checked before the steps that can end the reconcile early, so
-// one an operator withdrew stops being usable even while LDAP keeps failing.
+// The accounts are checked before the steps that can end the reconcile early, and
+// withdrawn when the Secret holding their credentials cannot be read, so one an
+// operator withdrew stops being usable even while LDAP keeps failing.
 func TestReconcileWithdrawsGoogleDriveAccountsBeforeLDAP(t *testing.T) {
 	// Nothing listens on port 1, so opening the LDAP client fails at once.
 	unreachableLDAP := &operatorv1alpha1.LDAPConfig{Server: "ldap://127.0.0.1:1"}
@@ -447,10 +474,27 @@ func TestReconcileWithdrawsGoogleDriveAccountsBeforeLDAP(t *testing.T) {
 		ldapConfig    *operatorv1alpha1.LDAPConfig
 		driveConfig   *operatorv1alpha1.GoogleDriveControllerConfig
 		secretData    map[string][]byte
+		secretMissing bool
 		wantResult    ctrl.Result
 		wantCredErr   string
 		wantCondition string
 	}{
+		{
+			// Deleting the Secret is a natural way to revoke the account.
+			name:          "a controller Secret that cannot be read",
+			driveConfig:   workspaceUserConfig(),
+			secretMissing: true,
+			wantResult:    ctrl.Result{RequeueAfter: 10 * time.Second},
+			wantCredErr:   "workspaceUser is not usable",
+			wantCondition: reasonAccountCredentialMissing,
+		},
+		{
+			name:          "an account removed from the spec while the Secret cannot be read",
+			driveConfig:   &operatorv1alpha1.GoogleDriveControllerConfig{},
+			secretMissing: true,
+			wantResult:    ctrl.Result{RequeueAfter: 10 * time.Second},
+			wantCredErr:   "ControllerConfig declares no workspaceUser",
+		},
 		{
 			name:        "an account removed from the spec while LDAP fails to open",
 			ldapConfig:  unreachableLDAP,
@@ -504,13 +548,14 @@ func TestReconcileWithdrawsGoogleDriveAccountsBeforeLDAP(t *testing.T) {
 					ObservedGeneration: 1,
 				}}},
 			}
-			reconciler := &ControllerConfigReconciler{Client: &reconcileClient{
-				config: config,
-				secret: &corev1.Secret{
-					ObjectMeta: metav1.ObjectMeta{Name: testControllerSecret, Namespace: testDriveNamespace},
-					Data:       tt.secretData,
-				},
-			}}
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: testControllerSecret, Namespace: testDriveNamespace},
+				Data:       tt.secretData,
+			}
+			if tt.secretMissing {
+				secret = nil
+			}
+			reconciler := &ControllerConfigReconciler{Client: &reconcileClient{config: config, secret: secret}}
 
 			result, err := reconciler.Reconcile(context.Background(),
 				ctrl.Request{NamespacedName: client.ObjectKeyFromObject(config)})
@@ -533,34 +578,128 @@ func TestReconcileWithdrawsGoogleDriveAccountsBeforeLDAP(t *testing.T) {
 	}
 }
 
+// A withdrawal whose conditions could not be written is not reported as done.
+func TestReconcileReturnsAccountConditionPatchFailure(t *testing.T) {
+	restoreControllerConfigGlobals(t)
+	published, err := google.ParseCredential(testUserCredentialJSON, google.AuthorizedUser)
+	require.NoError(t, err)
+	withPublishedAccounts(t, googleDriveAccounts{
+		operatorv1alpha1.CredentialsFromControllerWorkspaceUser: {declared: true, credential: published},
+	})
+	errPatch := errors.New("status patch refused")
+	config := &operatorv1alpha1.ControllerConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: operatorv1alpha1.ControllerConfigName, Namespace: testDriveNamespace},
+		Spec: operatorv1alpha1.ControllerConfigSpec{
+			SecretRef:         testControllerSecret,
+			GoogleDriveConfig: workspaceUserConfig(),
+		},
+	}
+	reconciler := &ControllerConfigReconciler{Client: &reconcileClient{config: config, statusPatchErr: errPatch}}
+
+	_, err = reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(config)})
+
+	require.ErrorIs(t, err, errPatch)
+	_, err = controllerGoogleDriveCredential(operatorv1alpha1.CredentialsFromControllerWorkspaceUser)
+	require.ErrorContains(t, err, "workspaceUser is not usable",
+		"the account must be withdrawn even when its condition cannot be written")
+}
+
+// The force-reconcile predicate only fires when the label is added, so the
+// reconciler removes it once acted on: removing and re-adding the same value
+// must refresh the group cache again, and nothing else may.
+func TestReconcileForceReconcileRefreshesGroupCache(t *testing.T) {
+	const ldapServer = "ldap://ldap.example.com:389"
+	forced := map[string]string{controllerutils.ForceReconcileLabel: "true"}
+
+	newReconciler := func(t *testing.T, labels map[string]string) (*ControllerConfigReconciler, *reconcileClient) {
+		t.Helper()
+		restoreControllerConfigGlobals(t)
+		withPublishedAccounts(t, googleDriveAccounts{})
+		// Set, so the reconcile neither builds an S3 client nor dials LDAP.
+		awsclienthandler.FileStoreS3Client = &s3.Client{}
+		LDAPClient, ldapClientConfig = &fakeLDAPClient{}, ldap.Config{Server: ldapServer}
+		CacheClient, cacheBuiltForGeneration = nil, 0
+		kubeClient := &reconcileClient{
+			config: &operatorv1alpha1.ControllerConfig{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: operatorv1alpha1.ControllerConfigName, Namespace: testDriveNamespace,
+					Generation: 2, Labels: maps.Clone(labels),
+				},
+				Spec: operatorv1alpha1.ControllerConfigSpec{
+					SecretRef:  testControllerSecret,
+					LDAPConfig: &operatorv1alpha1.LDAPConfig{Server: ldapServer},
+				},
+			},
+			secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: testControllerSecret, Namespace: testDriveNamespace}},
+		}
+		_, err := setCacheClient(2, false, false)
+		require.NoError(t, err)
+		return &ControllerConfigReconciler{Client: kubeClient}, kubeClient
+	}
+	runReconcile := func(t *testing.T, reconciler *ControllerConfigReconciler) error {
+		t.Helper()
+		_, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{
+			Namespace: testDriveNamespace, Name: operatorv1alpha1.ControllerConfigName,
+		}})
+		return err
+	}
+
+	t.Run("each added label refreshes the cache once", func(t *testing.T) {
+		reconciler, kubeClient := newReconciler(t, forced)
+		initial := CacheClient
+
+		require.NoError(t, runReconcile(t, reconciler))
+		forcedOnce := CacheClient
+		assert.NotSame(t, initial, forcedOnce, "a force-reconcile must refresh the group cache")
+		assert.NotContains(t, kubeClient.config.Labels, controllerutils.ForceReconcileLabel)
+
+		// An account retry or Secret change, with the label gone.
+		require.NoError(t, runReconcile(t, reconciler))
+		assert.Same(t, forcedOnce, CacheClient, "only a force-reconcile may refresh the cache")
+
+		kubeClient.config.Labels = maps.Clone(forced)
+		require.NoError(t, runReconcile(t, reconciler))
+		assert.NotSame(t, forcedOnce, CacheClient, "re-adding the same value must refresh the cache again")
+		assert.NotContains(t, kubeClient.config.Labels, controllerutils.ForceReconcileLabel)
+	})
+
+	t.Run("a label that cannot be removed is retried", func(t *testing.T) {
+		reconciler, kubeClient := newReconciler(t, forced)
+		errPatch := errors.New("patch refused")
+		kubeClient.patchErr = errPatch
+
+		err := runReconcile(t, reconciler)
+
+		require.ErrorIs(t, err, errPatch)
+		assert.Equal(t, forced, kubeClient.config.Labels)
+	})
+}
+
 func TestSetCacheClient(t *testing.T) {
-	builtFor := cacheRevision{generation: 3, forceReconcile: "first"}
+	const builtFor = int64(3)
 
 	tests := []struct {
-		name         string
-		hasCache     bool
-		revision     cacheRevision
-		ldapOpened   bool
-		wantNewCache bool
+		name           string
+		hasCache       bool
+		generation     int64
+		forceReconcile bool
+		ldapOpened     bool
+		wantNewCache   bool
 	}{
-		{name: "the first reconcile builds a cache", revision: builtFor, wantNewCache: true},
-		{name: "an account retry or Secret change keeps the cache", hasCache: true, revision: builtFor},
+		{name: "the first reconcile builds a cache", generation: builtFor, wantNewCache: true},
+		{name: "an account retry or Secret change keeps the cache", hasCache: true, generation: builtFor},
+		{name: "a spec edit builds a new cache", hasCache: true, generation: builtFor + 1, wantNewCache: true},
 		{
-			name:         "a spec edit builds a new cache",
-			hasCache:     true,
-			revision:     cacheRevision{generation: 4, forceReconcile: "first"},
-			wantNewCache: true,
-		},
-		{
-			name:         "a force-reconcile builds a new cache",
-			hasCache:     true,
-			revision:     cacheRevision{generation: 3, forceReconcile: "second"},
-			wantNewCache: true,
+			name:           "a force-reconcile builds a new cache",
+			hasCache:       true,
+			generation:     builtFor,
+			forceReconcile: true,
+			wantNewCache:   true,
 		},
 		{
 			name:         "a reopened LDAP client builds a new cache",
 			hasCache:     true,
-			revision:     builtFor,
+			generation:   builtFor,
 			ldapOpened:   true,
 			wantNewCache: true,
 		},
@@ -568,21 +707,21 @@ func TestSetCacheClient(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			previousCache, previousRevision := CacheClient, cacheBuiltFor
-			t.Cleanup(func() { CacheClient, cacheBuiltFor = previousCache, previousRevision })
-			CacheClient, cacheBuiltFor = nil, cacheRevision{}
+			previousCache, previousGeneration := CacheClient, cacheBuiltForGeneration
+			t.Cleanup(func() { CacheClient, cacheBuiltForGeneration = previousCache, previousGeneration })
+			CacheClient, cacheBuiltForGeneration = nil, 0
 			if tt.hasCache {
-				_, err := setCacheClient(builtFor, false)
+				_, err := setCacheClient(builtFor, false, false)
 				require.NoError(t, err)
 			}
 			current := CacheClient
 
-			built, err := setCacheClient(tt.revision, tt.ldapOpened)
+			built, err := setCacheClient(tt.generation, tt.forceReconcile, tt.ldapOpened)
 
 			require.NoError(t, err)
 			require.NotNil(t, CacheClient)
 			assert.Equal(t, tt.wantNewCache, built)
-			assert.Equal(t, tt.revision, cacheBuiltFor)
+			assert.Equal(t, tt.generation, cacheBuiltForGeneration)
 			if tt.wantNewCache {
 				if current != nil {
 					assert.NotSame(t, current, CacheClient)

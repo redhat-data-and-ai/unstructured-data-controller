@@ -26,8 +26,8 @@ import (
 
 // Garbage collection deletes every stored file the crawl did not see, so it
 // must not run when a folder went unread: all its files would be deleted
-// although they still exist. An unreadable file hides only itself, so a
-// dangling shortcut to one must not keep collection off for good.
+// although they still exist. A dangling shortcut, to a file or to a folder, can
+// stay unreadable for good, so it must not keep collection off.
 func TestUnreadableFolders(t *testing.T) {
 	complete := &gdrive.CrawlResult{Records: []gdrive.CrawlRecord{{FileID: "file-1", Status: "successful"}}}
 
@@ -52,11 +52,19 @@ func TestUnreadableFolders(t *testing.T) {
 			want: 1,
 		},
 		{
-			name: "a shortcut target folder that could not be read",
+			name: "a subfolder still counts beside a shortcut target folder",
 			crawls: []*gdrive.CrawlResult{{InaccessibleItems: gdrive.InaccessibleItems{
+				Folders:               []gdrive.InaccessibleFolder{{FolderID: "sub"}},
 				ShortcutTargetFolders: []gdrive.InaccessibleShortcutFolder{{TargetFolderID: "t"}},
 			}}},
 			want: 1,
+		},
+		{
+			name: "a shortcut to a folder never shared with the crawl's account",
+			crawls: []*gdrive.CrawlResult{complete, {InaccessibleItems: gdrive.InaccessibleItems{
+				ShortcutTargetFolders: []gdrive.InaccessibleShortcutFolder{{TargetFolderID: "t"}},
+			}}},
+			want: 0,
 		},
 		{
 			name: "an unreadable file or shortcut target file leaves no folder unread",

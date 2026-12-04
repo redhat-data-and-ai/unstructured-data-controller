@@ -230,6 +230,8 @@ type GoogleDriveConfig struct {
 	// pipelineSecret reads the pipeline Secret, controllerServiceAccount and
 	// controllerWorkspaceUser use an account declared in ControllerConfig. No
 	// other credential is ever tried. Drive search in the MCP server uses the same.
+	// The account is left out of every file's readers, so a Workspace user must
+	// be one that no person signs in as.
 	// +kubebuilder:validation:Enum=pipelineSecret;controllerServiceAccount;controllerWorkspaceUser
 	// +kubebuilder:default=pipelineSecret
 	// +optional
