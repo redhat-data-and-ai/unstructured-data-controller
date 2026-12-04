@@ -235,7 +235,8 @@ func writeFileAtomic(path string, data []byte) (err error) {
 		if err == nil {
 			return
 		}
-		if removeErr := os.Remove(tmp.Name()); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		removeErr := os.Remove(tmp.Name()) //nolint:gosec // G703: root confinement deferred, see G304 in .golangci.yml
+		if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			err = errors.Join(err, removeErr)
 		}
 	}()
@@ -247,10 +248,10 @@ func writeFileAtomic(path string, data []byte) (err error) {
 		return err
 	}
 	// CreateTemp makes the file 0600; match what os.WriteFile produced before.
-	if err = os.Chmod(tmp.Name(), 0o644); err != nil {
+	if err = os.Chmod(tmp.Name(), 0o644); err != nil { //nolint:gosec // G302: deliberate, see above
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	return os.Rename(tmp.Name(), path) //nolint:gosec // G703: root confinement deferred, see G304 in .golangci.yml
 }
 
 func (fs *FileStore) GetFileURL(ctx context.Context, path string) (string, error) {
