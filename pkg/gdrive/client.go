@@ -35,6 +35,7 @@ type Client struct {
 	ldapClient         ldap.Client
 	cacheClient        cache.Cache
 	groupFlight        singleflight.Group
+	userFlight         singleflight.Group
 }
 
 // NewClient creates a new gdrive Client with the provided dependencies.

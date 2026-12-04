@@ -18,12 +18,21 @@ package ldap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
 	"time"
 
 	ldap "github.com/go-ldap/ldap/v3"
+)
+
+const (
+	// reconnectBackoff is how long to wait before connecting again after a failure.
+	reconnectBackoff = 10 * time.Second
+	// credentialBackoff replaces it when the server rejected the bind: every quick
+	// retry with bad credentials counts toward the account's lockout threshold.
+	credentialBackoff = 10 * time.Minute
 )
 
 // Config holds configuration for connecting to an LDAP server.
@@ -38,7 +47,8 @@ type Config struct {
 	BaseUserDN string `yaml:"baseUserDN" json:"baseUserDN"`
 	// UserSearchFilter is the LDAP filter for user searches (e.g., "(objectClass=person)").
 	UserSearchFilter string `yaml:"userSearchFilter" json:"userSearchFilter"`
-	// EmailAttribute is the LDAP attribute containing user email addresses (e.g., "mail").
+	// EmailAttribute is an attribute searched alongside mail when looking a user up
+	// by email address, for directories that keep aliases in a separate attribute.
 	EmailAttribute string `yaml:"emailAttribute" json:"emailAttribute"`
 	// Attributes is the list of LDAP attributes to retrieve.
 	Attributes []string `yaml:"attributes" json:"attributes"`
@@ -62,6 +72,7 @@ type LDAPConnClient interface {
 	Search(*ldap.SearchRequest) (*ldap.SearchResult, error)
 	Bind(username, password string) error
 	UnauthenticatedBind(username string) error
+	Close() error
 }
 
 // LDAPConn manages an LDAP connection and provides query methods.
@@ -77,6 +88,13 @@ type LDAPConn struct {
 	attributes       []string
 	bindUserName     string
 	bindPassword     string
+
+	// dial and now are fields so tests can replace them.
+	dial func(server string) (LDAPConnClient, error)
+	now  func() time.Time
+	// retryAfter and lastErr hold back reconnects after a failed attempt.
+	retryAfter time.Time
+	lastErr    error
 }
 
 // Client defines the interface for LDAP operations used by the gdrive package.
@@ -88,33 +106,12 @@ type Client interface {
 
 // InitLDAP initializes a connection to the LDAP server using the provided configuration.
 func InitLDAP(config Config) (Client, error) {
-	ldapConn, err := ldap.DialURL(config.Server, ldap.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}))
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to LDAP server %s: %w", config.Server, err)
-	}
-
-	if config.BindUserName != "" && config.BindPassword != "" {
-		err = ldapConn.Bind(config.BindUserName, config.BindPassword)
-		if err != nil {
-			_ = ldapConn.Close()
-			return nil, fmt.Errorf("failed to bind LDAP connection: %w", err)
-		}
-	} else {
-		// Perform anonymous bind
-		err = ldapConn.UnauthenticatedBind("")
-		if err != nil {
-			_ = ldapConn.Close()
-			return nil, fmt.Errorf("failed to bind LDAP connection: %w", err)
-		}
-	}
-
 	emailAttr := config.EmailAttribute
 	if emailAttr == "" {
 		emailAttr = "mail"
 	}
 
-	return &LDAPConn{
-		conn:             ldapConn,
+	l := &LDAPConn{
 		server:           config.Server,
 		userDN:           config.UserDN,
 		groupDN:          config.GroupDN,
@@ -124,35 +121,76 @@ func InitLDAP(config Config) (Client, error) {
 		attributes:       config.Attributes,
 		bindUserName:     config.BindUserName,
 		bindPassword:     config.BindPassword,
-	}, nil
+		dial:             dialURL,
+		now:              time.Now,
+	}
+	conn, err := l.connect()
+	if err != nil {
+		return nil, err
+	}
+	l.conn = conn
+	return l, nil
 }
 
-// getConn returns the underlying LDAP connection, re-establishing it if necessary.
-func (l *LDAPConn) getConn() LDAPConnClient {
+// RetryDelay returns how long to wait before connecting again after err, longer
+// when the server rejected the bind or reports the account locked, which servers
+// such as FreeIPA signal with UnwillingToPerform.
+func RetryDelay(err error) time.Duration {
+	if ldap.IsErrorAnyOf(err, ldap.LDAPResultInvalidCredentials, ldap.LDAPResultUnwillingToPerform) {
+		return credentialBackoff
+	}
+	return reconnectBackoff
+}
+
+func dialURL(server string) (LDAPConnClient, error) {
+	conn, err := ldap.DialURL(server, ldap.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}))
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+// connect dials the server and binds with the configured credentials, or
+// anonymously when none are set.
+func (l *LDAPConn) connect() (LDAPConnClient, error) {
+	conn, err := l.dial(l.server)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to LDAP server %s: %w", l.server, err)
+	}
+
+	if l.bindUserName != "" && l.bindPassword != "" {
+		err = conn.Bind(l.bindUserName, l.bindPassword)
+	} else {
+		err = conn.UnauthenticatedBind("")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to bind LDAP connection: %w", errors.Join(err, conn.Close()))
+	}
+	return conn, nil
+}
+
+// getConn returns the connection, reconnecting if the server closed it. After a
+// failed reconnect it fails fast until RetryDelay has passed, rather than
+// dialing again for every lookup.
+func (l *LDAPConn) getConn() (LDAPConnClient, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.conn != nil && l.conn.IsClosing() {
-		newConn, err := ldap.DialURL(l.server, ldap.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}))
-		if err != nil {
-			return nil
-		}
-
-		if l.bindUserName != "" && l.bindPassword != "" {
-			err = newConn.Bind(l.bindUserName, l.bindPassword)
-			if err != nil {
-				_ = newConn.Close()
-				return nil
-			}
-		} else {
-			err = newConn.UnauthenticatedBind("")
-			if err != nil {
-				_ = newConn.Close()
-				return nil
-			}
-		}
-		l.conn = newConn
+	if l.conn != nil && !l.conn.IsClosing() {
+		return l.conn, nil
 	}
-	return l.conn
+	if l.now().Before(l.retryAfter) {
+		return nil, fmt.Errorf("not reconnecting to LDAP until %s: %w",
+			l.retryAfter.Format(time.RFC3339), l.lastErr)
+	}
+
+	conn, err := l.connect()
+	if err != nil {
+		l.retryAfter = l.now().Add(RetryDelay(err))
+		l.lastErr = err
+		return nil, err
+	}
+	l.conn = conn
+	return conn, nil
 }
 
 // GetUserDN returns the user DN template.

@@ -18,7 +18,6 @@ package ldap
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	ldap "github.com/go-ldap/ldap/v3"
@@ -31,9 +30,9 @@ type SyncUser struct {
 
 // GetGroupData retrieves all members of an LDAP group by its common name.
 func (l *LDAPConn) GetGroupData(_ context.Context, groupName string) ([]SyncUser, error) {
-	conn := l.getConn()
-	if conn == nil {
-		return nil, errors.New("failed to get LDAP connection")
+	conn, err := l.getConn()
+	if err != nil {
+		return nil, err
 	}
 
 	searchRequest := ldap.NewSearchRequest(
