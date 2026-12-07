@@ -77,36 +77,52 @@ func (c *Client) GetFilePermissions(
 
 	logger.V(1).Info("calling Drive API to fetch permissions")
 
-	var permissionsList *drive.PermissionList
-	err := withRetry(ctx, maxRetries,
-		fmt.Sprintf("GetFilePermissions(%s)", fileID),
-		func() error {
-			var callErr error
-			permissionsList, callErr = c.driveService.
-				Permissions.List(fileID).
-				Context(ctx).
-				Fields("permissions(type,role," +
-					"emailAddress,displayName,domain)").
-				SupportsAllDrives(true).
-				Do()
-			return callErr
-		})
+	// Drive caps each page (100, fewer on shared drives), so a single call
+	// would silently drop users from larger ACLs.
+	var permissions []*drive.Permission
+	pageToken := ""
+	for {
+		var page *drive.PermissionList
+		err := withRetry(ctx, maxRetries,
+			fmt.Sprintf("GetFilePermissions(%s)", fileID),
+			func() error {
+				call := c.driveService.
+					Permissions.List(fileID).
+					Context(ctx).
+					Fields("nextPageToken,permissions(type,role," +
+						"emailAddress,displayName,domain)").
+					PageSize(100).
+					SupportsAllDrives(true)
+				if pageToken != "" {
+					call = call.PageToken(pageToken)
+				}
+				var callErr error
+				page, callErr = call.Do()
+				return callErr
+			})
 
-	if err != nil {
-		logger.Error(err, "Drive API call failed",
-			"timeElapsed", time.Since(start),
-		)
-		return nil, fmt.Errorf(
-			"failed to get permissions for file %s: %w",
-			fileID, err)
+		if err != nil {
+			logger.Error(err, "Drive API call failed",
+				"timeElapsed", time.Since(start),
+			)
+			return nil, fmt.Errorf(
+				"failed to get permissions for file %s: %w",
+				fileID, err)
+		}
+
+		permissions = append(permissions, page.Permissions...)
+		if page.NextPageToken == "" {
+			break
+		}
+		pageToken = page.NextPageToken
 	}
 
 	logger.V(1).Info("Drive API call successful",
-		"permissionCount", len(permissionsList.Permissions),
+		"permissionCount", len(permissions),
 		"timeElapsed", time.Since(start),
 	)
 
-	return permissionsList.Permissions, nil
+	return permissions, nil
 }
 
 // GetFileMetadata retrieves metadata for a single file or folder.
