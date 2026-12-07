@@ -177,6 +177,9 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	var gdriveStatus []operatorv1alpha1.GDriveFolderStatus
 	if gds, ok := source.(*unstructured.GDriveSource); ok {
 		gdriveStatus = buildGDriveStatus(gds, sourceCrawlerConfig.GoogleDriveConfig)
+		// Item records change without any file content changing, and the
+		// DestinationSyncer only wakes when FilesProcessed moves.
+		storedCount += int64(gds.MetadataWritten)
 	}
 
 	if err != nil {
@@ -192,7 +195,7 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	successMessage := fmt.Sprintf("successfully reconciled source crawler: %s", sourceCrawlerCR.Name)
 	if err := controllerutils.StatusPatch(ctx, r.Client, sourceCrawlerCR, func() {
-		sourceCrawlerCR.Status.FilesProcessed += int64(len(storedFiles))
+		sourceCrawlerCR.Status.FilesProcessed += storedCount
 		sourceCrawlerCR.Status.GDriveStatus = gdriveStatus
 		sourceCrawlerCR.UpdateStatus(successMessage, nil)
 	}); err != nil {

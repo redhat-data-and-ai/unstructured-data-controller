@@ -40,7 +40,7 @@ func (c *Client) ListFolderContents(
 
 	var allFiles []*drive.File
 	query := fmt.Sprintf(
-		"'%s' in parents and trashed=false", folderID)
+		"'%s' in parents and trashed=false", escapeQueryValue(folderID))
 	pageToken := ""
 
 	for {
@@ -53,10 +53,7 @@ func (c *Client) ListFolderContents(
 				call := c.driveService.Files.List().
 					Context(ctx).
 					Q(query).
-					Fields("nextPageToken, files(id, name, " +
-						"mimeType, createdTime, modifiedTime, " +
-						"owners(emailAddress), size, " +
-						"shortcutDetails)").
+					Fields("nextPageToken, files(" + fileFields + ")").
 					SupportsAllDrives(true).
 					IncludeItemsFromAllDrives(true).
 					PageSize(1000)
@@ -94,8 +91,6 @@ func (c *Client) ListFolderContents(
 	return allFiles, nil
 }
 
-// ListSubfolders returns the folders directly inside folderID, following
-// pagination. Names come back so the caller can apply a skip list.
 // escapeQueryValue makes a folder ID safe inside a single-quoted query term.
 //
 // Duplicated from gdrive.EscapeQueryTerm rather than imported, because this
@@ -106,6 +101,8 @@ func escapeQueryValue(value string) string {
 	return strings.ReplaceAll(value, `'`, `\'`)
 }
 
+// ListSubfolders returns the folders directly inside folderID, following
+// pagination. Names come back so the caller can apply a skip list.
 func (c *Client) ListSubfolders(
 	ctx context.Context,
 	folderID string,
@@ -166,18 +163,4 @@ func (c *Client) FolderName(ctx context.Context, folderID string, maxRetries int
 		return "", fmt.Errorf("getting name of folder %s: %w", folderID, err)
 	}
 	return file.Name, nil
-}
-
-// IsFolderAccessible checks if a folder can be accessed by the
-// service account.
-func (c *Client) IsFolderAccessible(
-	ctx context.Context,
-	folderID string,
-) bool {
-	_, err := c.driveService.Files.Get(folderID).
-		Context(ctx).
-		Fields("id").
-		SupportsAllDrives(true).
-		Do()
-	return err == nil
 }

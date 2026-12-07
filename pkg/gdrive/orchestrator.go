@@ -336,10 +336,7 @@ func (o *Orchestrator) processFolderIDs(
 	var discoveredFileIDs []string
 	seen := make(map[string]bool)
 	for _, record := range allRecords {
-		if record.Status != "successful" {
-			continue
-		}
-		if record.MimeType == folderMimeType {
+		if record.Status != StatusSuccessful || record.Kind != KindFile {
 			continue
 		}
 		if !seen[record.FileID] {

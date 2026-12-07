@@ -30,6 +30,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
+// fileFields is the metadata requested for every file, by listings and by
+// single gets alike, so a crawled item looks the same whichever way it was
+// reached. canListChildren is what tells a limited-access folder, whose
+// listing is always empty, apart from an empty one.
+const fileFields = "id, name, mimeType, createdTime, modifiedTime, " +
+	"owners(emailAddress), size, shortcutDetails, trashed, " +
+	"capabilities(canListChildren)"
+
+// googleAppsMimePrefix starts every native Google Workspace MIME type.
+const googleAppsMimePrefix = "application/vnd.google-apps."
+
 // googleWorkspaceExportURLs maps native Google Workspace MIME
 // types to their direct export URL templates. These bypass the
 // 10 MB limit of the Files.Export API.
@@ -63,6 +74,15 @@ var workspaceCompatibleFormats = map[string]bool{
 	"application/vnd.oasis.opendocument.presentation": true, // .odp
 	// Rich text
 	"application/rtf": true, // .rtf
+}
+
+// Downloadable reports whether DownloadFile can fetch a file of this MIME
+// type: any uploaded file, and the native Workspace types that export to PDF.
+func Downloadable(mimeType string) bool {
+	if _, ok := googleWorkspaceExportURLs[mimeType]; ok {
+		return true
+	}
+	return !strings.HasPrefix(mimeType, googleAppsMimePrefix)
 }
 
 // GetFilePermissions retrieves all permissions for a given file
@@ -127,9 +147,7 @@ func (c *Client) GetFileMetadata(
 			var callErr error
 			file, callErr = c.driveService.Files.Get(fileID).
 				Context(ctx).
-				Fields("id, name, mimeType, createdTime, " +
-					"modifiedTime, owners(emailAddress), " +
-					"size, shortcutDetails").
+				Fields(fileFields).
 				SupportsAllDrives(true).
 				Do()
 			return callErr
@@ -198,11 +216,9 @@ func (c *Client) DownloadFile(
 	}
 
 	// Non-downloadable Google types (Forms, Sites, Maps, etc.)
-	if strings.HasPrefix(
-		meta.MimeType, "application/vnd.google-apps.") {
-		return nil, fmt.Errorf(
-			"file %s has non-downloadable MIME type: %s",
-			fileID, meta.MimeType)
+	if !Downloadable(meta.MimeType) {
+		return nil, fmt.Errorf("%w: file %s has MIME type %s",
+			ErrNotDownloadable, fileID, meta.MimeType)
 	}
 
 	// Case 2: Uploaded file that Google can open in a Workspace
@@ -347,14 +363,23 @@ func (c *Client) downloadFromURL(
 				return doErr
 			}
 			if resp.StatusCode != http.StatusOK {
-				_ = resp.Body.Close()
-				return &googleapi.Error{
-					Code:    resp.StatusCode,
-					Message: fmt.Sprintf("export returned HTTP %d", resp.StatusCode),
-				}
+				return exportError(resp)
 			}
 			body = resp.Body
 			return nil
 		})
 	return body, err
+}
+
+// exportError turns a failed export response into a *googleapi.Error, keeping
+// the headers so Retry-After is honoured. The body is closed unread: the Docs
+// export URLs answer with an HTML page that carries no error reasons, and
+// reading a stalled one would hang the crawl.
+func exportError(resp *http.Response) error {
+	_ = resp.Body.Close()
+	return &googleapi.Error{
+		Code:    resp.StatusCode,
+		Message: fmt.Sprintf("export returned HTTP %d", resp.StatusCode),
+		Header:  resp.Header,
+	}
 }

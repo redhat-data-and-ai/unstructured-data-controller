@@ -153,6 +153,7 @@ jobs:
       - name: Run e2e tests
         env:
           SKIP_CLUSTER_SETUP: "true"
+          GDRIVE_E2E_SA_JSON: ${{ secrets.GDRIVE_E2E_SA_JSON }}
         run: |
           kubectl create namespace ${{ env.NAMESPACE }}
           make test-e2e IMG="${IMG}"
