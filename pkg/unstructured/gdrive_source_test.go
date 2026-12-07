@@ -1027,6 +1027,15 @@ func TestMarkAbsent(t *testing.T) {
 			wantWithdraw: true,
 			wantStatus:   DriveStatusDeleted,
 		},
+		{
+			// Fail closed: the 24 hours count from the first miss of any kind.
+			name:         "a confirmed miss then 24 hours of unreadable tree withdraws",
+			record:       DriveItemRecord{Status: gdrive.StatusSuccessful, SourceType: "googleDrive"},
+			steps:        []absence{absenceMissing, absenceUnknown},
+			gap:          unknownGracePeriod,
+			wantWithdraw: true,
+			wantStatus:   DriveStatusDeleted,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1116,5 +1125,33 @@ func TestGDriveSyncLimitedAccessRootIsRefused(t *testing.T) {
 	}
 	if record := readRecord(t, store, "doc1.pdf.json"); record.Status != gdrive.StatusInaccessible {
 		t.Errorf("an item under a limited-access root = %q, want inaccessible", record.Status)
+	}
+}
+
+// If the first record write fails, no permissions may be granted, or an item
+// that then leaves the source would keep a grant nothing can withdraw.
+func TestGDriveSyncGrantsNothingWhenTheFirstRecordWriteFails(t *testing.T) {
+	client := newFakeDriveClient()
+	client.crawls["root"] = crawlOf(rootRecord("root"), fileRecord("doc1", "a.pdf", "application/pdf", t1))
+	store := newMemStore()
+	store.storeErr = errors.New("bucket unavailable")
+	store.failPrefix = testOutputDir + "doc1.pdf.json"
+	source := newTestSource(client, newClock())
+
+	if _, err := source.sync(context.Background(), store); !errors.Is(err, store.storeErr) {
+		t.Fatalf("sync error = %v, want the record write failure", err)
+	}
+	if _, ok := store.files[testOutputDir+"permissions/doc1.json"]; ok {
+		t.Fatal("permissions were granted without a record")
+	}
+
+	store.storeErr = nil
+	client.crawls["root"] = crawlOf(rootRecord("root"))
+	for range missedCrawlLimit {
+		runSync(t, source, store)
+	}
+
+	if _, ok := store.files[testOutputDir+"permissions/doc1.json"]; ok {
+		t.Error("a removed item must not be left with a permission grant")
 	}
 }
