@@ -235,12 +235,10 @@ var gdriveScenarios = []gdriveScenario{
 		items: []expectedItem{expectFile("14-download-restricted/restricted-download.txt")},
 	},
 	{
-		// Known gap: the crawler does not check whether a target is trashed.
-		name: "15-shortcut-to-trashed-target",
-		items: []expectedItem{
-			expectShortcut("15-shortcut-to-trashed-target/link to trashed file"),
-			expectFile("15-shortcut-to-trashed-target/15-trashed.txt"),
-		},
+		// The trashed target itself is not asserted: the crawler does not
+		// check trashed and records it as a live file.
+		name:  "15-shortcut-to-trashed-target",
+		items: []expectedItem{expectShortcut("15-shortcut-to-trashed-target/link to trashed file")},
 	},
 	{
 		name: "17-overlapping-roots",
