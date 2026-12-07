@@ -826,13 +826,19 @@ func TestGDriveSyncPrefersASuccessfulSightingAcrossRoots(t *testing.T) {
 	}
 	client.crawls["rootA"] = crawlOf(rootRecord("rootA"), failed)
 	client.crawls["rootB"] = crawlOf(rootRecord("rootB"), ok)
-	store := newMemStore()
 
-	runSync(t, newTestSource(client, newClock(), "rootA", "rootB"), store)
+	// Both orders: the failed sighting must neither replace nor block the
+	// successful one.
+	for _, roots := range [][]string{{"rootA", "rootB"}, {"rootB", "rootA"}} {
+		store := newMemStore()
 
-	record := readRecord(t, store, "shared.folder.json")
-	if record.Status != gdrive.StatusSuccessful || record.RootFolderID != "rootB" {
-		t.Errorf("record = {%q, root %q}, want the successful sighting", record.Status, record.RootFolderID)
+		runSync(t, newTestSource(client, newClock(), roots...), store)
+
+		record := readRecord(t, store, "shared.folder.json")
+		if record.Status != gdrive.StatusSuccessful || record.RootFolderID != "rootB" {
+			t.Errorf("roots %v: record = {%q, root %q}, want the successful sighting",
+				roots, record.Status, record.RootFolderID)
+		}
 	}
 }
 
@@ -875,6 +881,16 @@ func TestDriveRecordPath(t *testing.T) {
 		},
 		{"a folder", gdrive.CrawlRecord{Kind: gdrive.KindFolder, FileID: "d"}, "d.folder.json"},
 		{"a shortcut", gdrive.CrawlRecord{Kind: gdrive.KindShortcut, FileID: "s"}, "s.shortcut.json"},
+		{
+			"a name whose last dot is not an extension",
+			gdrive.CrawlRecord{Kind: gdrive.KindFile, FileID: "f", FileName: "Minutes 2024.06.01 - weekly sync"},
+			"f.json",
+		},
+		{
+			"an overlong extension",
+			gdrive.CrawlRecord{Kind: gdrive.KindFile, FileID: "f", FileName: "x." + strings.Repeat("a", 40)},
+			"f.json",
+		},
 	}
 	source := &GDriveSource{OutputDir: testOutputDir}
 	for _, tt := range tests {
@@ -989,6 +1005,9 @@ func TestGDriveSyncLeavesUnparsableContentAtARecordPath(t *testing.T) {
 
 	if string(store.files[testOutputDir+"doc1.json"]) != `["an", "array"]` {
 		t.Error("content at the record path must be left alone")
+	}
+	if !strings.Contains(permissionsOf(store, "doc1"), "owner-of-doc1") {
+		t.Error("the item's permissions must still be refreshed, so a revocation takes effect")
 	}
 }
 
@@ -1153,5 +1172,74 @@ func TestGDriveSyncGrantsNothingWhenTheFirstRecordWriteFails(t *testing.T) {
 
 	if _, ok := store.files[testOutputDir+"permissions/doc1.json"]; ok {
 		t.Error("a removed item must not be left with a permission grant")
+	}
+}
+
+// An export can be much larger than the size Drive reports; once a revision
+// is found too large it must not be downloaded again on every crawl.
+func TestGDriveSyncDoesNotRedownloadARevisionFoundTooLarge(t *testing.T) {
+	client := newFakeDriveClient()
+	client.content["doc1"] = []byte("more than ten bytes")
+	client.crawls["root"] = crawlOf(rootRecord("root"), fileRecord("doc1", "a.pdf", "application/pdf", t1))
+	store := newMemStore()
+	source := newTestSource(client, newClock())
+	source.sizeLimit = 10
+
+	runSync(t, source, store)
+	runSync(t, source, store)
+
+	if client.downloadCount() != 1 {
+		t.Errorf("downloads = %d, want the oversized revision fetched once", client.downloadCount())
+	}
+	if record := readRecord(t, store, "doc1.pdf.json"); record.Status != gdrive.StatusSkipped {
+		t.Errorf("status = %q, want skipped", record.Status)
+	}
+
+	client.crawls["root"] = crawlOf(rootRecord("root"), fileRecord("doc1", "a.pdf", "application/pdf", t2))
+	client.content["doc1"] = []byte("small")
+	runSync(t, source, store)
+
+	if client.downloadCount() != 2 {
+		t.Errorf("downloads = %d, want a new revision fetched again", client.downloadCount())
+	}
+}
+
+// JSON content whose sidecar is missing must never be rewritten as a record,
+// even if it happens to have a "kind" key.
+func TestGDriveSyncLeavesContentWithRecordLikeKeysAlone(t *testing.T) {
+	client := newFakeDriveClient()
+	client.crawls["root"] = crawlOf(rootRecord("root"))
+	store := newMemStore()
+	content := `{"kind":"drive#fileList","files":[]}`
+	store.files[testOutputDir+"dump.json"] = []byte(content)
+	source := newTestSource(client, newClock())
+
+	for range missedCrawlLimit {
+		runSync(t, source, store)
+	}
+
+	if string(store.files[testOutputDir+"dump.json"]) != content {
+		t.Error("content with record-like keys was overwritten")
+	}
+}
+
+// A root that Drive refuses on its own crawl but another root lists
+// successfully keeps its real permissions.
+func TestGDriveSyncDeniedRootSeenUnderAnotherRootKeepsItsPermissions(t *testing.T) {
+	client := newFakeDriveClient()
+	client.crawlErrs["rootA"] = &googleapi.Error{Code: http.StatusNotFound}
+	client.crawls["rootB"] = crawlOf(rootRecord("rootB"), gdrive.CrawlRecord{
+		Kind: gdrive.KindFolder, FileID: "rootA", FileName: "A", RootFolderID: "rootB",
+		Status: gdrive.StatusSuccessful,
+	})
+	store := newMemStore()
+
+	runSync(t, newTestSource(client, newClock(), "rootA", "rootB"), store)
+
+	if record := readRecord(t, store, "rootA.folder.json"); record.Status != gdrive.StatusSuccessful {
+		t.Errorf("status = %q, want the successful sighting", record.Status)
+	}
+	if permissionsOf(store, "rootA") == "[]" {
+		t.Error("a folder seen successfully must not be denied to everyone")
 	}
 }

@@ -352,7 +352,8 @@ func (g *GDriveSource) sync(ctx context.Context, store objectStore) ([]RawFileMe
 	itemGroup.SetLimit(g.ConcurrentDownloads)
 	for _, item := range crawl.items {
 		itemGroup.Go(func() error {
-			stored, written, err := g.syncItem(ctx, store, item, crawl.deniedRoots[item.FileID])
+			deniedRoot := crawl.deniedRoots[item.FileID] && item.Status != gdrive.StatusSuccessful
+			stored, written, err := g.syncItem(ctx, store, item, deniedRoot)
 			mu.Lock()
 			defer mu.Unlock()
 			g.MetadataWritten += written
@@ -484,9 +485,15 @@ func (g *GDriveSource) syncItem(
 	previous, previousData, err := readDriveRecord(ctx, store, recordPath)
 	if errors.Is(err, errNotARecord) {
 		// Another version's content sits where the record belongs; leave it
-		// rather than overwrite it or fail every crawl over it.
-		logger.Info("skipping item whose record path holds other content", "path", recordPath)
-		return nil, 0, nil
+		// rather than overwrite it, but keep the item's permissions current.
+		logger.Info("record path holds other content, refreshing permissions only", "path", recordPath)
+		scratch := newDriveItemRecord(item)
+		permissions, err := g.permissionsFor(ctx, item, &scratch, deniedRoot)
+		if err != nil || permissions == nil {
+			return nil, 0, err
+		}
+		written, err := g.storePermissions(ctx, store, item.FileID, permissions)
+		return nil, written, err
 	}
 	if err != nil {
 		return nil, 0, err
@@ -509,8 +516,16 @@ func (g *GDriveSource) syncItem(
 
 	// New content is only fetched once its permissions are known, so it is
 	// never published under the previous revision's permissions.
+	// An export can be far larger than the size Drive reports, so remember a
+	// revision found too large instead of downloading it on every crawl.
+	knownTooLarge := previous != nil && previous.ModifiedTime == item.UpdatedAt &&
+		previous.Error == gdrive.StatusSkipped+": "+reasonTooLarge
+	if knownTooLarge {
+		record.setStatus(gdrive.StatusSkipped, reasonTooLarge)
+	}
+
 	var stored *RawFileMetadata
-	if item.Kind == gdrive.KindFile && item.Status == gdrive.StatusSuccessful && permissions != nil {
+	if item.Kind == gdrive.KindFile && item.Status == gdrive.StatusSuccessful && permissions != nil && !knownTooLarge {
 		if stored, err = g.syncContent(ctx, store, item, &record); err != nil {
 			return nil, 0, err
 		}
@@ -532,17 +547,10 @@ func (g *GDriveSource) syncItem(
 	}
 
 	if permissions != nil {
-		permissionsPath := drivePermissionsPath(g.OutputDir, item.FileID)
-		previousPermissions, err := retrieveIfExists(ctx, store, permissionsPath)
+		permissionsWritten, err := g.storePermissions(ctx, store, item.FileID, permissions)
+		written += permissionsWritten
 		if err != nil {
 			return nil, written, err
-		}
-		permissionsWritten, err := storeIfChanged(ctx, store, permissionsPath, permissions, previousPermissions)
-		if err != nil {
-			return nil, written, err
-		}
-		if permissionsWritten {
-			written++
 		}
 	}
 	if record.Status != gdrive.StatusSuccessful {
@@ -627,6 +635,23 @@ func (g *GDriveSource) download(ctx context.Context, fileID string) ([]byte, err
 	return data, nil
 }
 
+// storePermissions writes an item's permission file unless it already holds
+// data, and returns how many files it wrote.
+func (g *GDriveSource) storePermissions(
+	ctx context.Context, store objectStore, fileID string, data []byte,
+) (int, error) {
+	permissionsPath := drivePermissionsPath(g.OutputDir, fileID)
+	previous, err := retrieveIfExists(ctx, store, permissionsPath)
+	if err != nil {
+		return 0, err
+	}
+	written, err := storeIfChanged(ctx, store, permissionsPath, data, previous)
+	if err != nil || !written {
+		return 0, err
+	}
+	return 1, nil
+}
+
 // permissionsFor returns the permission file contents for an item: deny-all
 // for a root Drive refused, otherwise the item's ACL. It returns nil when the
 // ACL cannot be read, and downgrades a successful record to an error so the
@@ -689,9 +714,10 @@ func (g *GDriveSource) markAbsentItems(
 				errs = append(errs, err)
 				continue
 			}
-			if record == nil || (record.FilePath == "" && record.Kind == "") {
+			if record == nil || (record.SourceType == "" && (record.FilePath == "" || record.UID == "")) {
 				// A JSON file that is not a record, such as the content of
-				// an uploaded .json file whose sidecar is missing.
+				// an uploaded .json file whose sidecar is missing. Keys match
+				// case-insensitively, so require what only records carry.
 				continue
 			}
 			if record.markAbsent(crawl.absence(fileID, record.RootFolderID), now) {

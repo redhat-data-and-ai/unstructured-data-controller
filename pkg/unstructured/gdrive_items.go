@@ -56,6 +56,11 @@ const (
 	reasonPermissionsFailed = "permissions could not be read, will retry"
 	reasonGone              = "no longer found in the source"
 	reasonNoLongerShared    = "no longer shared with the service account"
+
+	// maxExtensionLength bounds the extension taken from a file name. A name
+	// like "Minutes 2024.06.01 - <long text>" would otherwise yield a path
+	// segment longer than the filesystem allows and fail every crawl.
+	maxExtensionLength = 16
 )
 
 // denyAllPermissions is written for an item nobody should see any more: an
@@ -170,9 +175,13 @@ func (r *DriveItemRecord) markAbsent(reason absence, now time.Time) bool {
 }
 
 // driveContentPath is where a file's content is stored. Workspace files are
-// exported as PDF.
+// exported as PDF; an extension that is overlong or contains whitespace is
+// not a real one and is dropped.
 func driveContentPath(outputDir string, item gdrive.CrawlRecord) string {
 	ext := path.Ext(item.FileName)
+	if len(ext) > maxExtensionLength || strings.ContainsAny(ext, " \t") {
+		ext = ""
+	}
 	if strings.HasPrefix(item.MimeType, googleAppsMimePrefix) {
 		ext = ".pdf"
 	}
@@ -181,7 +190,8 @@ func driveContentPath(outputDir string, item gdrive.CrawlRecord) string {
 
 // driveRecordPath is where an item's record is stored: a file's metadata
 // sidecar, or <id>.<kind>.json for an item with no content. The second dot
-// matters, because downstream readers select records by the pattern *.*.json.
+// matters, because downstream readers select records by the pattern *.*.json;
+// a file with no extension keeps its existing one-dot sidecar, <id>.json.
 func driveRecordPath(outputDir string, item gdrive.CrawlRecord) string {
 	if item.Kind == gdrive.KindFile {
 		return MetadataPath(driveContentPath(outputDir, item))

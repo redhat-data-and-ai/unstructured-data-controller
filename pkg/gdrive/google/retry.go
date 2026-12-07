@@ -94,13 +94,16 @@ func isRetryable(err error) bool {
 	return apiErr.Code >= 500 && apiErr.Code < 600
 }
 
+// maxRetryAfter caps a server-requested wait, since a crawl blocks on it.
+const maxRetryAfter = time.Minute
+
 // retryDelay computes the backoff, respecting Retry-After if present.
 func retryDelay(err error, attempt int) time.Duration {
 	var apiErr *googleapi.Error
 	if errors.As(err, &apiErr) && isRateLimited(apiErr) {
 		if ra := apiErr.Header.Get("Retry-After"); ra != "" {
 			if secs, e := strconv.Atoi(ra); e == nil {
-				return time.Duration(secs) * time.Second
+				return min(max(time.Duration(secs)*time.Second, 0), maxRetryAfter)
 			}
 		}
 	}

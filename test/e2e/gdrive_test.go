@@ -235,8 +235,6 @@ var gdriveScenarios = []gdriveScenario{
 		items: []expectedItem{expectFile("14-download-restricted/restricted-download.txt")},
 	},
 	{
-		// The trashed target itself is not asserted: the crawler does not
-		// check trashed and records it as a live file.
 		name: "15-shortcut-to-trashed-target",
 		items: []expectedItem{{
 			path: "15-shortcut-to-trashed-target/link to trashed file", kind: gdrive.KindShortcut,
@@ -252,30 +250,8 @@ var gdriveScenarios = []gdriveScenario{
 			expectFile("17-overlapping-roots/sub/17-shared-target.txt"),
 		},
 	},
-	{
-		// Exercised by hand: share the target, then crawl again.
-		name:  "19-fix-sharing",
-		items: []expectedItem{deniedShortcut("19-fix-sharing/link to file to be shared")},
-	},
-	{
-		name:  "20-soft-delete-trash",
-		items: []expectedItem{expectFile("20-soft-delete-trash/trash-me.txt")},
-	},
-	{
-		name:  "21-soft-delete-move",
-		items: []expectedItem{expectFile("21-soft-delete-move/move-me.txt")},
-	},
-	{
-		name:  "22-edit-file",
-		items: []expectedItem{expectFile("22-edit-file/edit-me.txt")},
-	},
-	{
-		name: "23-revoke-shared-target",
-		items: []expectedItem{
-			expectShortcut("23-revoke-shared-target/link to revocable file"),
-			expectFile("23-revoke-shared-target/23-revocable.txt"),
-		},
-	},
+	// Scenarios 19-23, 25 and 26 are changed by hand in the manual runbook,
+	// so CI does not assert them: a run during a manual test would fail.
 	{
 		name: "24-skip-list-change",
 		items: []expectedItem{{
@@ -283,11 +259,6 @@ var gdriveScenarios = []gdriveScenario{
 			status: gdrive.StatusSkipped, reason: gdrive.ReasonSkipList,
 		}},
 		absent: []string{"toggled.txt"},
-	},
-	{
-		name:   "26-fix-limited-access",
-		items:  []expectedItem{limitedFolder("26-fix-limited-access/restricted")},
-		absent: []string{"fix-me.txt"},
 	},
 	{
 		name: "27-same-target-two-trees",
@@ -424,9 +395,6 @@ func TestGoogleDriveCrawler(t *testing.T) {
 			second := crawlRoot(ctx, t, client, roots.SecondRoot)
 			requireItem(t, second, expectShortcut("link b to shared target"))
 			requireItem(t, second, expectFile("17-shared-target.txt"))
-
-			revocable := crawlRoot(ctx, t, client, roots.RevocableRoot)
-			requireItem(t, revocable, expectFile("in-revocable-root.txt"))
 			return ctx
 		})
 
@@ -545,15 +513,18 @@ func assertScenario(t *testing.T, crawled map[string][]gdrive.CrawlRecord, scena
 		requireItem(t, crawled, item)
 	}
 
-	nameCounts := map[string]int{}
+	// Absent names are checked across the whole crawl, so an item recorded
+	// under a parent outside the scenario is still caught.
+	nameCounts, crawlCounts := map[string]int{}, map[string]int{}
 	for namePath, records := range crawled {
+		crawlCounts[path.Base(namePath)] += len(records)
 		if namePath == scenario.name || strings.HasPrefix(namePath, scenario.name+"/") {
 			nameCounts[path.Base(namePath)] += len(records)
 		}
 	}
 	for _, name := range scenario.absent {
-		if nameCounts[name] != 0 {
-			t.Errorf("%q must not be crawled, found %d records", name, nameCounts[name])
+		if crawlCounts[name] != 0 {
+			t.Errorf("%q must not be crawled, found %d records", name, crawlCounts[name])
 		}
 	}
 	for name, want := range scenario.counts {

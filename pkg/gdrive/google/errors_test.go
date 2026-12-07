@@ -112,6 +112,26 @@ func TestRetryDelayHonoursRetryAfterOnRateLimits(t *testing.T) {
 	}
 }
 
+func TestRetryDelayBoundsRetryAfter(t *testing.T) {
+	tests := []struct {
+		retryAfter string
+		want       time.Duration
+	}{
+		{"3600", maxRetryAfter},
+		{"-5", 0},
+		{"10", 10 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.retryAfter, func(t *testing.T) {
+			rateLimited := apiError(http.StatusTooManyRequests)
+			rateLimited.Header.Set("Retry-After", tt.retryAfter)
+			if got := retryDelay(rateLimited, 0); got != tt.want {
+				t.Errorf("retryDelay with Retry-After %s = %v, want %v", tt.retryAfter, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestWithRetryRetriesRateLimitedForbidden(t *testing.T) {
 	calls := 0
 	rateLimited := apiError(http.StatusForbidden, "rateLimitExceeded")
