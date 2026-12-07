@@ -237,8 +237,12 @@ var gdriveScenarios = []gdriveScenario{
 	{
 		// The trashed target itself is not asserted: the crawler does not
 		// check trashed and records it as a live file.
-		name:  "15-shortcut-to-trashed-target",
-		items: []expectedItem{expectShortcut("15-shortcut-to-trashed-target/link to trashed file")},
+		name: "15-shortcut-to-trashed-target",
+		items: []expectedItem{{
+			path: "15-shortcut-to-trashed-target/link to trashed file", kind: gdrive.KindShortcut,
+			status: gdrive.StatusSkipped, reason: gdrive.ReasonTargetTrashed,
+		}},
+		absent: []string{"15-trashed.txt"},
 	},
 	{
 		name: "17-overlapping-roots",

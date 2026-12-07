@@ -415,6 +415,36 @@ func TestCrawlFolderUsesTheTargetsOwnMimeType(t *testing.T) {
 	assertRecord(t, records, "inside", KindFile, StatusSuccessful, "")
 }
 
+// A direct get returns a trashed target even though listings leave it out, so
+// the crawler must not record it as a live file.
+func TestCrawlFolderShortcutToATrashedTarget(t *testing.T) {
+	tests := []struct {
+		name       string
+		trashed    bool
+		wantStatus string
+		wantReason string
+		wantTarget bool
+	}{
+		{"a live target is followed", false, StatusSuccessful, "", true},
+		{"a trashed target is skipped", true, StatusSkipped, ReasonTargetTrashed, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			target := driveFile("target", "target.pdf")
+			target.Trashed = tt.trashed
+			fake := newFakeDrive(driveFolder(rootID, "Root"), driveShortcut("link", "Link", "target", "application/pdf"), target)
+			fake.children[rootID] = []string{"link"}
+
+			records := byID(crawl(t, fake).Records)
+
+			assertRecord(t, records, "link", KindShortcut, tt.wantStatus, tt.wantReason)
+			if _, ok := records["target"]; ok != tt.wantTarget {
+				t.Errorf("target recorded = %v, want %v", ok, tt.wantTarget)
+			}
+		})
+	}
+}
+
 func TestCrawlFolderUnreadableRoot(t *testing.T) {
 	fake := newFakeDrive()
 	fake.getErrs[rootID] = &googleapi.Error{Code: http.StatusNotFound}

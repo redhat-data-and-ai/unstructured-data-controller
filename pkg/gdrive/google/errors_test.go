@@ -159,29 +159,24 @@ func response(code int, body string, header http.Header) *http.Response {
 	}
 }
 
-func TestExportErrorKeepsReasonsAndHeadersButNotTheBody(t *testing.T) {
+func TestExportErrorKeepsTheStatusAndHeaders(t *testing.T) {
 	header := http.Header{}
 	header.Set("Retry-After", "3")
-	body := `{"error":{"code":403,"message":"Rate Limit Exceeded",` +
-		`"errors":[{"reason":"userRateLimitExceeded"}]}}`
 
-	err := exportError(response(http.StatusForbidden, body, header))
+	err := exportError(response(http.StatusTooManyRequests, "<html>slow down</html>", header))
 
 	var apiErr *googleapi.Error
 	if !errors.As(err, &apiErr) {
 		t.Fatalf("exportError returned %T, want *googleapi.Error", err)
 	}
-	if apiErr.Code != http.StatusForbidden {
-		t.Errorf("Code = %d, want 403", apiErr.Code)
+	if apiErr.Code != http.StatusTooManyRequests {
+		t.Errorf("Code = %d, want 429", apiErr.Code)
 	}
 	if !isRetryable(err) {
 		t.Error("a rate-limited export must be retryable")
 	}
-	if apiErr.Header.Get("Retry-After") != "3" {
-		t.Error("Retry-After header was dropped")
-	}
-	if apiErr.Body != "" {
-		t.Errorf("Body = %q, want it dropped", apiErr.Body)
+	if retryDelay(err, 0) != 3*time.Second {
+		t.Error("Retry-After header was not honoured")
 	}
 }
 
@@ -204,25 +199,33 @@ func TestExportErrorFromAnHTMLPage(t *testing.T) {
 	}
 }
 
-// closeTracker is a response body that records whether it was closed.
-type closeTracker struct {
-	io.Reader
-	closed bool
+// stalledBody is a response body that never delivers data, and records
+// whether it was read or closed.
+type stalledBody struct {
+	read, closed bool
 }
 
-func (c *closeTracker) Close() error {
-	c.closed = true
+func (b *stalledBody) Read([]byte) (int, error) {
+	b.read = true
+	select {} // a hung server: blocks forever
+}
+
+func (b *stalledBody) Close() error {
+	b.closed = true
 	return nil
 }
 
-// The body is wrapped to bound the read, and it is the network body
-// underneath that must be closed or the connection is never released.
-func TestExportErrorClosesTheResponseBody(t *testing.T) {
-	body := &closeTracker{Reader: strings.NewReader(strings.Repeat("x", 2*maxErrorBodyBytes))}
+// A failed export must return at once even if the server stalls mid-body,
+// and must release the connection.
+func TestExportErrorDoesNotReadAStalledBody(t *testing.T) {
+	body := &stalledBody{}
 	resp := &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}, Body: body}
 
 	if err := exportError(resp); !IsAccessDenied(err) {
 		t.Fatalf("exportError returned %v, want an access-denied error", err)
+	}
+	if body.read {
+		t.Error("the error body was read")
 	}
 	if !body.closed {
 		t.Error("the response body was not closed")

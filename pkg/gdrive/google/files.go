@@ -18,7 +18,6 @@ package google
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -36,7 +35,7 @@ import (
 // reached. canListChildren is what tells a limited-access folder, whose
 // listing is always empty, apart from an empty one.
 const fileFields = "id, name, mimeType, createdTime, modifiedTime, " +
-	"owners(emailAddress), size, shortcutDetails, " +
+	"owners(emailAddress), size, shortcutDetails, trashed, " +
 	"capabilities(canListChildren)"
 
 // googleAppsMimePrefix starts every native Google Workspace MIME type.
@@ -372,25 +371,15 @@ func (c *Client) downloadFromURL(
 	return body, err
 }
 
-// maxErrorBodyBytes bounds how much of a failed export response is read.
-const maxErrorBodyBytes = 64 << 10
-
-// exportError turns a failed export response into a *googleapi.Error and
-// closes its body. It keeps the headers and any Drive error reasons, so
-// Retry-After and rate-limit 403s are honoured, but drops the body, which
-// for the Docs export URLs is an HTML page.
+// exportError turns a failed export response into a *googleapi.Error, keeping
+// the headers so Retry-After is honoured. The body is closed unread: the Docs
+// export URLs answer with an HTML page that carries no error reasons, and
+// reading a stalled one would hang the crawl.
 func exportError(resp *http.Response) error {
-	body := resp.Body
-	defer func() { _ = body.Close() }()
-	resp.Body = io.NopCloser(io.LimitReader(body, maxErrorBodyBytes))
-
-	var apiErr *googleapi.Error
-	if !errors.As(googleapi.CheckResponse(resp), &apiErr) {
-		apiErr = &googleapi.Error{Code: resp.StatusCode, Header: resp.Header}
+	_ = resp.Body.Close()
+	return &googleapi.Error{
+		Code:    resp.StatusCode,
+		Message: fmt.Sprintf("export returned HTTP %d", resp.StatusCode),
+		Header:  resp.Header,
 	}
-	apiErr.Body = ""
-	if apiErr.Message == "" {
-		apiErr.Message = fmt.Sprintf("export returned HTTP %d", resp.StatusCode)
-	}
-	return apiErr
 }

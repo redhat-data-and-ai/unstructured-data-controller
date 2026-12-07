@@ -149,7 +149,15 @@ func (r *DriveItemRecord) markAbsent(reason absence, now time.Time) bool {
 			r.LastMissedAt = now.UTC().Format(time.RFC3339)
 		}
 	}
-	if r.MissedCrawls < missedCrawlLimit && now.Sub(firstMissing) < unknownGracePeriod {
+	if reason == absenceUnknown {
+		// An outage says nothing new about an item already withdrawn.
+		if r.MissedCrawls >= missedCrawlLimit {
+			return true
+		}
+		if now.Sub(firstMissing) < unknownGracePeriod {
+			return false
+		}
+	} else if r.MissedCrawls < missedCrawlLimit {
 		return false
 	}
 

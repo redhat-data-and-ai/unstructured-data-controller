@@ -452,7 +452,13 @@ func (g *GDriveSource) crawlRoots(ctx context.Context) *driveCrawl {
 		}
 		for _, record := range r.result.Records {
 			add(record)
-			if record.Kind == gdrive.KindShortcut && record.Status == gdrive.StatusInaccessible {
+			if record.Status != gdrive.StatusInaccessible {
+				continue
+			}
+			if record.FileID == folderID {
+				// A limited-access root: visible, but its contents are refused.
+				crawl.deniedRoots[folderID] = true
+			} else if record.Kind == gdrive.KindShortcut {
 				crawl.deniedTargets[record.ShortcutTargetID] = true
 			}
 		}
@@ -496,32 +502,48 @@ func (g *GDriveSource) syncItem(
 		}
 	}
 
+	permissions, err := g.permissionsFor(ctx, item, &record, deniedRoot)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// New content is only fetched once its permissions are known, so it is
+	// never published under the previous revision's permissions.
 	var stored *RawFileMetadata
-	if item.Kind == gdrive.KindFile && item.Status == gdrive.StatusSuccessful {
+	if item.Kind == gdrive.KindFile && item.Status == gdrive.StatusSuccessful && permissions != nil {
 		if stored, err = g.syncContent(ctx, store, item, &record); err != nil {
 			return nil, 0, err
 		}
 	}
 
+	// The record is written before the permission file, so any permissions
+	// granted have a record a later crawl can use to withdraw them.
 	written := 0
-	permissionsWritten, err := g.syncPermissions(ctx, store, item, &record, deniedRoot)
-	if err != nil {
-		return nil, 0, err
-	}
-	if permissionsWritten {
-		written++
-	}
-
 	data, err := json.Marshal(record)
 	if err != nil {
-		return nil, 0, fmt.Errorf("marshalling record for %s: %w", item.FileID, err)
+		return nil, written, fmt.Errorf("marshalling record for %s: %w", item.FileID, err)
 	}
 	recordWritten, err := storeIfChanged(ctx, store, recordPath, data, previousData)
 	if err != nil {
-		return nil, 0, err
+		return nil, written, err
 	}
 	if recordWritten {
 		written++
+	}
+
+	if permissions != nil {
+		permissionsPath := drivePermissionsPath(g.OutputDir, item.FileID)
+		previousPermissions, err := retrieveIfExists(ctx, store, permissionsPath)
+		if err != nil {
+			return nil, written, err
+		}
+		permissionsWritten, err := storeIfChanged(ctx, store, permissionsPath, permissions, previousPermissions)
+		if err != nil {
+			return nil, written, err
+		}
+		if permissionsWritten {
+			written++
+		}
 	}
 	if record.Status != gdrive.StatusSuccessful {
 		logger.Info("recorded item that was not crawled successfully",
@@ -605,21 +627,15 @@ func (g *GDriveSource) download(ctx context.Context, fileID string) ([]byte, err
 	return data, nil
 }
 
-// syncPermissions refreshes an item's permission file and reports whether it
-// wrote one. A root Drive refused is denied to everyone. When the permissions
-// cannot be read the previous file is left in place and a successful record
-// is downgraded to an error, so the next crawl retries.
-func (g *GDriveSource) syncPermissions(
-	ctx context.Context, store objectStore, item gdrive.CrawlRecord, record *DriveItemRecord, deniedRoot bool,
-) (bool, error) {
-	permissionsPath := drivePermissionsPath(g.OutputDir, item.FileID)
-	previous, err := retrieveIfExists(ctx, store, permissionsPath)
-	if err != nil {
-		return false, err
-	}
-
+// permissionsFor returns the permission file contents for an item: deny-all
+// for a root Drive refused, otherwise the item's ACL. It returns nil when the
+// ACL cannot be read, and downgrades a successful record to an error so the
+// next crawl retries; the previous permission file is then left in place.
+func (g *GDriveSource) permissionsFor(
+	ctx context.Context, item gdrive.CrawlRecord, record *DriveItemRecord, deniedRoot bool,
+) ([]byte, error) {
 	if deniedRoot {
-		return storeIfChanged(ctx, store, permissionsPath, denyAllPermissions, previous)
+		return denyAllPermissions, nil
 	}
 
 	permissions, warnings, err := g.GDriveClient.GetFilePermissions(ctx, item.FileID, g.MaxRetries)
@@ -628,7 +644,7 @@ func (g *GDriveSource) syncPermissions(
 		if record.Status == gdrive.StatusSuccessful {
 			record.setStatus(gdrive.StatusError, reasonPermissionsFailed)
 		}
-		return false, nil
+		return nil, nil
 	}
 	if len(warnings) > 0 {
 		log.FromContext(ctx).Info("permission warnings", "fileID", item.FileID, "warnings", warnings)
@@ -638,9 +654,9 @@ func (g *GDriveSource) syncPermissions(
 	}
 	data, err := json.Marshal(permissions)
 	if err != nil {
-		return false, fmt.Errorf("marshalling permissions for %s: %w", item.FileID, err)
+		return nil, fmt.Errorf("marshalling permissions for %s: %w", item.FileID, err)
 	}
-	return storeIfChanged(ctx, store, permissionsPath, data, previous)
+	return data, nil
 }
 
 // markAbsentItems advances the record of every stored item this crawl did

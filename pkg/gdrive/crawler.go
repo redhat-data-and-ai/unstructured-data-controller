@@ -41,6 +41,7 @@ const (
 	ReasonTargetDenied  = "shortcut target is not shared with the service account"
 	ReasonListFailed    = "folder could not be listed, will retry"
 	ReasonTargetFailed  = "shortcut target could not be read, will retry"
+	ReasonTargetTrashed = "shortcut target is in the trash"
 )
 
 // CrawlResult holds the output of a folder crawl.
@@ -279,6 +280,14 @@ func (c *Client) handleShortcut(
 		}
 		record.Status = StatusInaccessible
 		record.Reason = ReasonTargetDenied
+		s.result.appendRecord(record)
+		return
+	}
+
+	// Listings leave out trashed items, but a direct get still returns them.
+	if target.Trashed {
+		record.Status = StatusSkipped
+		record.Reason = ReasonTargetTrashed
 		s.result.appendRecord(record)
 		return
 	}

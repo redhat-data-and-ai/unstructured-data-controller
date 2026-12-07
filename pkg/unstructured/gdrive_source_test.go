@@ -107,7 +107,9 @@ type memStore struct {
 	mu       sync.Mutex
 	files    map[string][]byte
 	storeErr error
-	stores   int
+	// failPrefix limits storeErr to paths under it, when set.
+	failPrefix string
+	stores     int
 }
 
 func newMemStore() *memStore { return &memStore{files: map[string][]byte{}} }
@@ -115,7 +117,7 @@ func newMemStore() *memStore { return &memStore{files: map[string][]byte{}} }
 func (m *memStore) Store(_ context.Context, filePath string, data []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.storeErr != nil {
+	if m.storeErr != nil && strings.HasPrefix(filePath, m.failPrefix) {
 		return m.storeErr
 	}
 	m.files[filePath] = slices.Clone(data)
@@ -508,7 +510,8 @@ func TestGDriveSyncSoftDeletesAfterThreeMissedCrawls(t *testing.T) {
 	permissionsBefore := permissionsOf(store, "doc1")
 
 	client.crawls["root"] = crawlOf(rootRecord("root"))
-	for crawlNo := 1; crawlNo < missedCrawlLimit; crawlNo++ {
+	// The policy is three misses: the first two keep access.
+	for crawlNo := 1; crawlNo <= 2; crawlNo++ {
 		runSync(t, source, store)
 		record := readRecord(t, store, "doc1.pdf.json")
 		if record.Status != gdrive.StatusSuccessful || record.MissedCrawls != crawlNo {
@@ -986,5 +989,132 @@ func TestGDriveSyncLeavesUnparsableContentAtARecordPath(t *testing.T) {
 
 	if string(store.files[testOutputDir+"doc1.json"]) != `["an", "array"]` {
 		t.Error("content at the record path must be left alone")
+	}
+}
+
+func TestMarkAbsent(t *testing.T) {
+	start := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name         string
+		record       DriveItemRecord
+		steps        []absence
+		gap          time.Duration
+		wantWithdraw bool
+		wantStatus   string
+	}{
+		{
+			name:       "confirmed misses far apart still need three",
+			record:     DriveItemRecord{Status: gdrive.StatusSuccessful, SourceType: "googleDrive"},
+			steps:      []absence{absenceMissing, absenceMissing},
+			gap:        25 * time.Hour,
+			wantStatus: gdrive.StatusSuccessful,
+		},
+		{
+			name: "an outage after withdrawal keeps the status",
+			record: DriveItemRecord{
+				Status: gdrive.StatusInaccessible, SourceType: "googleDrive", MissedCrawls: missedCrawlLimit,
+				FirstMissingAt: start.Add(-time.Hour).Format(time.RFC3339),
+			},
+			steps:        []absence{absenceUnknown},
+			wantWithdraw: true,
+			wantStatus:   gdrive.StatusInaccessible,
+		},
+		{
+			name:         "an unreadable tree withdraws after 24 hours",
+			record:       DriveItemRecord{Status: gdrive.StatusSuccessful, SourceType: "googleDrive"},
+			steps:        []absence{absenceUnknown, absenceUnknown},
+			gap:          unknownGracePeriod,
+			wantWithdraw: true,
+			wantStatus:   DriveStatusDeleted,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			record := tt.record
+			now := start
+			withdraw := false
+			for _, step := range tt.steps {
+				withdraw = record.markAbsent(step, now)
+				now = now.Add(tt.gap)
+			}
+			if withdraw != tt.wantWithdraw || record.Status != tt.wantStatus {
+				t.Errorf("after %v: withdraw = %v, status %q; want %v, %q",
+					tt.steps, withdraw, record.Status, tt.wantWithdraw, tt.wantStatus)
+			}
+		})
+	}
+}
+
+// New content must not be published under the previous revision's
+// permissions, so a failed permissions read defers the download.
+func TestGDriveSyncDefersNewContentWhenPermissionsCannotBeRead(t *testing.T) {
+	client := newFakeDriveClient()
+	client.content["doc1"] = []byte("v1")
+	client.crawls["root"] = crawlOf(rootRecord("root"), fileRecord("doc1", "a.pdf", "application/pdf", t1))
+	store := newMemStore()
+	source := newTestSource(client, newClock())
+	runSync(t, source, store)
+
+	client.content["doc1"] = []byte("v2")
+	client.crawls["root"] = crawlOf(rootRecord("root"), fileRecord("doc1", "a.pdf", "application/pdf", t2))
+	client.permissionErrs["doc1"] = &googleapi.Error{Code: http.StatusServiceUnavailable}
+	runSync(t, source, store)
+
+	if client.downloadCount() != 1 {
+		t.Errorf("downloads = %d, want the new revision deferred", client.downloadCount())
+	}
+	if string(store.files[testOutputDir+"doc1.pdf"]) != "v1" {
+		t.Error("the stored content must stay at the revision its permissions describe")
+	}
+	if record := readRecord(t, store, "doc1.pdf.json"); record.UID != "doc1:"+t1 || record.Status != gdrive.StatusError {
+		t.Errorf("record = {uid %q, status %q}, want the old uid kept and an error to retry", record.UID, record.Status)
+	}
+}
+
+// Permissions granted without a record could never be withdrawn, so the
+// record is written first and its write counts even if the permissions fail.
+func TestGDriveSyncWritesTheRecordBeforeThePermissions(t *testing.T) {
+	client := newFakeDriveClient()
+	client.crawls["root"] = crawlOf(rootRecord("root"), fileRecord("doc1", "a.pdf", "application/pdf", t1))
+	store := newMemStore()
+	store.storeErr = errors.New("bucket unavailable")
+	store.failPrefix = testOutputDir + "permissions/"
+	source := newTestSource(client, newClock())
+
+	_, err := source.sync(context.Background(), store)
+
+	if !errors.Is(err, store.storeErr) {
+		t.Fatalf("sync error = %v, want the permissions write failure", err)
+	}
+	if _, ok := store.files[testOutputDir+"doc1.pdf.json"]; !ok {
+		t.Error("the record must exist even though the permissions write failed")
+	}
+	if source.MetadataWritten == 0 {
+		t.Error("writes that completed before the failure must still be counted")
+	}
+}
+
+// A root visible through its parent but with limited access lists nothing,
+// so it is a refusal: its items must become inaccessible, not deleted.
+func TestGDriveSyncLimitedAccessRootIsRefused(t *testing.T) {
+	client := newFakeDriveClient()
+	client.crawls["root"] = crawlOf(rootRecord("root"), fileRecord("doc1", "a.pdf", "application/pdf", t1))
+	store := newMemStore()
+	source := newTestSource(client, newClock())
+	runSync(t, source, store)
+
+	limited := rootRecord("root")
+	limited.Status = gdrive.StatusInaccessible
+	limited.Reason = gdrive.ReasonLimitedAccess
+	client.crawls["root"] = crawlOf(limited)
+	for range missedCrawlLimit {
+		runSync(t, source, store)
+	}
+
+	if permissionsOf(store, "root") != "[]" {
+		t.Error("a limited-access root must be denied to everyone")
+	}
+	if record := readRecord(t, store, "doc1.pdf.json"); record.Status != gdrive.StatusInaccessible {
+		t.Errorf("an item under a limited-access root = %q, want inaccessible", record.Status)
 	}
 }
