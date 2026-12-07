@@ -462,19 +462,18 @@ func TestGoogleDriveCrawler(t *testing.T) {
 				}
 			})
 
-			t.Run("a download-restricted file", func(t *testing.T) {
+			t.Run("a download-restricted file is refused to a reader", func(t *testing.T) {
 				restricted := onlyRecord(t, crawled, "14-download-restricted/restricted-download.txt")
 				reader, err := client.DownloadFile(ctx, restricted.FileID, gdriveMaxRetries)
-				if err != nil {
-					if !google.IsAccessDenied(err) {
-						t.Errorf("download-restricted error %v must classify as access denied", err)
+				if err == nil {
+					if closeErr := reader.Close(); closeErr != nil {
+						t.Errorf("closing download: %v", closeErr)
 					}
-					return
+					t.Fatal("downloading a download-restricted file succeeded, want access denied")
 				}
-				if closeErr := reader.Close(); closeErr != nil {
-					t.Errorf("closing download: %v", closeErr)
+				if !google.IsAccessDenied(err) {
+					t.Errorf("download-restricted error %v must classify as access denied", err)
 				}
-				t.Log("Drive served the download-restricted file to a reader")
 			})
 			return ctx
 		})
