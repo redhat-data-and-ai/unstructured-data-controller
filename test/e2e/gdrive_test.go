@@ -325,7 +325,11 @@ func TestGoogleDriveCrawler(t *testing.T) {
 	var crawled map[string][]gdrive.CrawlRecord
 
 	feature.Setup(func(ctx context.Context, t *testing.T, _ *envconf.Config) context.Context {
-		googleClient, err := google.NewClientFromJSON(ctx, []byte(credentials))
+		credential, err := google.ParseCredential([]byte(credentials), google.ServiceAccount)
+		if err != nil {
+			t.Fatalf("reading %s: %v", gdriveCredentialsEnv, err)
+		}
+		googleClient, err := google.NewClientFromCredential(ctx, credential)
 		if err != nil {
 			t.Fatalf("creating Google client: %v", err)
 		}

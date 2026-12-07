@@ -263,7 +263,8 @@ type objectStore interface {
 	ListFilesInPath(ctx context.Context, prefix string) ([]string, error)
 }
 
-var errAllRootsFailed = errors.New("all configured root folders are inaccessible (the pipeline's Google account may lack access)")
+var errAllRootsFailed = errors.New(
+	"all configured root folders are inaccessible (the pipeline's Google account may lack access)")
 
 // errTooLarge means a download went past maxFileSize.
 var errTooLarge = errors.New("file exceeds the max file size limit")
