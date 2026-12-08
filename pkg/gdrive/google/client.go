@@ -129,7 +129,7 @@ func NewClientFromCredential(
 	// google.golang.org/api does not enforce the declared type on this path,
 	// so ParseCredential is what guarantees the JSON matches it.
 	credentialsOption := option.WithAuthCredentialsJSON(
-		credential.clientOptionType(), credential.raw)
+		credential.credentialType, credential.raw)
 	opts := []option.ClientOption{
 		credentialsOption,
 		option.WithScopes(drive.DriveReadonlyScope),
@@ -151,7 +151,7 @@ func NewClientFromCredential(
 		driveService: driveService,
 		httpClient:   httpClient,
 	}
-	if credential.credentialType != ServiceAccount {
+	if credential.credentialType != option.ServiceAccount {
 		return client, nil
 	}
 

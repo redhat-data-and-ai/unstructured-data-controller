@@ -28,6 +28,7 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/api/option"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 
@@ -325,7 +326,7 @@ func TestGoogleDriveCrawler(t *testing.T) {
 	var crawled map[string][]gdrive.CrawlRecord
 
 	feature.Setup(func(ctx context.Context, t *testing.T, _ *envconf.Config) context.Context {
-		credential, err := google.ParseCredential([]byte(credentials), google.ServiceAccount)
+		credential, err := google.ParseCredential([]byte(credentials), option.ServiceAccount)
 		if err != nil {
 			t.Fatalf("reading %s: %v", gdriveCredentialsEnv, err)
 		}

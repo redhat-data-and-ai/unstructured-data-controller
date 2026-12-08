@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/api/option"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -258,18 +259,18 @@ func TestGetPipelineDriveSearchConfigUsesTheSecretsOneCredential(t *testing.T) {
 	tests := []struct {
 		name     string
 		data     map[string][]byte
-		wantType google.CredentialType
+		wantType option.CredentialsType
 		wantErr  error
 	}{
 		{
 			name:     "a service account key",
 			data:     map[string][]byte{google.PipelineServiceAccountKey: serviceAccountKey},
-			wantType: google.ServiceAccount,
+			wantType: option.ServiceAccount,
 		},
 		{
 			name:     "a user credential",
 			data:     map[string][]byte{google.PipelineWorkspaceUserKey: userCredential},
-			wantType: google.AuthorizedUser,
+			wantType: option.AuthorizedUser,
 		},
 		{
 			name: "both credentials are refused",
@@ -399,7 +400,7 @@ func TestGetPipelineDriveSearchConfigUsesAControllerLevelAccount(t *testing.T) {
 				require.ErrorIs(t, err, tt.wantErrIs)
 			default:
 				require.NoError(t, err)
-				assert.Equal(t, google.AuthorizedUser, searchConfig.Credential.Type())
+				assert.Equal(t, option.AuthorizedUser, searchConfig.Credential.Type())
 			}
 		})
 	}

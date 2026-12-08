@@ -26,6 +26,7 @@ import (
 	"cloud.google.com/go/auth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/api/option"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -337,7 +338,7 @@ func TestSetGoogleDriveAccountConditions(t *testing.T) {
 }
 
 func TestControllerGoogleDriveCredential(t *testing.T) {
-	credential, err := google.ParseCredential(testUserCredentialJSON, google.AuthorizedUser)
+	credential, err := google.ParseCredential(testUserCredentialJSON, option.AuthorizedUser)
 	require.NoError(t, err)
 	workspaceUser := operatorv1alpha1.CredentialsFromControllerWorkspaceUser
 
@@ -524,7 +525,7 @@ func TestControllerConfigsForSecret(t *testing.T) {
 
 // The crawl uses exactly the source credentialsFrom names and never another.
 func TestSourceCrawlerGoogleDriveCredential(t *testing.T) {
-	published, err := google.ParseCredential(testUserCredentialJSON, google.AuthorizedUser)
+	published, err := google.ParseCredential(testUserCredentialJSON, option.AuthorizedUser)
 	require.NoError(t, err)
 	withPublishedAccounts(t, googleDriveAccounts{
 		operatorv1alpha1.CredentialsFromControllerWorkspaceUser: {declared: true, credential: published},
@@ -542,7 +543,7 @@ func TestSourceCrawlerGoogleDriveCredential(t *testing.T) {
 		credential, err := reconciler.googleDriveCredential(context.Background(), crawler,
 			operatorv1alpha1.CredentialsFromPipelineSecret)
 		require.NoError(t, err)
-		assert.Equal(t, google.ServiceAccount, credential.Type())
+		assert.Equal(t, option.ServiceAccount, credential.Type())
 	})
 
 	t.Run("a controller-level source uses the verified account", func(t *testing.T) {

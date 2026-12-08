@@ -55,7 +55,7 @@ const (
 
 func serviceAccountFields() map[string]string {
 	return map[string]string{
-		keyType:        string(ServiceAccount),
+		keyType:        string(option.ServiceAccount),
 		keyClientEmail: testServiceAccountEmail,
 		keyPrivateKey:  testPrivateKey,
 		keyTokenURI:    "https://oauth2.googleapis.com/token",
@@ -64,7 +64,7 @@ func serviceAccountFields() map[string]string {
 
 func authorizedUserFields() map[string]string {
 	return map[string]string{
-		keyType:         string(AuthorizedUser),
+		keyType:         string(option.AuthorizedUser),
 		"client_id":     "client-id-under-test",
 		"client_secret": testClientSecret,
 		"refresh_token": testRefreshToken,
@@ -112,38 +112,38 @@ func TestParseCredential(t *testing.T) {
 	tests := []struct {
 		name    string
 		raw     []byte
-		want    CredentialType
+		want    option.CredentialsType
 		wantErr bool
 	}{
-		{name: "a service account key parses", raw: encode(t, serviceAccount), want: ServiceAccount},
-		{name: "a user credential parses", raw: encode(t, user), want: AuthorizedUser},
+		{name: "a service account key parses", raw: encode(t, serviceAccount), want: option.ServiceAccount},
+		{name: "a user credential parses", raw: encode(t, user), want: option.AuthorizedUser},
 		{
 			name: "a service account key may name the legacy Google token endpoint",
 			raw:  encode(t, withField(serviceAccount, keyTokenURI, "https://accounts.google.com/o/oauth2/token")),
-			want: ServiceAccount,
+			want: option.ServiceAccount,
 		},
 		{
 			name: "a service account key may leave token_uri out",
 			raw:  encode(t, withoutField(serviceAccount, keyTokenURI)),
-			want: ServiceAccount,
+			want: option.ServiceAccount,
 		},
 		{
 			// The auth library would post a signed assertion to this URL.
 			name:    "a service account key naming another token endpoint is refused",
 			raw:     encode(t, withField(serviceAccount, keyTokenURI, "https://attacker.example/token")),
-			want:    ServiceAccount,
+			want:    option.ServiceAccount,
 			wantErr: true,
 		},
 		{
 			name:    "a user credential is refused where a service account is expected",
 			raw:     encode(t, user),
-			want:    ServiceAccount,
+			want:    option.ServiceAccount,
 			wantErr: true,
 		},
 		{
 			name:    "a service account key is refused where a user credential is expected",
 			raw:     encode(t, serviceAccount),
-			want:    AuthorizedUser,
+			want:    option.AuthorizedUser,
 			wantErr: true,
 		},
 		{
@@ -151,40 +151,40 @@ func TestParseCredential(t *testing.T) {
 			// call arbitrary URLs.
 			name:    "an external_account credential is refused",
 			raw:     encode(t, withField(serviceAccount, keyType, "external_account")),
-			want:    ServiceAccount,
+			want:    option.ServiceAccount,
 			wantErr: true,
 		},
 		{
 			name:    "a service account key without a private key is refused",
 			raw:     encode(t, withoutField(serviceAccount, keyPrivateKey)),
-			want:    ServiceAccount,
+			want:    option.ServiceAccount,
 			wantErr: true,
 		},
 		{
 			name:    "a service account key without client_email is refused",
 			raw:     encode(t, withoutField(serviceAccount, keyClientEmail)),
-			want:    ServiceAccount,
+			want:    option.ServiceAccount,
 			wantErr: true,
 		},
 		{
 			name:    "a user credential without a refresh token is refused",
 			raw:     encode(t, withoutField(user, "refresh_token")),
-			want:    AuthorizedUser,
+			want:    option.AuthorizedUser,
 			wantErr: true,
 		},
 		{
 			name:    "a user credential without a client secret is refused",
 			raw:     encode(t, withoutField(user, "client_secret")),
-			want:    AuthorizedUser,
+			want:    option.AuthorizedUser,
 			wantErr: true,
 		},
-		{name: "JSON that is not an object is refused", raw: []byte(`["service_account"]`), want: ServiceAccount,
+		{name: "JSON that is not an object is refused", raw: []byte(`["service_account"]`), want: option.ServiceAccount,
 			wantErr: true},
-		{name: "text that is not JSON is refused", raw: []byte("not json"), want: ServiceAccount, wantErr: true},
+		{name: "text that is not JSON is refused", raw: []byte("not json"), want: option.ServiceAccount, wantErr: true},
 		{
 			name:    "a type the package does not support cannot be requested",
 			raw:     encode(t, withField(serviceAccount, keyType, "external_account")),
-			want:    CredentialType("external_account"),
+			want:    option.ExternalAccount,
 			wantErr: true,
 		},
 	}
@@ -234,7 +234,7 @@ func TestParseCredentialDoesNotQuoteRefusedValues(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := ParseCredential(tt.raw, ServiceAccount)
+			_, err := ParseCredential(tt.raw, option.ServiceAccount)
 			if !errors.Is(err, ErrInvalidCredential) {
 				t.Fatalf("error = %v, want one wrapping ErrInvalidCredential", err)
 			}
@@ -255,18 +255,18 @@ func TestPipelineCredential(t *testing.T) {
 	tests := []struct {
 		name     string
 		data     map[string][]byte
-		wantType CredentialType
+		wantType option.CredentialsType
 		wantErr  error
 	}{
 		{
 			name:     "a service account key on its own is used",
 			data:     map[string][]byte{PipelineServiceAccountKey: serviceAccountKey},
-			wantType: ServiceAccount,
+			wantType: option.ServiceAccount,
 		},
 		{
 			name:     "a user credential on its own is used",
 			data:     map[string][]byte{PipelineWorkspaceUserKey: userCredential},
-			wantType: AuthorizedUser,
+			wantType: option.AuthorizedUser,
 		},
 		{
 			// No order of preference: which account a crawl acts as must not
@@ -291,7 +291,7 @@ func TestPipelineCredential(t *testing.T) {
 				PipelineServiceAccountKey: {},
 				PipelineWorkspaceUserKey:  userCredential,
 			},
-			wantType: AuthorizedUser,
+			wantType: option.AuthorizedUser,
 		},
 		{
 			name: "two empty keys count as none",
@@ -371,11 +371,11 @@ func TestNewClientFromCredentialBuildsGroupLookupsOnlyForServiceAccounts(t *test
 	tests := []struct {
 		name       string
 		raw        []byte
-		credType   CredentialType
+		credType   option.CredentialsType
 		wantGroups bool
 	}{
-		{name: "service account", raw: encode(t, serviceAccountFields()), credType: ServiceAccount, wantGroups: true},
-		{name: "user", raw: encode(t, authorizedUserFields()), credType: AuthorizedUser, wantGroups: false},
+		{name: "service account", raw: encode(t, serviceAccountFields()), credType: option.ServiceAccount, wantGroups: true},
+		{name: "user", raw: encode(t, authorizedUserFields()), credType: option.AuthorizedUser, wantGroups: false},
 	}
 
 	for _, tt := range tests {
@@ -488,20 +488,20 @@ func TestControllerAccountCredential(t *testing.T) {
 		name     string
 		account  ControllerAccount
 		data     map[string][]byte
-		wantType CredentialType
+		wantType option.CredentialsType
 		wantErr  error
 	}{
 		{
 			name:     "the service account key is read from its key",
 			account:  ControllerServiceAccount,
 			data:     map[string][]byte{ControllerServiceAccount.SecretKey: serviceAccountKey},
-			wantType: ServiceAccount,
+			wantType: option.ServiceAccount,
 		},
 		{
 			name:     "the user credential is read from its key",
 			account:  ControllerWorkspaceUser,
 			data:     map[string][]byte{ControllerWorkspaceUser.SecretKey: userCredential},
-			wantType: AuthorizedUser,
+			wantType: option.AuthorizedUser,
 		},
 		{
 			// Deployment tooling writes optional keys with empty values.
@@ -604,7 +604,7 @@ func TestAccountEmailReportsARejectedCredential(t *testing.T) {
 	// Built directly because ParseCredential rightly refuses a token endpoint
 	// that is not Google's, and this one is the local server above.
 	credential := &Credential{
-		credentialType: ServiceAccount,
+		credentialType: option.ServiceAccount,
 		raw:            encode(t, withField(fields, keyTokenURI, tokenServer.URL)),
 	}
 

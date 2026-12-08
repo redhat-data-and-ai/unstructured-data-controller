@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/api/option"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -443,7 +444,7 @@ func setGroupsReaderClient(ctx context.Context, credentialsJSON []byte) (bool, e
 // newGroupsReaderClient builds the client that expands Google groups. It has to
 // be a service account, because only those get the Cloud Identity scope.
 func newGroupsReaderClient(ctx context.Context, credentialsJSON []byte) (google.GoogleClient, error) {
-	credential, err := google.ParseCredential(credentialsJSON, google.ServiceAccount)
+	credential, err := google.ParseCredential(credentialsJSON, option.ServiceAccount)
 	if err != nil {
 		return nil, fmt.Errorf("groups reader credential: %w", err)
 	}

@@ -25,22 +25,21 @@ import (
 	"google.golang.org/api/option"
 )
 
-// CredentialType is the "type" field of a Google credential JSON.
-type CredentialType string
-
-const (
-	// ServiceAccount is a GCP service account key.
-	ServiceAccount CredentialType = "service_account"
-	// AuthorizedUser is a Google user's OAuth client and refresh token, as an
-	// installed-app OAuth flow writes them.
-	AuthorizedUser CredentialType = "authorized_user"
-)
-
 // Keys a pipeline Secret may hold its Google Drive credential under.
 const (
-	PipelineServiceAccountKey = "SOURCE_GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON"
-	PipelineWorkspaceUserKey  = "SOURCE_GOOGLE_DRIVE_WORKSPACE_USER_JSON"
+	PipelineServiceAccountKey   = "SOURCE_GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON"
+	PipelineWorkspaceUserKey    = "SOURCE_GOOGLE_DRIVE_WORKSPACE_USER_JSON"
+	ControllerServiceAccountKey = "GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON"
+	ControllerWorkspaceUserKey  = "GOOGLE_DRIVE_WORKSPACE_USER_JSON"
 )
+
+// ControllerAccount is a kind of controller-level Google account: the
+// controller Secret key its credential is stored under, and the type that
+// credential must be.
+type ControllerAccount struct {
+	SecretKey      string
+	CredentialType option.CredentialsType
+}
 
 var (
 	// ErrInvalidCredential means credential JSON is malformed, declares another
@@ -51,6 +50,17 @@ var (
 	// ErrConflictingCredentials means a Secret holds both kinds of Google Drive
 	// credential, so which account a crawl acts as would be ambiguous.
 	ErrConflictingCredentials = errors.New("conflicting Google Drive credentials")
+
+	// ControllerServiceAccount is a GCP service account declared in ControllerConfig.
+	ControllerServiceAccount = ControllerAccount{
+		SecretKey:      ControllerServiceAccountKey,
+		CredentialType: option.ServiceAccount,
+	}
+	// ControllerWorkspaceUser is a Google Workspace user declared in ControllerConfig.
+	ControllerWorkspaceUser = ControllerAccount{
+		SecretKey:      ControllerWorkspaceUserKey,
+		CredentialType: option.AuthorizedUser,
+	}
 )
 
 // googleTokenURIs are the token endpoints a service account key may name. The
@@ -65,21 +75,13 @@ var googleTokenURIs = map[string]bool{
 // been checked. Obtain one from ParseCredential, PipelineCredential or
 // ControllerAccount.Credential.
 type Credential struct {
-	credentialType CredentialType
+	credentialType option.CredentialsType
 	raw            []byte
 }
 
 // Type reports which kind of credential this is.
-func (c *Credential) Type() CredentialType {
+func (c *Credential) Type() option.CredentialsType {
 	return c.credentialType
-}
-
-// clientOptionType is google.golang.org/api's name for the credential's type.
-func (c *Credential) clientOptionType() option.CredentialsType {
-	if c.credentialType == AuthorizedUser {
-		return option.AuthorizedUser
-	}
-	return option.ServiceAccount
 }
 
 // credentialFields are the parts of a credential JSON that ParseCredential checks.
@@ -94,10 +96,11 @@ type credentialFields struct {
 }
 
 // ParseCredential checks that raw is credential JSON of type want and carries
-// the fields that type needs. Errors wrap ErrInvalidCredential and never quote
-// a value from raw, because callers put them in resource status.
-func ParseCredential(raw []byte, want CredentialType) (*Credential, error) {
-	if want != ServiceAccount && want != AuthorizedUser {
+// the fields that type needs. want must be option.ServiceAccount or
+// option.AuthorizedUser. Errors wrap ErrInvalidCredential and never quote a
+// value from raw, because callers put them in resource status.
+func ParseCredential(raw []byte, want option.CredentialsType) (*Credential, error) {
+	if want != option.ServiceAccount && want != option.AuthorizedUser {
 		return nil, fmt.Errorf("%w: type %q is not supported", ErrInvalidCredential, want)
 	}
 	var fields credentialFields
@@ -105,26 +108,26 @@ func ParseCredential(raw []byte, want CredentialType) (*Credential, error) {
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return nil, fmt.Errorf("%w: not a JSON object", ErrInvalidCredential)
 	}
-	if CredentialType(fields.Type) != want {
+	if option.CredentialsType(fields.Type) != want {
 		return nil, fmt.Errorf("%w: type must be %q", ErrInvalidCredential, want)
 	}
-	if err := fields.checkRequired(want); err != nil {
+	if err := fields.validate(want); err != nil {
 		return nil, err
 	}
 	return &Credential{credentialType: want, raw: raw}, nil
 }
 
-// checkRequired reports the first field the credential's type needs but lacks.
-func (f *credentialFields) checkRequired(want CredentialType) error {
+// validate reports the first field the credential's type needs but lacks.
+func (f *credentialFields) validate(want option.CredentialsType) error {
 	switch want {
-	case ServiceAccount:
+	case option.ServiceAccount:
 		if f.ClientEmail == "" || f.PrivateKey == "" {
 			return fmt.Errorf("%w: a service account key needs client_email and private_key", ErrInvalidCredential)
 		}
 		if !googleTokenURIs[f.TokenURI] {
 			return fmt.Errorf("%w: token_uri is not a Google token endpoint", ErrInvalidCredential)
 		}
-	case AuthorizedUser:
+	case option.AuthorizedUser:
 		if f.ClientID == "" || f.ClientSecret == "" || f.RefreshToken == "" {
 			return fmt.Errorf("%w: an authorized_user credential needs client_id, client_secret and refresh_token",
 				ErrInvalidCredential)
@@ -147,9 +150,9 @@ func PipelineCredential(secretData map[string][]byte) (*Credential, error) {
 		return nil, fmt.Errorf("%w: set only one of %s and %s",
 			ErrConflictingCredentials, PipelineServiceAccountKey, PipelineWorkspaceUserKey)
 	case len(serviceAccountJSON) > 0:
-		return parseSecretKey(serviceAccountJSON, ServiceAccount, PipelineServiceAccountKey)
+		return parseSecretKey(serviceAccountJSON, option.ServiceAccount, PipelineServiceAccountKey)
 	case len(workspaceUserJSON) > 0:
-		return parseSecretKey(workspaceUserJSON, AuthorizedUser, PipelineWorkspaceUserKey)
+		return parseSecretKey(workspaceUserJSON, option.AuthorizedUser, PipelineWorkspaceUserKey)
 	default:
 		return nil, fmt.Errorf("%w: set %s or %s",
 			ErrNoCredential, PipelineServiceAccountKey, PipelineWorkspaceUserKey)
@@ -157,34 +160,13 @@ func PipelineCredential(secretData map[string][]byte) (*Credential, error) {
 }
 
 // parseSecretKey parses the credential stored under key, naming the key on failure.
-func parseSecretKey(raw []byte, want CredentialType, key string) (*Credential, error) {
+func parseSecretKey(raw []byte, want option.CredentialsType, key string) (*Credential, error) {
 	credential, err := ParseCredential(raw, want)
 	if err != nil {
 		return nil, fmt.Errorf("key %s: %w", key, err)
 	}
 	return credential, nil
 }
-
-// ControllerAccount is a kind of controller-level Google account: the
-// controller Secret key its credential is stored under, and the type that
-// credential must be.
-type ControllerAccount struct {
-	SecretKey      string
-	CredentialType CredentialType
-}
-
-var (
-	// ControllerServiceAccount is a GCP service account declared in ControllerConfig.
-	ControllerServiceAccount = ControllerAccount{
-		SecretKey:      "GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON",
-		CredentialType: ServiceAccount,
-	}
-	// ControllerWorkspaceUser is a Google Workspace user declared in ControllerConfig.
-	ControllerWorkspaceUser = ControllerAccount{
-		SecretKey:      "GOOGLE_DRIVE_WORKSPACE_USER_JSON",
-		CredentialType: AuthorizedUser,
-	}
-)
 
 // Credential returns the account's credential from the controller Secret's
 // data. A missing or empty key wraps ErrNoCredential.

@@ -30,6 +30,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/api/option"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -526,7 +527,7 @@ func TestReconcileWithdrawsGoogleDriveAccountsBeforeLDAP(t *testing.T) {
 			// Set, so the reconcile does not build an S3 client.
 			awsclienthandler.FileStoreS3Client = &s3.Client{}
 			LDAPClient, ldapClientConfig = nil, ldap.Config{}
-			published, err := google.ParseCredential(testUserCredentialJSON, google.AuthorizedUser)
+			published, err := google.ParseCredential(testUserCredentialJSON, option.AuthorizedUser)
 			require.NoError(t, err)
 			withPublishedAccounts(t, googleDriveAccounts{
 				operatorv1alpha1.CredentialsFromControllerWorkspaceUser: {declared: true, credential: published},
@@ -581,7 +582,7 @@ func TestReconcileWithdrawsGoogleDriveAccountsBeforeLDAP(t *testing.T) {
 // A withdrawal whose conditions could not be written is not reported as done.
 func TestReconcileReturnsAccountConditionPatchFailure(t *testing.T) {
 	restoreControllerConfigGlobals(t)
-	published, err := google.ParseCredential(testUserCredentialJSON, google.AuthorizedUser)
+	published, err := google.ParseCredential(testUserCredentialJSON, option.AuthorizedUser)
 	require.NoError(t, err)
 	withPublishedAccounts(t, googleDriveAccounts{
 		operatorv1alpha1.CredentialsFromControllerWorkspaceUser: {declared: true, credential: published},

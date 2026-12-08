@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/api/option"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -72,20 +73,20 @@ func TestGDriveCredentialFromSecret(t *testing.T) {
 		name       string
 		secretName string
 		secret     *corev1.Secret
-		wantType   google.CredentialType
+		wantType   option.CredentialsType
 		check      func(t *testing.T, err error)
 	}{
 		{
 			name:       "a Secret holding a user credential yields it",
 			secretName: testSecretName,
 			secret:     pipelineSecret(map[string][]byte{google.PipelineWorkspaceUserKey: userCredential}),
-			wantType:   google.AuthorizedUser,
+			wantType:   option.AuthorizedUser,
 		},
 		{
 			name:       "a Secret holding a service account key yields it",
 			secretName: testSecretName,
 			secret:     pipelineSecret(map[string][]byte{google.PipelineServiceAccountKey: serviceAccountKey}),
-			wantType:   google.ServiceAccount,
+			wantType:   option.ServiceAccount,
 		},
 		{
 			name:       "an empty secretRef is refused",
