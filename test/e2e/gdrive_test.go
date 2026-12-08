@@ -28,6 +28,7 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/api/option"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 
@@ -325,13 +326,17 @@ func TestGoogleDriveCrawler(t *testing.T) {
 	var crawled map[string][]gdrive.CrawlRecord
 
 	feature.Setup(func(ctx context.Context, t *testing.T, _ *envconf.Config) context.Context {
-		googleClient, err := google.NewClientFromJSON(ctx, []byte(credentials))
+		credential, err := google.ParseCredential([]byte(credentials), option.ServiceAccount)
+		if err != nil {
+			t.Fatalf("reading %s: %v", gdriveCredentialsEnv, err)
+		}
+		googleClient, err := google.NewClientFromCredential(ctx, credential)
 		if err != nil {
 			t.Fatalf("creating Google client: %v", err)
 		}
 		// Crawling never expands groups, so the same client stands in for
 		// the group reader.
-		client, err = gdrive.NewClient(googleClient, googleClient, nil, nil)
+		client, err = gdrive.NewClient(googleClient, googleClient, nil, nil, "")
 		if err != nil {
 			t.Fatalf("creating gdrive client: %v", err)
 		}

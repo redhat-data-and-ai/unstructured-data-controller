@@ -26,6 +26,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -255,17 +256,6 @@ func (r *SourceCrawlerReconciler) buildGDriveSource(
 		return nil, errors.New("googleDriveConfig is not set in ControllerConfig")
 	}
 
-	credentialsJSON, err := controllerutils.GDriveCredentialsFromSecret(
-		ctx, r.Client, sourceCrawlerCR.Spec.SecretRef, sourceCrawlerCR.Namespace)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get gdrive credentials: %w", err)
-	}
-
-	googleClient, err := google.NewClientFromJSON(ctx, credentialsJSON)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create google client: %w", err)
-	}
-
 	if LDAPClient == nil {
 		return nil, errors.New("LDAP client not initialized in ControllerConfig")
 	}
@@ -275,11 +265,6 @@ func (r *SourceCrawlerReconciler) buildGDriveSource(
 
 	if GlobalGoogleClient == nil {
 		return nil, errors.New("global Google client for group resolution not initialized in ControllerConfig")
-	}
-
-	gdriveClient, err := gdrive.NewClient(googleClient, GlobalGoogleClient, LDAPClient, CacheClient)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create gdrive client: %w", err)
 	}
 
 	maxRetries := ctrlConfig.MaxRetries
@@ -308,6 +293,33 @@ func (r *SourceCrawlerReconciler) buildGDriveSource(
 		skipFolderNames[i] = s.Pattern
 	}
 
+	credentialsSource := gdriveConfig.CredentialsSource()
+	credential, err := r.googleDriveCredential(ctx, sourceCrawlerCR, credentialsSource)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get gdrive credentials: %w", err)
+	}
+
+	googleClient, err := google.NewClientFromCredential(ctx, credential)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create google client: %w", err)
+	}
+
+	// Asking Drive also proves the token works before the crawl starts, where a
+	// rejected one would only show as every folder being unreachable.
+	accountEmail, err := withAccountProbeTimeout(ctx, func(probeCtx context.Context) (string, error) {
+		return googleClient.AccountEmail(probeCtx, maxRetries)
+	})
+	if err != nil {
+		googleClient.Close()
+		return nil, googleDriveAccountError(sourceCrawlerCR.Namespace, credentialsSource, err)
+	}
+
+	gdriveClient, err := gdrive.NewClient(googleClient, GlobalGoogleClient, LDAPClient, CacheClient, accountEmail)
+	if err != nil {
+		googleClient.Close()
+		return nil, fmt.Errorf("failed to create gdrive client: %w", err)
+	}
+
 	return &unstructured.GDriveSource{
 		GDriveClient:        gdriveClient,
 		FolderIDs:           folderIDs,
@@ -317,6 +329,36 @@ func (r *SourceCrawlerReconciler) buildGDriveSource(
 		ConcurrentDownloads: concurrentDownloads,
 		OutputDir:           outputDir,
 	}, nil
+}
+
+// googleDriveCredential returns exactly the credential credentialsFrom names;
+// no other is ever tried.
+func (r *SourceCrawlerReconciler) googleDriveCredential(
+	ctx context.Context,
+	sourceCrawlerCR *operatorv1alpha1.SourceCrawler,
+	credentialsSource operatorv1alpha1.GoogleDriveCredentialsSource,
+) (*google.Credential, error) {
+	if credentialsSource.IsControllerAccount() {
+		return controllerGoogleDriveCredential(credentialsSource)
+	}
+	if credentialsSource != operatorv1alpha1.CredentialsFromPipelineSecret {
+		return nil, fmt.Errorf("unsupported credentialsFrom %q", credentialsSource)
+	}
+	return controllerutils.GDriveCredentialFromSecret(ctx, r.Client, sourceCrawlerCR.Spec.SecretRef, sourceCrawlerCR.Namespace)
+}
+
+// googleDriveAccountError explains why the crawl's account could not be used.
+// When Google rejects a controller-level account, it also asks ControllerConfig
+// to re-check it, so the account's condition reports the rejection.
+func googleDriveAccountError(
+	namespace string, credentialsSource operatorv1alpha1.GoogleDriveCredentialsSource, err error,
+) error {
+	if google.IsTokenRejected(err) && credentialsSource.IsControllerAccount() {
+		requestGoogleDriveAccountRecheck(namespace)
+		return fmt.Errorf("the ControllerConfig %s credential was rejected by Google and has to be minted again: %w",
+			credentialsSource.ControllerAccountField(), err)
+	}
+	return fmt.Errorf("failed to resolve the Google account the crawl acts as: %w", err)
 }
 
 func buildGDriveStatus(gds *unstructured.GDriveSource, gdriveConfig *operatorv1alpha1.GoogleDriveConfig) []operatorv1alpha1.GDriveFolderStatus {
@@ -563,8 +605,39 @@ func (r *SourceCrawlerReconciler) findSecretDependents(ctx context.Context, obj 
 	return requests
 }
 
-// SetupWithManager registers watches on all downstream pipeline stages and secrets so that
-// changes to any dependency trigger a reconcile of the owning SourceCrawler.
+// findControllerAccountDependents maps a ControllerConfig to the failed Google
+// Drive SourceCrawlers whose controller-level account it now reports usable, so
+// they run again rather than wait out their error backoff.
+func (r *SourceCrawlerReconciler) findControllerAccountDependents(ctx context.Context, obj client.Object) []reconcile.Request {
+	config, ok := obj.(*operatorv1alpha1.ControllerConfig)
+	if !ok {
+		return nil
+	}
+	list := &operatorv1alpha1.SourceCrawlerList{}
+	if err := r.List(ctx, list, client.InNamespace(config.Namespace)); err != nil {
+		log.FromContext(ctx).Error(err, "failed to list SourceCrawlers for a usable Google Drive account")
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range list.Items {
+		crawler := &list.Items[i]
+		driveConfig := crawler.Spec.SourceCrawlerConfig.GoogleDriveConfig
+		if crawler.Spec.SourceCrawlerConfig.Type != operatorv1alpha1.TypeGoogleDrive || driveConfig == nil {
+			continue
+		}
+		credentialsSource := driveConfig.CredentialsSource()
+		if credentialsSource.IsControllerAccount() &&
+			meta.IsStatusConditionTrue(config.Status.Conditions, credentialsSource.ConditionType()) &&
+			meta.IsStatusConditionFalse(crawler.Status.Conditions, operatorv1alpha1.SourceCrawlerCondition) {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(crawler)})
+		}
+	}
+	return requests
+}
+
+// SetupWithManager registers watches on all downstream pipeline stages, secrets and the
+// ControllerConfig's Google Drive accounts so that changes to any dependency trigger a
+// reconcile of the owning SourceCrawler.
 func (r *SourceCrawlerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&operatorv1alpha1.SourceCrawler{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
@@ -573,6 +646,8 @@ func (r *SourceCrawlerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&operatorv1alpha1.VectorEmbeddingsGenerator{}, handler.EnqueueRequestsFromMapFunc(r.findDependents), builder.WithPredicates(controllerutils.FilesProcessedChangedPredicate{})).
 		Watches(&operatorv1alpha1.DestinationSyncer{}, handler.EnqueueRequestsFromMapFunc(r.findDependents), builder.WithPredicates(controllerutils.FilesProcessedChangedPredicate{})).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.findSecretDependents)).
+		Watches(&operatorv1alpha1.ControllerConfig{}, handler.EnqueueRequestsFromMapFunc(r.findControllerAccountDependents),
+			builder.WithPredicates(googleDriveAccountBecameReady())).
 		Named("sourcecrawler").
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: controllerutils.ConcurrencyOverride(controllerutils.EnvConcurrencySourceCrawler),

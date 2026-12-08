@@ -51,6 +51,7 @@ func (c *Client) GetFilePermissions(
 	permissionsList := make([]Permission, 0, len(permissions))
 	var warnings []string
 	skippedServiceAccounts := 0
+	skippedOwnAccount := 0
 
 	for _, p := range permissions {
 		switch p.Type {
@@ -58,6 +59,12 @@ func (c *Client) GetFilePermissions(
 			if strings.Contains(
 				p.EmailAddress, "iam.gserviceaccount.com") {
 				skippedServiceAccounts++
+				continue
+			}
+			// The crawl's own account can read every file it crawls, and none
+			// of its readers sign in as that account.
+			if c.isOwnAccount(p.EmailAddress) {
+				skippedOwnAccount++
 				continue
 			}
 			uid := p.DisplayName
@@ -196,6 +203,10 @@ func (c *Client) GetFilePermissions(
 			groupPermissions = make(
 				[]Permission, 0, len(groupMembers))
 			for _, member := range groupMembers {
+				if c.isOwnGroupMember(member) {
+					skippedOwnAccount++
+					continue
+				}
 				permission := Permission{
 					Type: "user",
 					Role: p.Role,
@@ -226,9 +237,22 @@ func (c *Client) GetFilePermissions(
 		"totalPermissions", len(permissionsList),
 		"rawPermissions", len(permissions),
 		"skippedServiceAccounts", skippedServiceAccounts,
+		"skippedOwnAccount", skippedOwnAccount,
 		"warnings", len(warnings),
 		"timeElapsed", time.Since(start),
 	)
 
 	return permissionsList, warnings, nil
+}
+
+// isOwnAccount reports whether email is the address the crawl acts as.
+func (c *Client) isOwnAccount(email string) bool {
+	return c.accountEmail != "" && strings.EqualFold(email, c.accountEmail)
+}
+
+// isOwnGroupMember reports whether an expanded group member is the crawl's own
+// account. Members arrive as the part of their address before the "@" only.
+func (c *Client) isOwnGroupMember(member string) bool {
+	localPart, _, _ := strings.Cut(c.accountEmail, "@")
+	return localPart != "" && strings.EqualFold(member, localPart)
 }
