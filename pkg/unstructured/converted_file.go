@@ -75,6 +75,9 @@ type ConvertedFileMetadata struct {
 	DocumentConverter DocumentConverter      `json:"documentConverter"`
 	DoclingConfig     v1alpha1.DoclingConfig `json:"doclingConfig"`
 	Error             string                 `json:"error,omitempty"`
+	// SourceFilePath is the file's path within its source. It is informational,
+	// so Equal ignores it.
+	SourceFilePath string `json:"sourceFilePath,omitempty"`
 }
 
 type ConvertedDocument struct {

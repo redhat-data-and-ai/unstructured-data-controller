@@ -1243,3 +1243,18 @@ func TestGDriveSyncDeniedRootSeenUnderAnotherRootKeepsItsPermissions(t *testing.
 		t.Error("a folder seen successfully must not be denied to everyone")
 	}
 }
+
+func TestGDriveSyncRecordsTheSourceFilePath(t *testing.T) {
+	client := newFakeDriveClient()
+	client.content["doc1"] = []byte("pdf bytes")
+	file := fileRecord("doc1", "Report.pdf", "application/pdf", t1)
+	file.FolderPath = "Root/2026/Q3"
+	client.crawls["root"] = crawlOf(rootRecord("root"), file)
+	store := newMemStore()
+
+	runSync(t, newTestSource(client, newClock()), store)
+
+	if got := readRecord(t, store, "doc1.pdf.json").SourceFilePath; got != "Root/2026/Q3/Report.pdf" {
+		t.Errorf("SourceFilePath = %q, want Root/2026/Q3/Report.pdf", got)
+	}
+}

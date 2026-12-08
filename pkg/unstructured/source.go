@@ -83,6 +83,8 @@ func (s *S3BucketSource) SyncFilesToFilestore(ctx context.Context, fs *filestore
 			FileName:   path.Base(*object.Key),
 			FileURL:    fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", s.Bucket, s.Region, *object.Key),
 			SourceType: "s3",
+
+			SourceFilePath: path.Join(s.Bucket, *object.Key),
 		}
 		logger.Info("storing file", "file", file.FilePath)
 		sourceFileMap[file.FilePath] = true
@@ -178,6 +180,14 @@ func (s *S3BucketSource) storeFile(ctx context.Context, fs *filestore.FileStore,
 		}
 
 		if existingFile.UID == file.UID {
+			if existingFile != *file {
+				// Same content with changed metadata: rewrite only the metadata.
+				metadataData, err := json.Marshal(file)
+				if err != nil {
+					return false, fmt.Errorf("marshalling metadata for %s: %w", filePath, err)
+				}
+				return false, fs.Store(ctx, metadataPath, metadataData)
+			}
 			// the file and the metadata file are the same, so we can skip storing it
 			logger.Info("file and metadata file are the same, skipping ...", "file", filePath)
 			return false, nil
@@ -538,6 +548,10 @@ func (g *GDriveSource) syncItem(
 	// The record is written before the permission file, so any permissions
 	// granted have a record a later crawl can use to withdraw them.
 	written := 0
+	// Set last, because syncContent replaces the record's content metadata.
+	if item.FolderPath != "" {
+		record.SourceFilePath = path.Join(item.FolderPath, item.FileName)
+	}
 	data, err := json.Marshal(record)
 	if err != nil {
 		return nil, written, fmt.Errorf("marshalling record for %s: %w", item.FileID, err)

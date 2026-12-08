@@ -459,3 +459,36 @@ func TestCrawlFolderUnreadableRoot(t *testing.T) {
 		t.Errorf("error %v must still classify as access denied after wrapping", err)
 	}
 }
+
+func TestCrawlFolderRecordsEachFilesFolderPath(t *testing.T) {
+	fake := newFakeDrive(
+		driveFolder(rootID, "Finance"),
+		driveFile("top", "top.pdf"),
+		driveFolder("year", "2026"),
+		driveFolder("quarter", "Q3"),
+		driveFile("report", "report.pdf"),
+		driveShortcut("toFolder", "Linked", "shared", folderMimeType),
+		driveFolder("shared", "Shared Reports"),
+		driveFile("linked", "linked.pdf"),
+		driveShortcut("toFile", "Link to target", "target", "application/pdf"),
+		driveFile("target", "target.pdf"),
+	)
+	fake.children[rootID] = []string{"top", "year", "toFolder", "toFile"}
+	fake.children["year"] = []string{"quarter"}
+	fake.children["quarter"] = []string{"report"}
+	fake.children["shared"] = []string{"linked"}
+
+	records := byID(crawl(t, fake).Records)
+	want := map[string]string{
+		"top":    "Finance",
+		"report": "Finance/2026/Q3",
+		// A shortcut folder takes the shortcut's name, not its target's.
+		"linked": "Finance/Linked",
+		"target": "Finance",
+	}
+	for id, folderPath := range want {
+		if got := records[id].FolderPath; got != folderPath {
+			t.Errorf("%s: FolderPath = %q, want %q", id, got, folderPath)
+		}
+	}
+}

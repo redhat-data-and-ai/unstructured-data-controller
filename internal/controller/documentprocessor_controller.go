@@ -307,6 +307,7 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 			FileName:          rawMeta.FileName,
 			FileURL:           rawMeta.FileURL,
 			SourceType:        rawMeta.SourceType,
+			SourceFilePath:    rawMeta.SourceFilePath,
 			DocumentConverter: unstructured.DocumentConverterDocling,
 			DoclingConfig:     documentProcessorCR.Spec.DocumentProcessorConfig.DoclingConfig,
 		}
@@ -716,6 +717,7 @@ func writeFailedConversionResult(ctx context.Context, rawFilePath string, rawMet
 				FileName:          rawMeta.FileName,
 				FileURL:           rawMeta.FileURL,
 				SourceType:        rawMeta.SourceType,
+				SourceFilePath:    rawMeta.SourceFilePath,
 				DocumentConverter: unstructured.DocumentConverterDocling,
 				DoclingConfig:     doclingConfig,
 				Error:             errMsg,

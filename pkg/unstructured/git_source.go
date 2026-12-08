@@ -74,6 +74,8 @@ func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.File
 			FileName:   path.Base(entry.Path),
 			FileURL:    fmt.Sprintf("%s/-/blob/%s/%s", g.RepoURL, g.Revision, entry.Path),
 			SourceType: "git",
+
+			SourceFilePath: path.Join(g.RepoSlug, entry.Path),
 		}
 
 		stored, err := g.storeFile(ctx, fs, storagePath, &file, entry.Content)
