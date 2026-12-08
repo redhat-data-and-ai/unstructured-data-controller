@@ -211,7 +211,14 @@ type DoclingResponse struct {
 	Document       DoclingResponseDocument `json:"document"`
 	Status         TaskStatus              `json:"status"`
 	ProcessingTime float64                 `json:"processing_time"`
-	Errors         []string                `json:"errors"`
+	Errors         []DoclingError          `json:"errors"`
+}
+
+// DoclingError is one entry of a conversion's errors list.
+type DoclingError struct {
+	ComponentType string `json:"component_type"`
+	ModuleName    string `json:"module_name"`
+	ErrorMessage  string `json:"error_message"`
 }
 
 type DoclingResponseDocument struct {
