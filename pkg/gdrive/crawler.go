@@ -19,6 +19,7 @@ package gdrive
 import (
 	"context"
 	"fmt"
+	"path"
 	"sync"
 
 	"google.golang.org/api/drive/v3"
@@ -107,7 +108,7 @@ func (c *Client) CrawlFolder(
 		result:         &CrawlResult{},
 	}
 
-	c.crawlCollectEntries(s, rootFolder, "", "", nil)
+	c.crawlCollectEntries(s, rootFolder, "", "", rootFolder.Name, nil)
 
 	inaccessibleCount := len(s.result.InaccessibleItems.Folders) +
 		len(s.result.InaccessibleItems.Files) +
@@ -129,6 +130,7 @@ func (c *Client) crawlCollectEntries(
 	folder *drive.File,
 	parentFolderID string,
 	parentFolderName string,
+	folderPath string,
 	fromShortcutID *string,
 ) {
 	logger := log.FromContext(s.ctx).WithValues(
@@ -200,12 +202,12 @@ func (c *Client) crawlCollectEntries(
 	for _, item := range items {
 		switch item.MimeType {
 		case folderMimeType:
-			c.crawlCollectEntries(s, item, folder.Id, folder.Name, nil)
+			c.crawlCollectEntries(s, item, folder.Id, folder.Name, path.Join(folderPath, item.Name), nil)
 		case shortcutMimeType:
-			c.handleShortcut(s, item, folder.Id, folder.Name)
+			c.handleShortcut(s, item, folder.Id, folder.Name, folderPath)
 		default:
 			s.result.appendRecord(buildCrawlRecord(
-				item, folder.Id, folder.Name, s.rootFolderID))
+				item, folder.Id, folder.Name, folderPath, s.rootFolderID))
 			logger.V(1).Info("recorded file",
 				"fileID", item.Id,
 				"fileName", item.Name,
@@ -220,6 +222,7 @@ func (c *Client) handleShortcut(
 	item *drive.File,
 	parentFolderID string,
 	parentFolderName string,
+	parentFolderPath string,
 ) {
 	logger := log.FromContext(s.ctx).WithValues(
 		"shortcutID", item.Id,
@@ -298,19 +301,21 @@ func (c *Client) handleShortcut(
 	if target.MimeType == folderMimeType {
 		logger.Info("following shortcut to folder", "targetName", target.Name)
 		shortcutID := item.Id
-		c.crawlCollectEntries(s, target, parentFolderID, parentFolderName, &shortcutID)
+		// The shortcut's own name, since that is where it sits in the tree.
+		c.crawlCollectEntries(s, target, parentFolderID, parentFolderName,
+			path.Join(parentFolderPath, item.Name), &shortcutID)
 		return
 	}
 
 	s.result.appendRecord(buildCrawlRecord(
-		target, parentFolderID, parentFolderName, s.rootFolderID))
+		target, parentFolderID, parentFolderName, parentFolderPath, s.rootFolderID))
 	logger.Info("recorded shortcut target file", "targetName", target.Name)
 }
 
 // buildCrawlRecord creates a CrawlRecord from a Drive file.
 func buildCrawlRecord(
 	file *drive.File,
-	parentFolderID, parentFolderName, rootFolderID string,
+	parentFolderID, parentFolderName, parentFolderPath, rootFolderID string,
 ) CrawlRecord {
 	owner := ""
 	if len(file.Owners) > 0 {
@@ -328,6 +333,7 @@ func buildCrawlRecord(
 		RootFolderID:     rootFolderID,
 		ParentFolderID:   parentFolderID,
 		ParentFolderName: parentFolderName,
+		FolderPath:       parentFolderPath,
 		Status:           StatusSuccessful,
 	}
 }

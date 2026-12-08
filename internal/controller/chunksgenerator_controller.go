@@ -203,6 +203,7 @@ func (r *ChunksGeneratorReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			}
 			chunkingErrors = append(chunkingErrors, err)
 			logger.Error(err, "failed to process converted file", "file", convertedFilePath)
+			storeChunkingFailure(ctx, fs, chunksGeneratorCR, convertedFilePath, inputPath, outputPath, err)
 			continue
 		}
 		if processed {
@@ -336,6 +337,46 @@ func (r *ChunksGeneratorReconciler) processConvertedFile(ctx context.Context, co
 	}
 
 	return true, nil
+}
+
+// storeChunkingFailure writes a chunks file carrying the chunking error in
+// place of chunks. Failures here are logged, not returned, because the caller
+// already reports the chunking error itself.
+func storeChunkingFailure(ctx context.Context, fs *filestore.FileStore,
+	chunksGeneratorCR *operatorv1alpha1.ChunksGenerator, convertedFilePath, inputPath, outputPath string, chunkErr error) {
+	logger := log.FromContext(ctx)
+
+	var convertedFileMetadata *unstructured.ConvertedFileMetadata
+	raw, readErr := fs.Retrieve(ctx, convertedFilePath)
+	if readErr != nil {
+		logger.Error(readErr, "failed to retrieve converted file for error metadata", "file", convertedFilePath)
+	} else {
+		var convertedFile unstructured.ConvertedFile
+		if unmarshalErr := json.Unmarshal(raw, &convertedFile); unmarshalErr != nil {
+			logger.Error(unmarshalErr, "failed to unmarshal converted file for error metadata", "file", convertedFilePath)
+		} else if convertedFile.ConvertedDocument != nil {
+			convertedFileMetadata = convertedFile.ConvertedDocument.Metadata
+		}
+	}
+	failedChunks := unstructured.ChunksFile{
+		ChunksDocument: &unstructured.ChunksDocument{
+			Metadata: &unstructured.ChunksFileMetadata{
+				ConvertedFileMetadata: convertedFileMetadata,
+				ChunkingTool:          unstructured.LangchainChunkingTool,
+				ChunksGeneratorConfig: chunksGeneratorCR.Spec.ChunksGeneratorConfig,
+				Error:                 chunkErr.Error(),
+			},
+		},
+	}
+	failedBytes, marshalErr := json.Marshal(failedChunks)
+	if marshalErr != nil {
+		logger.Error(marshalErr, "failed to marshal failed chunking status", "file", convertedFilePath)
+		return
+	}
+	failedPath := unstructured.RemapToOutputDir(convertedFilePath, inputPath, outputPath)
+	if storeErr := fs.Store(ctx, failedPath, failedBytes); storeErr != nil {
+		logger.Error(storeErr, "failed to store failed chunking status", "file", convertedFilePath)
+	}
 }
 
 // chunkerFor returns the chunker a generator's configuration selects. It is
@@ -570,11 +611,11 @@ func (r *ChunksGeneratorReconciler) reconcileChunkJob(ctx context.Context, job o
 	case err != nil && !errors.Is(err, docling.ErrChunkTaskEnded):
 		// As far as we can tell the task is alive and still holds its slot,
 		// so the next pass collects the same id rather than starting again.
-		return r.failStuckChunkJob(ctx, job, chunksGeneratorCR,
+		return r.failStuckChunkJob(ctx, job, chunksGeneratorCR, inputPath, outputPath, fs,
 			fmt.Errorf("collecting the chunking task for %s: %w", job.FilePath, err))
 
 	case err != nil:
-		return r.failChunkJob(ctx, job, chunksGeneratorCR, err)
+		return r.failChunkJob(ctx, job, chunksGeneratorCR, inputPath, outputPath, fs, err)
 
 	case result.Pending():
 		logger.Info("chunking task is still running", "file", job.FilePath, "taskID", job.TaskID)
@@ -586,7 +627,7 @@ func (r *ChunksGeneratorReconciler) reconcileChunkJob(ctx context.Context, job o
 	// the job with its id would have the next pass collect it again.
 	if err := storeChunks(ctx, convertedFile, job.ChunksGeneratorConfig, result.Chunks,
 		chunksGeneratorCR.Spec.DependsOn[0].Name, job.FilePath, chunksFilePath, fs); err != nil {
-		return r.failChunkJob(ctx, job, chunksGeneratorCR, err)
+		return r.failChunkJob(ctx, job, chunksGeneratorCR, inputPath, outputPath, fs, err)
 	}
 	logger.Info("stored chunks for file", "file", job.FilePath, "taskID", job.TaskID, "chunks", len(result.Chunks))
 
@@ -637,7 +678,7 @@ func chunksAlreadyWritten(
 // with it. The client is shared with conversion, so that slot is lost to both
 // stages until the process restarts.
 func (r *ChunksGeneratorReconciler) failStuckChunkJob(ctx context.Context, job operatorv1alpha1.ChunkJob,
-	chunksGeneratorCR *operatorv1alpha1.ChunksGenerator, cause error) error {
+	chunksGeneratorCR *operatorv1alpha1.ChunksGenerator, inputPath, outputPath string, fs *filestore.FileStore, cause error) error {
 	created, err := time.Parse(time.RFC3339, job.CreatedOn)
 	// An unparseable timestamp is treated as old. It can only come from a
 	// job this controller did not write, and leaving it pinned is worse.
@@ -645,7 +686,7 @@ func (r *ChunksGeneratorReconciler) failStuckChunkJob(ctx context.Context, job o
 		return cause
 	}
 
-	return r.failChunkJob(ctx, job, chunksGeneratorCR,
+	return r.failChunkJob(ctx, job, chunksGeneratorCR, inputPath, outputPath, fs,
 		fmt.Errorf("chunking task unreachable for over %s: %w", maxChunkTaskAge, cause))
 }
 
@@ -654,7 +695,7 @@ func (r *ChunksGeneratorReconciler) failStuckChunkJob(ctx context.Context, job o
 // as "start this again and carry the count"; the count lives nowhere else, so
 // dropping the job here would retry forever.
 func (r *ChunksGeneratorReconciler) failChunkJob(ctx context.Context, job operatorv1alpha1.ChunkJob,
-	chunksGeneratorCR *operatorv1alpha1.ChunksGenerator, cause error) error {
+	chunksGeneratorCR *operatorv1alpha1.ChunksGenerator, inputPath, outputPath string, fs *filestore.FileStore, cause error) error {
 	logger := log.FromContext(ctx)
 
 	if job.Attempts >= maxDoclingChunkingAttempts {
@@ -663,6 +704,7 @@ func (r *ChunksGeneratorReconciler) failChunkJob(ctx context.Context, job operat
 		// other file from being written.
 		logger.Error(cause, "giving up on chunking file, attempt limit reached",
 			"file", job.FilePath, "attempts", job.Attempts)
+		storeChunkingFailure(ctx, fs, chunksGeneratorCR, job.FilePath, inputPath, outputPath, cause)
 		return controllerutils.StatusPatch(ctx, r.Client, chunksGeneratorCR, func() {
 			chunksGeneratorCR.AddPermanentlyFailingFile(job.FilePath)
 			chunksGeneratorCR.DeleteJobByFilePath(job.FilePath)
@@ -704,6 +746,11 @@ func needsChunking(ctx context.Context, convertedFilePath string, chunksGenerato
 		return false, err
 	}
 
+	if convertedFile.ConvertedDocument.Content == nil {
+		logger.Info("converted file has no content (upstream failure), skipping chunking", "file", convertedFilePath)
+		return false, nil
+	}
+
 	convertedFileMetadata := convertedFile.ConvertedDocument.Metadata
 
 	// check if the chunked file does not exist in the filestore then return true
@@ -736,6 +783,11 @@ func needsChunking(ctx context.Context, convertedFilePath string, chunksGenerato
 		ChunkingTool:          unstructured.ChunkingToolForStrategy(chunksGeneratorCR.Spec.ChunksGeneratorConfig.Strategy),
 		ChunksGeneratorConfig: chunksGeneratorCR.Spec.ChunksGeneratorConfig,
 	}
+	if chunksFile.ChunksDocument.Chunks == nil {
+		logger.Info("chunks file exists but has no chunks (previous failure), re-chunking", "file", convertedFilePath)
+		return true, nil
+	}
+
 	if !chunksFile.ChunksDocument.Metadata.Equal(&newChunksFileMetadata) {
 		logger.Info("chunks file config has changed, re-chunking needed", "file", convertedFilePath)
 		return true, nil

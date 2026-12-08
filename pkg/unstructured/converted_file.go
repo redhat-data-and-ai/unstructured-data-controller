@@ -68,8 +68,16 @@ func (c *Content) HasRenderedPage(pageNo int) bool {
 type ConvertedFileMetadata struct {
 	RawFilePath       string                 `json:"rawFilePath"`
 	FileIdentifier    string                 `json:"fileIdentifier"`
+	FilePath          string                 `json:"filePath,omitempty"`
+	FileName          string                 `json:"fileName,omitempty"`
+	FileURL           string                 `json:"fileURL,omitempty"`
+	SourceType        string                 `json:"sourceType,omitempty"`
 	DocumentConverter DocumentConverter      `json:"documentConverter"`
 	DoclingConfig     v1alpha1.DoclingConfig `json:"doclingConfig"`
+	Error             string                 `json:"error,omitempty"`
+	// SourceFilePath is the file's path within its source. It is informational,
+	// so Equal ignores it.
+	SourceFilePath string `json:"sourceFilePath,omitempty"`
 }
 
 type ConvertedDocument struct {

@@ -147,6 +147,16 @@ func TestConvertedFileMetadataEqualIgnoresAbsentVLMConfig(t *testing.T) {
 		"a file stored before the field existed must not be reconverted by its addition")
 }
 
+func TestConvertedFileMetadataEqualIgnoresSourceFilePath(t *testing.T) {
+	stored := ConvertedFileMetadata{
+		RawFilePath: "a.pdf", FileIdentifier: "abc", DocumentConverter: DocumentConverterDocling,
+	}
+	current := stored
+	current.SourceFilePath = "Finance/2026/a.pdf"
+
+	assert.True(t, stored.Equal(&current), "recording a source path must not reconvert the file")
+}
+
 // The other half. The field lives in this struct so that changing what the
 // model is asked to do reconverts. Held anywhere else, switching model or
 // prompt would leave every stored file looking current while new files came

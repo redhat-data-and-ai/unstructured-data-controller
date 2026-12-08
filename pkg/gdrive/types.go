@@ -76,6 +76,8 @@ type CrawlRecord struct {
 	ShortcutTargetID string `json:"shortcut_target_id,omitempty"`
 	Status           string `json:"status"`
 	Reason           string `json:"reason,omitempty"`
+	// FolderPath is the path of the file's folder, starting at the root folder's name.
+	FolderPath string `json:"folder_path,omitempty"`
 }
 
 // InaccessibleItems collects all items that could not be accessed during crawling.
