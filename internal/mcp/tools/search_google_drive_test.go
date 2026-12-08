@@ -20,12 +20,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/auth"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	drive "google.golang.org/api/drive/v3"
 
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive/google"
@@ -439,4 +442,71 @@ func TestFolderTreeCache(t *testing.T) {
 			t.Errorf("walked %d times, want 4 for one expansion each", lister.walks)
 		}
 	})
+}
+
+// failingLister fails every folder lookup with err.
+type failingLister struct{ err error }
+
+func (l failingLister) ListSubfolders(context.Context, string, int) ([]*drive.File, error) {
+	return nil, l.err
+}
+
+func (l failingLister) FolderName(context.Context, string, int) (string, error) {
+	return "", l.err
+}
+
+// A credential Google refuses is reported as one an administrator must replace,
+// from both places a Drive failure surfaces, rather than as worth retrying.
+func TestRejectedCredentialError(t *testing.T) {
+	rejected := fmt.Errorf("refreshing token: %w",
+		&auth.Error{Body: []byte(`{"error":"invalid_grant","error_description":"Token has been expired or revoked."}`)})
+	expansionErr := func(err error) error {
+		_, expandErr := newFolderTreeCache().get(context.Background(), "p", failingLister{err: err},
+			testFolderIDs, nil, time.Now())
+		return expandErr
+	}
+	searchErr := func(err error) error {
+		_, _, searchErr := searchDriveForUser(context.Background(), &fakeDriveSearcher{searchErr: err},
+			searchGoogleDriveArgs{Query: "q"}, testFolderIDs, allowAll)
+		return searchErr
+	}
+
+	tests := []struct {
+		name         string
+		err          error
+		wantRejected bool
+	}{
+		{name: "a rejected token while expanding the folder tree", err: expansionErr(rejected), wantRejected: true},
+		{name: "a rejected token while searching", err: searchErr(rejected), wantRejected: true},
+		{name: "an ordinary Drive failure while searching", err: searchErr(errors.New("connection reset"))},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.err == nil {
+				t.Fatal("the Drive failure did not surface as an error")
+			}
+
+			result, rejected := rejectedCredentialError(slog.New(slog.DiscardHandler), "p", tt.err)
+
+			if rejected != tt.wantRejected {
+				t.Fatalf("rejected = %v, want %v for %v", rejected, tt.wantRejected, tt.err)
+			}
+			if !rejected {
+				if result != nil {
+					t.Error("returned a result for an error it does not handle")
+				}
+				return
+			}
+			text, ok := result.Content[0].(*mcp.TextContent)
+			if !ok {
+				t.Fatalf("result content is %T, want text", result.Content[0])
+			}
+			if !result.IsError || !strings.Contains(text.Text, `pipeline "p"`) ||
+				!strings.Contains(text.Text, "Ask an administrator to replace it") {
+				t.Errorf("result = %q (IsError %v), want an error naming the pipeline and an administrator",
+					text.Text, result.IsError)
+			}
+		})
+	}
 }

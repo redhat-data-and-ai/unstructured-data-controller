@@ -306,7 +306,9 @@ func (r *SourceCrawlerReconciler) buildGDriveSource(
 
 	// Asking Drive also proves the token works before the crawl starts, where a
 	// rejected one would only show as every folder being unreachable.
-	accountEmail, err := googleClient.AccountEmail(ctx, maxRetries)
+	accountEmail, err := withAccountProbeTimeout(ctx, func(probeCtx context.Context) (string, error) {
+		return googleClient.AccountEmail(probeCtx, maxRetries)
+	})
 	if err != nil {
 		googleClient.Close()
 		return nil, googleDriveAccountError(sourceCrawlerCR.Namespace, credentialsSource, err)

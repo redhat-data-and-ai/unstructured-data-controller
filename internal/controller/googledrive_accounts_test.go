@@ -625,3 +625,37 @@ func TestFindControllerAccountDependents(t *testing.T) {
 		assert.Empty(t, reconciler.findControllerAccountDependents(context.Background(), config))
 	})
 }
+
+func TestWithAccountProbeTimeout(t *testing.T) {
+	errLookup := errors.New("drive unreachable")
+
+	tests := []struct {
+		name      string
+		lookupErr error
+		wantEmail string
+	}{
+		{name: "the lookup runs under the deadline and its answer is returned", wantEmail: testWorkspaceUser},
+		{name: "the lookup's error is returned unchanged", lookupErr: fmt.Errorf("AccountEmail: %w", errLookup)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			email, err := withAccountProbeTimeout(context.Background(), func(ctx context.Context) (string, error) {
+				deadline, ok := ctx.Deadline()
+				require.True(t, ok, "the lookup was given no deadline")
+				assert.WithinDuration(t, time.Now().Add(googleDriveAccountProbeTimeout), deadline, 5*time.Second)
+				if tt.lookupErr != nil {
+					return "", tt.lookupErr
+				}
+				return testWorkspaceUser, nil
+			})
+
+			if tt.lookupErr != nil {
+				require.ErrorIs(t, err, errLookup)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantEmail, email)
+		})
+	}
+}

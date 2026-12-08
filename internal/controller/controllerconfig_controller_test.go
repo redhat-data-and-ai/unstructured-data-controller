@@ -169,6 +169,7 @@ func TestOpenLDAPClient(t *testing.T) {
 			opened, err := openLDAPClient(tt.cfg, initLDAP)
 			if tt.initErr != nil {
 				require.ErrorIs(t, err, tt.initErr)
+				require.ErrorContains(t, err, "opening LDAP client")
 				assert.False(t, opened)
 				assert.Same(t, openClient, LDAPClient)
 				assert.Equal(t, openConfig, ldapClientConfig,
@@ -600,6 +601,7 @@ func TestReconcileReturnsAccountConditionPatchFailure(t *testing.T) {
 	_, err = reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(config)})
 
 	require.ErrorIs(t, err, errPatch)
+	require.ErrorContains(t, err, "patching Google Drive account conditions")
 	_, err = controllerGoogleDriveCredential(operatorv1alpha1.CredentialsFromControllerWorkspaceUser)
 	require.ErrorContains(t, err, "workspaceUser is not usable",
 		"the account must be withdrawn even when its condition cannot be written")

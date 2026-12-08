@@ -58,8 +58,8 @@ const (
 	// was created, or signed on a skewed clock, is rejected too.
 	googleDriveTokenRecheckInterval = 10 * time.Minute
 	// googleDriveAccountProbeTimeout bounds one account check, retries included.
-	// The ControllerConfig reconcile waits on it, and a Drive call has no deadline
-	// of its own, so one that never answers would stall the reconcile for good.
+	// The ControllerConfig and SourceCrawler reconciles wait on it, and a Drive
+	// call has no deadline of its own, so one that never answers would stall them.
 	googleDriveAccountProbeTimeout = time.Minute
 )
 
@@ -162,9 +162,9 @@ func verifyGoogleDriveAccount(
 		return failedAccountCheck(source, reasonAccountCredentialInvalid, err)
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, googleDriveAccountProbeTimeout)
-	defer cancel()
-	email, err := probe(probeCtx, credential)
+	email, err := withAccountProbeTimeout(ctx, func(probeCtx context.Context) (string, error) {
+		return probe(probeCtx, credential)
+	})
 	if err != nil {
 		if google.IsTokenRejected(err) {
 			check := failedAccountCheck(source, reasonAccountTokenRejected,
@@ -230,6 +230,13 @@ func setGoogleDriveAccountConditions(config *operatorv1alpha1.ControllerConfig, 
 		condition.ObservedGeneration = config.Generation
 		meta.SetStatusCondition(&config.Status.Conditions, condition)
 	}
+}
+
+// withAccountProbeTimeout runs an account lookup within googleDriveAccountProbeTimeout.
+func withAccountProbeTimeout(ctx context.Context, lookup func(context.Context) (string, error)) (string, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, googleDriveAccountProbeTimeout)
+	defer cancel()
+	return lookup(probeCtx)
 }
 
 // googleDriveAccountsRetryAfter is the soonest any check asked to be repeated,

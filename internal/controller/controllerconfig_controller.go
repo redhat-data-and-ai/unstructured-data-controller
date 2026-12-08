@@ -327,7 +327,7 @@ func (r *ControllerConfigReconciler) reconcileGoogleDriveAccounts(
 	if err := controllerutils.StatusPatch(ctx, r.Client, config, func() {
 		setGoogleDriveAccountConditions(config, accountChecks)
 	}); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("patching Google Drive account conditions: %w", err)
 	}
 	return accountChecks, nil
 }
@@ -396,7 +396,7 @@ func openLDAPClient(cfg ldap.Config, initLDAP func(ldap.Config) (ldap.Client, er
 	}
 	ldapClient, err := initLDAP(cfg)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("opening LDAP client: %w", err)
 	}
 	LDAPClient = ldapClient
 	ldapClientConfig = cfg
