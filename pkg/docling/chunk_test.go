@@ -518,3 +518,30 @@ func TestGetChunksMarksTheErrorsThatMeanTheTaskHasEnded(t *testing.T) {
 		})
 	}
 }
+
+// A chunk task this process never submitted, such as one from before a
+// restart, must not free the slot a task submitted since is holding.
+func TestGetChunksForAnUnknownTaskKeepsOtherTasksSlots(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case pollPath:
+			writeJSON(t, w, `{"task_id":"t-1","task_status":"success"}`)
+		case resultPath:
+			writeJSON(t, w, `{"chunks":[{"chunk_index":0,"text":"body","raw_text":"body"}]}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client := newChunkTestClient(srv)
+	require.True(t, client.ClientConfig.sem.TryAcquire(1), "a conversion takes the only slot")
+	client.acquiredTasks.Store("conversion", true)
+
+	_, _, err := client.GetChunks(context.Background(), "t-1")
+	require.NoError(t, err)
+	assert.False(t, client.ClientConfig.sem.TryAcquire(1), "the stale chunk task freed the conversion's slot")
+
+	assert.NotPanics(t, func() { client.releaseTask("conversion") })
+	assert.True(t, client.ClientConfig.sem.TryAcquire(1), "the conversion's slot came back")
+}

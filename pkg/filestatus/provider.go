@@ -21,6 +21,8 @@ import "context"
 const (
 	DefaultPageSize = 100
 	MCPDefaultLimit = 300
+	// MaxPageSize bounds the memory a single request can use.
+	MaxPageSize = 1000
 )
 
 type StatusQuerierType string

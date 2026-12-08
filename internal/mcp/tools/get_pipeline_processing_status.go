@@ -103,6 +103,7 @@ func RegisterGetPipelineProcessingStatus(s *mcp.Server, k8sClient *k8sclient.Cli
 		if limit <= 0 {
 			limit = filestatus.MCPDefaultLimit
 		}
+		limit = min(limit, filestatus.MaxPageSize)
 
 		log.Info("querying file processing status",
 			"provider", qc.ProviderType, "source_stage", qc.Source.Name, "other_stages", len(qc.Stages),

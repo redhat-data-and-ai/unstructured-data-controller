@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 
@@ -88,6 +89,13 @@ func (h *FileStatusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Warn("invalid page_size parameter", "error", err)
 		writeJSONError(w, log, "invalid page_size parameter", http.StatusBadRequest)
+		return
+	}
+	// The page bound keeps the offset from overflowing.
+	if page < 0 || pageSize < 0 || pageSize > filestatus.MaxPageSize || page > math.MaxInt32 {
+		log.Warn("paging parameters out of range", "page", page, "page_size", pageSize)
+		writeJSONError(w, log, fmt.Sprintf("page and page_size must not be negative, and page_size must be at most %d",
+			filestatus.MaxPageSize), http.StatusBadRequest)
 		return
 	}
 

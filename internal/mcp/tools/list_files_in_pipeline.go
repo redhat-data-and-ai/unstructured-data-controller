@@ -102,6 +102,7 @@ func RegisterListFilesInPipeline(s *mcp.Server, k8sClient *k8sclient.Client, new
 		if limit <= 0 {
 			limit = filestatus.MCPDefaultLimit
 		}
+		limit = min(limit, filestatus.MaxPageSize)
 
 		log.Info("querying pipeline files", "stage", qc.Source.Name, "table", qc.Source.Table, "limit", limit)
 

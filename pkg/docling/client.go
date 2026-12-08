@@ -283,15 +283,6 @@ func NewClientFromURL(clientConfig *ClientConfig) *Client {
 	}
 }
 
-// safeRelease releases a semaphore slot without panicking if the semaphore
-// has no outstanding acquisitions (e.g. after a controller restart with stale jobs).
-func (c *Client) safeRelease() {
-	defer func() {
-		_ = recover()
-	}()
-	c.ClientConfig.sem.Release(1)
-}
-
 // releaseTask releases the semaphore slot for a taskID, but only if this
 // process actually acquired it. Stale jobs from before a restart are skipped.
 func (c *Client) releaseTask(taskID string) {

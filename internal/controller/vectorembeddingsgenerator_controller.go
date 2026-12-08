@@ -173,15 +173,22 @@ func embedFiles(ctx context.Context, filePaths []string, process func(string) (b
 func storeEmbeddingFailure(ctx context.Context, fs *filestore.FileStore, vectorEmbeddingsGeneratorCR *operatorv1alpha1.VectorEmbeddingsGenerator, chunksFilePath, inputPath, outputPath string, embedErr error) {
 	logger := log.FromContext(ctx)
 	vegConfig := vectorEmbeddingsGeneratorCR.Spec.VectorEmbeddingsGeneratorConfig
+	failedPath := unstructured.RemapToOutputDir(chunksFilePath, inputPath, outputPath)
+	if hasUsableOutput(ctx, fs, failedPath, hasEmbeddings) {
+		return
+	}
+	raw, readErr := fs.Retrieve(ctx, chunksFilePath)
+	if readErr != nil {
+		logger.Error(readErr, "not recording embedding failure, chunks file unreadable", "file", chunksFilePath)
+		return
+	}
 	var convertedFileMetadata *unstructured.ConvertedFileMetadata
 	var chunkFileMetadata *unstructured.ChunksFileMetadata
-	if raw, readErr := fs.Retrieve(ctx, chunksFilePath); readErr == nil {
-		var chunksFile unstructured.ChunksFile
-		if json.Unmarshal(raw, &chunksFile) == nil && chunksFile.ChunksDocument != nil {
-			chunkFileMetadata = chunksFile.ChunksDocument.Metadata
-			if chunkFileMetadata != nil {
-				convertedFileMetadata = chunkFileMetadata.ConvertedFileMetadata
-			}
+	var chunksFile unstructured.ChunksFile
+	if json.Unmarshal(raw, &chunksFile) == nil && chunksFile.ChunksDocument != nil {
+		chunkFileMetadata = chunksFile.ChunksDocument.Metadata
+		if chunkFileMetadata != nil {
+			convertedFileMetadata = chunkFileMetadata.ConvertedFileMetadata
 		}
 	}
 	failedEmbed := unstructured.EmbeddingsFile{
@@ -197,7 +204,6 @@ func storeEmbeddingFailure(ctx context.Context, fs *filestore.FileStore, vectorE
 		},
 	}
 	if failedBytes, marshalErr := json.Marshal(failedEmbed); marshalErr == nil {
-		failedPath := unstructured.RemapToOutputDir(chunksFilePath, inputPath, outputPath)
 		if storeErr := fs.Store(ctx, failedPath, failedBytes); storeErr != nil {
 			logger.Error(storeErr, "failed to store failed embedding status", "file", chunksFilePath)
 		}

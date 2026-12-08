@@ -722,12 +722,46 @@ func writeFailedConversionResult(ctx context.Context, rawFilePath string, rawMet
 			},
 		},
 	}
+	failedPath := unstructured.RemapToOutputDir(rawFilePath+".json", inputPath, outputPath)
+	if hasUsableOutput(ctx, fs, failedPath, hasConvertedContent) {
+		return
+	}
 	if failedBytes, marshalErr := json.Marshal(failedFile); marshalErr == nil {
-		failedPath := unstructured.RemapToOutputDir(rawFilePath+".json", inputPath, outputPath)
 		if storeErr := fs.Store(ctx, failedPath, failedBytes); storeErr != nil {
 			logger.Error(storeErr, "failed to store failed conversion result", "filePath", rawFilePath)
 		}
 	}
+}
+
+type outputReader interface {
+	Exists(ctx context.Context, filePath string) (bool, error)
+	Retrieve(ctx context.Context, filePath string) ([]byte, error)
+}
+
+// hasUsableOutput reports whether filePath holds output a failure record must
+// not replace. An unreadable file counts as usable, so a transient error never
+// replaces good output.
+func hasUsableOutput(ctx context.Context, fs outputReader, filePath string, usable func([]byte) bool) bool {
+	if exists, err := fs.Exists(ctx, filePath); err != nil || !exists {
+		return err != nil
+	}
+	data, err := fs.Retrieve(ctx, filePath)
+	return err != nil || usable(data)
+}
+
+func hasConvertedContent(data []byte) bool {
+	var file unstructured.ConvertedFile
+	return json.Unmarshal(data, &file) == nil && file.ConvertedDocument != nil && file.ConvertedDocument.Content != nil
+}
+
+func hasChunks(data []byte) bool {
+	var file unstructured.ChunksFile
+	return json.Unmarshal(data, &file) == nil && file.ChunksDocument != nil && file.ChunksDocument.Chunks != nil
+}
+
+func hasEmbeddings(data []byte) bool {
+	var file unstructured.EmbeddingsFile
+	return json.Unmarshal(data, &file) == nil && file.EmbeddingDocument != nil && file.EmbeddingDocument.Embeddings != nil
 }
 
 func (r *DocumentProcessorReconciler) handleError(ctx context.Context, documentProcessorCR *operatorv1alpha1.DocumentProcessor, err error) (ctrl.Result, error) {

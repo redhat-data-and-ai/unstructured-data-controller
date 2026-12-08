@@ -368,12 +368,15 @@ func storeChunkingFailure(ctx context.Context, fs *filestore.FileStore,
 			},
 		},
 	}
+	failedPath := unstructured.RemapToOutputDir(convertedFilePath, inputPath, outputPath)
+	if hasUsableOutput(ctx, fs, failedPath, hasChunks) {
+		return
+	}
 	failedBytes, marshalErr := json.Marshal(failedChunks)
 	if marshalErr != nil {
 		logger.Error(marshalErr, "failed to marshal failed chunking status", "file", convertedFilePath)
 		return
 	}
-	failedPath := unstructured.RemapToOutputDir(convertedFilePath, inputPath, outputPath)
 	if storeErr := fs.Store(ctx, failedPath, failedBytes); storeErr != nil {
 		logger.Error(storeErr, "failed to store failed chunking status", "file", convertedFilePath)
 	}
