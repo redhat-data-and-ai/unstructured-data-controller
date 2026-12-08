@@ -253,5 +253,6 @@ func (c *Client) isOwnAccount(email string) bool {
 // isOwnGroupMember reports whether an expanded group member is the crawl's own
 // account. Members arrive as the part of their address before the "@" only.
 func (c *Client) isOwnGroupMember(member string) bool {
-	return c.accountLocalPart != "" && strings.EqualFold(member, c.accountLocalPart)
+	localPart, _, _ := strings.Cut(c.accountEmail, "@")
+	return localPart != "" && strings.EqualFold(member, localPart)
 }

@@ -57,6 +57,10 @@ const (
 	// tried again. Most rejections are for good, but a key used moments after it
 	// was created, or signed on a skewed clock, is rejected too.
 	googleDriveTokenRecheckInterval = 10 * time.Minute
+	// googleDriveAccountProbeTimeout bounds one account check, retries included.
+	// The ControllerConfig reconcile waits on it, and a Drive call has no deadline
+	// of its own, so one that never answers would stall the reconcile for good.
+	googleDriveAccountProbeTimeout = time.Minute
 )
 
 // controllerGoogleDriveSources are the credentialsFrom values that name an
@@ -158,7 +162,9 @@ func verifyGoogleDriveAccount(
 		return failedAccountCheck(source, reasonAccountCredentialInvalid, err)
 	}
 
-	email, err := probe(ctx, credential)
+	probeCtx, cancel := context.WithTimeout(ctx, googleDriveAccountProbeTimeout)
+	defer cancel()
+	email, err := probe(probeCtx, credential)
 	if err != nil {
 		if google.IsTokenRejected(err) {
 			check := failedAccountCheck(source, reasonAccountTokenRejected,

@@ -19,7 +19,6 @@ package gdrive
 import (
 	"context"
 	"io"
-	"strings"
 
 	"golang.org/x/sync/singleflight"
 
@@ -36,10 +35,8 @@ type Client struct {
 	ldapClient         ldap.Client
 	cacheClient        cache.Cache
 	groupFlight        singleflight.Group
-	// accountEmail is the address googleClient acts as, and accountLocalPart
-	// its part before the "@", which is how expanded group members arrive.
-	accountEmail     string
-	accountLocalPart string
+	// accountEmail is the address googleClient acts as.
+	accountEmail string
 }
 
 // NewClient creates a new gdrive Client with the provided dependencies.
@@ -52,14 +49,12 @@ func NewClient(
 	cacheClient cache.Cache,
 	accountEmail string,
 ) (*Client, error) {
-	localPart, _, _ := strings.Cut(accountEmail, "@")
 	return &Client{
 		globalGoogleClient: globalGoogleClient,
 		googleClient:       googleClient,
 		ldapClient:         ldapClient,
 		cacheClient:        cacheClient,
 		accountEmail:       accountEmail,
-		accountLocalPart:   localPart,
 	}, nil
 }
 

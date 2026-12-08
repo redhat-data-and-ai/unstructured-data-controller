@@ -164,6 +164,59 @@ func TestVerifyGoogleDriveAccount(t *testing.T) {
 	}
 }
 
+func TestVerifyGoogleDriveAccountBoundsTheProbe(t *testing.T) {
+	secretData := map[string][]byte{google.ControllerWorkspaceUser.SecretKey: testUserCredentialJSON}
+
+	tests := []struct {
+		name           string
+		probeErr       error
+		wantReason     string
+		wantUsable     bool
+		wantMessage    string
+		wantRetryAfter time.Duration
+	}{
+		{
+			name:        "a probe that answers within its deadline is verified",
+			wantReason:  reasonAccountVerified,
+			wantUsable:  true,
+			wantMessage: "it belongs to " + testWorkspaceUser,
+		},
+		{
+			name:           "a probe that runs past its deadline fails and is retried",
+			probeErr:       fmt.Errorf("AccountEmail: %w", context.DeadlineExceeded),
+			wantReason:     reasonAccountVerificationFailed,
+			wantMessage:    context.DeadlineExceeded.Error(),
+			wantRetryAfter: googleDriveAccountRetryInterval,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Waiting out the real deadline would take a minute, so the probe
+			// checks it was given one and answers as the call would have.
+			probe := func(ctx context.Context, _ *google.Credential) (string, error) {
+				deadline, ok := ctx.Deadline()
+				if !ok {
+					t.Error("the account probe was given no deadline")
+				}
+				assert.WithinDuration(t, time.Now().Add(googleDriveAccountProbeTimeout), deadline, 5*time.Second)
+				if tt.probeErr != nil {
+					return "", tt.probeErr
+				}
+				return testWorkspaceUser, nil
+			}
+
+			checks := verifyGoogleDriveAccounts(context.Background(), workspaceUserConfig(), secretData, probe)
+
+			check := checks[1]
+			assert.Equal(t, tt.wantReason, check.condition.Reason)
+			assert.Equal(t, tt.wantUsable, check.account.credential != nil)
+			assert.Contains(t, check.condition.Message, tt.wantMessage)
+			assert.Equal(t, tt.wantRetryAfter, googleDriveAccountsRetryAfter(checks))
+		})
+	}
+}
+
 func TestGoogleDriveAccountsRetryAfter(t *testing.T) {
 	rejected := googleDriveAccountCheck{retryAfter: googleDriveTokenRecheckInterval}
 	unreachable := googleDriveAccountCheck{retryAfter: googleDriveAccountRetryInterval}

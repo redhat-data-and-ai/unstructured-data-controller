@@ -85,6 +85,13 @@ var (
 	GlobalGoogleClient                     google.GoogleClient
 	controllerConfigSecretRef              string
 	controllerConfigNamespace              string
+
+	// What each shared client above was last built from, so a reconcile
+	// rebuilds it only when that input changes.
+	doclingClientConfig     docling.ClientConfig
+	ldapClientConfig        ldap.Config
+	cacheBuiltForGeneration int64
+	groupsReaderCredential  []byte
 )
 
 // vlmPipelineAPIKeySecretKey is the Secret entry holding the credential for
@@ -270,12 +277,12 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	GoogleDriveControllerCfg = config.Spec.GoogleDriveConfig
 
 	if credJSON, ok := secret.Data["GROUPS_READER_GOOGLE_SERVICE_ACCOUNT_JSON"]; ok {
-		built, err := setGroupsReaderClient(ctx, credJSON)
+		groupsReaderBuilt, err := setGroupsReaderClient(ctx, credJSON)
 		if err != nil {
 			logger.Error(err, "failed to create global Google client for group resolution")
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
-		if built {
+		if groupsReaderBuilt {
 			logger.Info("Global Google client initialized for group membership resolution")
 		}
 	}
@@ -347,9 +354,6 @@ func googleDriveMaxRetries(driveConfig *operatorv1alpha1.GoogleDriveControllerCo
 	return driveConfig.MaxRetries
 }
 
-// doclingClientConfig is the configuration doclingClient was built with.
-var doclingClientConfig docling.ClientConfig
-
 // setDoclingClient sets doclingClient, keeping the current one while its
 // configuration is unchanged. Tasks in flight hold slots on that client's
 // semaphore, so a new client would let docling run more than its limit.
@@ -381,9 +385,6 @@ func setEmbeddingModelCredentials(credentials map[Model]ModelCredentials) {
 	embeddingModelCredentials = credentials
 }
 
-// ldapClientConfig is the configuration LDAPClient was opened with.
-var ldapClientConfig ldap.Config
-
 // openLDAPClient sets LDAPClient, reusing the open client while its
 // configuration is unchanged, and reports whether it opened a new one.
 // Replaced clients stay open for the crawls still holding them, so reopening on
@@ -400,9 +401,6 @@ func openLDAPClient(cfg ldap.Config, initLDAP func(ldap.Config) (ldap.Client, er
 	ldapClientConfig = cfg
 	return true, nil
 }
-
-// cacheBuiltForGeneration is the ControllerConfig generation CacheClient was built for.
-var cacheBuiltForGeneration int64
 
 // setCacheClient builds a new CacheClient when LDAP reopened, the config was
 // edited or a force-reconcile was requested, and reports whether it did. Group
@@ -426,9 +424,6 @@ func setCacheClient(generation int64, forceReconcile, ldapOpened bool) (bool, er
 	cacheBuiltForGeneration = generation
 	return true, nil
 }
-
-// groupsReaderCredential is the key GlobalGoogleClient was built from.
-var groupsReaderCredential []byte
 
 // setGroupsReaderClient sets GlobalGoogleClient, keeping the current one while
 // its key is unchanged, and reports whether it built a new one.
