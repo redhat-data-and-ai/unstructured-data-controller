@@ -580,6 +580,11 @@ func (g *GDriveSource) syncContent(
 
 	contentPath := driveContentPath(g.OutputDir, item)
 	uid := item.FileID + ":" + item.UpdatedAt
+	if google.StoredExtension(item.MimeType) == ".xlsx" {
+		// An uploaded .xlsx was once stored at this same path as a PDF export,
+		// so the marker makes that copy count as changed.
+		uid += ":xlsx"
+	}
 	contentExists, err := store.Exists(ctx, contentPath)
 	if err != nil {
 		return nil, fmt.Errorf("checking %s: %w", contentPath, err)

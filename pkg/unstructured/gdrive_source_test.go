@@ -879,6 +879,19 @@ func TestDriveRecordPath(t *testing.T) {
 			},
 			"f.pdf.json",
 		},
+		{
+			"a Sheet",
+			gdrive.CrawlRecord{Kind: gdrive.KindFile, FileID: "f", FileName: "Budget", MimeType: sheetMimeType},
+			"f.xlsx.json",
+		},
+		{
+			"an uploaded .ods, exported as xlsx",
+			gdrive.CrawlRecord{
+				Kind: gdrive.KindFile, FileID: "f", FileName: "budget.ods",
+				MimeType: "application/vnd.oasis.opendocument.spreadsheet",
+			},
+			"f.xlsx.json",
+		},
 		{"a folder", gdrive.CrawlRecord{Kind: gdrive.KindFolder, FileID: "d"}, "d.folder.json"},
 		{"a shortcut", gdrive.CrawlRecord{Kind: gdrive.KindShortcut, FileID: "s"}, "s.shortcut.json"},
 		{
@@ -1241,5 +1254,74 @@ func TestGDriveSyncDeniedRootSeenUnderAnotherRootKeepsItsPermissions(t *testing.
 	}
 	if permissionsOf(store, "rootA") == "[]" {
 		t.Error("a folder seen successfully must not be denied to everyone")
+	}
+}
+
+const sheetMimeType = "application/vnd.google-apps.spreadsheet"
+
+// seedPDFExport stores a PDF export of item at name, with the record crawls
+// that exported spreadsheets as PDF left beside it.
+func seedPDFExport(t *testing.T, store *memStore, item gdrive.CrawlRecord, name string) {
+	t.Helper()
+	record := newDriveItemRecord(item)
+	record.RawFileMetadata = RawFileMetadata{FilePath: testOutputDir + name, UID: item.FileID + ":" + item.UpdatedAt}
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatalf("marshalling record: %v", err)
+	}
+	store.files[testOutputDir+name] = []byte("%PDF")
+	store.files[testOutputDir+name+".json"] = data
+}
+
+// driveFilesOf returns the names stored for fileID outside the permissions
+// directory, sorted.
+func driveFilesOf(store *memStore, fileID string) []string {
+	var names []string
+	for filePath := range store.files {
+		if name := strings.TrimPrefix(filePath, testOutputDir); strings.HasPrefix(name, fileID+".") {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+func TestGDriveSyncStoresASheetAsXLSX(t *testing.T) {
+	client := newFakeDriveClient()
+	client.content["s1"] = []byte("PK")
+	client.crawls["root"] = crawlOf(rootRecord("root"), fileRecord("s1", "Budget", sheetMimeType, t1))
+	store := newMemStore()
+
+	stored := runSync(t, newTestSource(client, newClock()), store)
+
+	if got, want := driveFilesOf(store, "s1"), []string{"s1.xlsx", "s1.xlsx.json"}; !slices.Equal(got, want) {
+		t.Errorf("files = %v, want %v", got, want)
+	}
+	if len(stored) != 1 || stored[0].FilePath != testOutputDir+"s1.xlsx" {
+		t.Errorf("stored = %+v, want the xlsx copy", stored)
+	}
+}
+
+// An uploaded .xlsx was once stored at this same path as a PDF export, so an
+// unchanged one must be fetched again, and only once.
+func TestGDriveSyncRefetchesAnUploadedXLSXStoredAsPDF(t *testing.T) {
+	item := fileRecord("u1", "budget.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", t1)
+	client := newFakeDriveClient()
+	client.content["u1"] = []byte("PK")
+	client.crawls["root"] = crawlOf(rootRecord("root"), item)
+	store := newMemStore()
+	seedPDFExport(t, store, item, "u1.xlsx")
+	source := newTestSource(client, newClock())
+
+	runSync(t, source, store)
+
+	if got := string(store.files[testOutputDir+"u1.xlsx"]); got != "PK" {
+		t.Errorf("u1.xlsx holds %q, want the xlsx export in place of the PDF", got)
+	}
+
+	runSync(t, source, store)
+
+	if client.downloadCount() != 1 {
+		t.Errorf("downloads = %d, want 1: refetched once, then unchanged", client.downloadCount())
 	}
 }
