@@ -340,6 +340,11 @@ func (c *Client) resolveWorkspaceCompatibleExportURL(
 	if !workspaceCompatibleFormats[mimeType] {
 		return ""
 	}
+	// Not left to importFormats: if that lookup fails, the fallback is the
+	// original bytes, and StoredExtension has already named these .xlsx.
+	if uploadedSpreadsheetTypes[mimeType] {
+		return fmt.Sprintf(googleWorkspaceExportURLs[sheetsMimeType], fileID)
+	}
 
 	importFormats := c.fetchImportFormats(ctx)
 	targets, ok := importFormats[mimeType]

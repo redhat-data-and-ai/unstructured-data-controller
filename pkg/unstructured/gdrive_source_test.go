@@ -1275,18 +1275,25 @@ func TestGDriveSyncDeniedRootSeenUnderAnotherRootKeepsItsPermissions(t *testing.
 
 const sheetMimeType = "application/vnd.google-apps.spreadsheet"
 
-// seedPDFCopy stores a Sheet's content and record where crawls that exported
-// Sheets as PDF left them.
-func seedPDFCopy(t *testing.T, store *memStore, fileID string) {
+// seedPDFExport stores a PDF export of item at name, with the record crawls
+// that exported spreadsheets as PDF left beside it.
+func seedPDFExport(t *testing.T, store *memStore, item gdrive.CrawlRecord, name string) {
 	t.Helper()
-	record := newDriveItemRecord(fileRecord(fileID, "Budget", sheetMimeType, t1))
-	record.RawFileMetadata = RawFileMetadata{FilePath: testOutputDir + fileID + ".pdf", UID: fileID + ":" + t1}
+	record := newDriveItemRecord(item)
+	record.RawFileMetadata = RawFileMetadata{FilePath: testOutputDir + name, UID: item.FileID + ":" + item.UpdatedAt}
 	data, err := json.Marshal(record)
 	if err != nil {
 		t.Fatalf("marshalling record: %v", err)
 	}
-	store.files[testOutputDir+fileID+".pdf"] = []byte("%PDF")
-	store.files[testOutputDir+fileID+".pdf.json"] = data
+	store.files[testOutputDir+name] = []byte("%PDF")
+	store.files[testOutputDir+name+".json"] = data
+}
+
+// seedPDFCopy stores a Sheet's content and record where crawls that exported
+// Sheets as PDF left them.
+func seedPDFCopy(t *testing.T, store *memStore, fileID string) {
+	t.Helper()
+	seedPDFExport(t, store, fileRecord(fileID, "Budget", sheetMimeType, t1), fileID+".pdf")
 }
 
 // driveFilesOf returns the names stored for fileID outside the permissions
@@ -1373,5 +1380,29 @@ func TestGDriveSyncKeepsTheOldRecordWhileItsContentCannotBeDeleted(t *testing.T)
 
 	if got, want := driveFilesOf(store, "s2"), []string{"s2.xlsx", "s2.xlsx.json"}; !slices.Equal(got, want) {
 		t.Errorf("after the retry, files = %v, want %v", got, want)
+	}
+}
+
+// An uploaded .xlsx was once stored at this same path as a PDF export, so an
+// unchanged one must be fetched again, and only once.
+func TestGDriveSyncRefetchesAnUploadedXLSXStoredAsPDF(t *testing.T) {
+	item := fileRecord("u1", "budget.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", t1)
+	client := newFakeDriveClient()
+	client.content["u1"] = []byte("PK")
+	client.crawls["root"] = crawlOf(rootRecord("root"), item)
+	store := newMemStore()
+	seedPDFExport(t, store, item, "u1.xlsx")
+	source := newTestSource(client, newClock())
+
+	runSync(t, source, store)
+
+	if got := string(store.files[testOutputDir+"u1.xlsx"]); got != "PK" {
+		t.Errorf("u1.xlsx holds %q, want the xlsx export in place of the PDF", got)
+	}
+
+	runSync(t, source, store)
+
+	if client.downloadCount() != 1 {
+		t.Errorf("downloads = %d, want 1: refetched once, then unchanged", client.downloadCount())
 	}
 }

@@ -167,13 +167,14 @@ func TestStoredExtension(t *testing.T) {
 const exportFileID = "f1"
 
 // exportServer stands in for Drive and the Docs export endpoints. It serves
-// files.get for exportFileID as mimeType and Drive's importFormats, and
-// records the export URLs it is asked for.
+// files.get for exportFileID as mimeType and Drive's importFormats, unless
+// failAbout is set, and records the export URLs it is asked for.
 type exportServer struct {
-	t        *testing.T
-	mu       sync.Mutex
-	mimeType string
-	exports  []string
+	t         *testing.T
+	mu        sync.Mutex
+	mimeType  string
+	failAbout bool
+	exports   []string
 }
 
 const importFormatsResponse = `{"importFormats":{` +
@@ -183,6 +184,10 @@ func (s *exportServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body string
 	switch r.URL.Path {
 	case "/about":
+		if s.failAbout {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		body = importFormatsResponse
 	case "/files/" + exportFileID:
 		body = fmt.Sprintf(`{"id":%q,"name":"budget","mimeType":%q}`, exportFileID, s.mimeType)
@@ -208,6 +213,18 @@ func (s *exportServer) RoundTrip(r *http.Request) (*http.Response, error) {
 	}, nil
 }
 
+func newExportClient(t *testing.T, server *exportServer) *Client {
+	t.Helper()
+	httpServer := httptest.NewServer(server)
+	t.Cleanup(httpServer.Close)
+	service, err := drive.NewService(context.Background(),
+		option.WithEndpoint(httpServer.URL+"/"), option.WithHTTPClient(httpServer.Client()))
+	if err != nil {
+		t.Fatalf("building Drive service: %v", err)
+	}
+	return &Client{driveService: service, httpClient: &http.Client{Transport: server}}
+}
+
 func TestDownloadFileExportsSpreadsheetsAsXLSX(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -227,14 +244,7 @@ func TestDownloadFileExportsSpreadsheetsAsXLSX(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			server := &exportServer{t: t, mimeType: tt.mimeType}
-			httpServer := httptest.NewServer(server)
-			t.Cleanup(httpServer.Close)
-			service, err := drive.NewService(context.Background(),
-				option.WithEndpoint(httpServer.URL+"/"), option.WithHTTPClient(httpServer.Client()))
-			if err != nil {
-				t.Fatalf("building Drive service: %v", err)
-			}
-			client := &Client{driveService: service, httpClient: &http.Client{Transport: server}}
+			client := newExportClient(t, server)
 
 			body, err := client.DownloadFile(context.Background(), exportFileID, 0)
 			if err != nil {
@@ -254,5 +264,25 @@ func TestDownloadFileExportsSpreadsheetsAsXLSX(t *testing.T) {
 				t.Errorf("StoredExtension = %q disagrees with export %s", extension, tt.wantURL)
 			}
 		})
+	}
+}
+
+// The crawler has already named an uploaded spreadsheet .xlsx, so a failed
+// importFormats lookup must not fall back to its original bytes.
+func TestDownloadFileExportsAnUploadedSpreadsheetWhenImportFormatsFails(t *testing.T) {
+	server := &exportServer{t: t, mimeType: "application/vnd.oasis.opendocument.spreadsheet", failAbout: true}
+	client := newExportClient(t, server)
+
+	body, err := client.DownloadFile(context.Background(), exportFileID, 0)
+	if err != nil {
+		t.Fatalf("DownloadFile: %v", err)
+	}
+	if err := body.Close(); err != nil {
+		t.Errorf("closing body: %v", err)
+	}
+
+	want := []string{"https://docs.google.com/spreadsheets/d/f1/export?format=xlsx"}
+	if !slices.Equal(server.exports, want) {
+		t.Errorf("exports = %v, want %v", server.exports, want)
 	}
 }
