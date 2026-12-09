@@ -37,7 +37,7 @@ type listFilesInPipelineArgs struct {
 func RegisterListFilesInPipeline(s *mcp.Server, k8sClient *k8sclient.Client, newQuerier func(filestatus.StatusQuerierType) (filestatus.StatusQuerier, error)) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "list_files_in_pipeline",
-		Description: `List all files found by a pipeline's SourceCrawler stage. Returns file_id, file_path, file_name, and file_url.`,
+		Description: `List every item found by a pipeline's SourceCrawler stage: files, folders and shortcuts. Returns file_id, file_path, file_name, file_url and kind.`,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args listFilesInPipelineArgs) (*mcp.CallToolResult, any, error) {
 		username := ""
 		if tokenInfo, ok := auth.TokenInfoFromContext(ctx); ok {

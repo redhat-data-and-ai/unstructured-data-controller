@@ -507,7 +507,7 @@ func (g *GDriveSource) syncItem(
 	record := newDriveItemRecord(item)
 	if previous != nil {
 		// Content stored earlier stays referenced unless replaced below.
-		record.RawFileMetadata = previous.RawFileMetadata
+		record.FilePath, record.UID = previous.FilePath, previous.UID
 		// A root Drive refuses comes back without its name.
 		if record.FileName == "" {
 			record.FileName = previous.FileName
@@ -613,7 +613,7 @@ func (g *GDriveSource) syncContent(
 		}
 		// Keeping the old uid makes the next crawl try again.
 		if !contentExists {
-			record.RawFileMetadata = RawFileMetadata{}
+			record.FilePath, record.UID = "", ""
 		}
 		return nil, nil
 	}
@@ -622,7 +622,7 @@ func (g *GDriveSource) syncContent(
 		return nil, fmt.Errorf("storing file %s: %w", item.FileID, err)
 	}
 	logger.Info("stored gdrive file")
-	record.RawFileMetadata = RawFileMetadata{FilePath: contentPath, UID: uid}
+	record.FilePath, record.UID = contentPath, uid
 	return &record.RawFileMetadata, nil
 }
 

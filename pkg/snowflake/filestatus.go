@@ -74,22 +74,30 @@ func buildFileStatusQuery(qc filestatus.QueryConfig, params filestatus.FileStatu
 	statusCols := make([]string, 0, fileStatusFixedCols+2*numStages)
 	statusCols = append(statusCols,
 		"s0.FILE_ID", "s0.FILE_PATH", "s0.FILE_NAME", "s0.FILE_URL", "s0.SOURCE_TYPE",
+		"s0.STATUS AS SOURCE_STATUS", "s0.ITEM_KIND",
 	)
-	errorExprs := make([]string, 0, numStages)
+	// A source record without a status keeps the old rule: any error is a failure.
+	errorExprs := []string{"(ERROR_0 IS NOT NULL AND COALESCE(SOURCE_STATUS, 'error') NOT IN ('deleted', 'skipped'))"}
 	for i := range stages {
 		statusCols = append(statusCols, fmt.Sprintf("s%d.ERROR AS ERROR_%d", i, i))
-		errorExprs = append(errorExprs, fmt.Sprintf("ERROR_%d IS NOT NULL", i))
+		if i > 0 {
+			errorExprs = append(errorExprs, fmt.Sprintf("ERROR_%d IS NOT NULL", i))
+		}
 	}
+	// Succeeded is a final verdict: every stage has the file and none recorded an error.
+	doneExprs := make([]string, 0, numStages)
 	for i := range stages {
 		statusCols = append(statusCols, fmt.Sprintf("s%d.FILE_ID AS FOUND_%d", i, i))
+		doneExprs = append(doneExprs, fmt.Sprintf("FOUND_%d IS NOT NULL AND ERROR_%d IS NULL", i, i))
 	}
 	failedCond := strings.Join(errorExprs, " OR ")
+	succeededCond := strings.Join(doneExprs, " AND ")
 
 	// FROM: s0 with all common fields, subsequent stages LEFT JOIN on FILE_ID for error only.
 	// DISTINCT handles multi-row MVs (chunks, embeds).
 	from := fmt.Sprintf(
-		"(SELECT DISTINCT FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE, ERROR FROM %s) s0",
-		qualifiedTable(qc.Source))
+		"(SELECT DISTINCT FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE, STATUS, %s, ERROR FROM %s) s0",
+		itemKind, qualifiedTable(qc.Source))
 	for i := 1; i < len(stages); i++ {
 		from += fmt.Sprintf(
 			"\nLEFT JOIN (SELECT DISTINCT FILE_ID, ERROR FROM %s) s%d ON s0.FILE_ID = s%d.FILE_ID",
@@ -112,8 +120,15 @@ func buildFileStatusQuery(qc filestatus.QueryConfig, params filestatus.FileStatu
 		searchFilter = "\nWHERE " + strings.Join(conditions, " AND ")
 	}
 	pageFilter := ""
-	if params.Status == "failed" {
+	switch filestatus.StageState(params.Status) {
+	case filestatus.StageFailed:
 		pageFilter = "\nWHERE " + failedCond
+	case filestatus.StageSucceeded:
+		pageFilter = "\nWHERE " + succeededCond
+	case filestatus.StageInaccessible, filestatus.StageDeleted, filestatus.StageSkipped:
+		pageFilter = "\nWHERE SOURCE_STATUS = ?"
+		args = append(args, params.Status)
+	default:
 	}
 
 	// counts LEFT JOIN page, so the counts come back even when no file is on the page.
@@ -146,11 +161,28 @@ func qualifiedTable(stage filestatus.StageMV) string {
 		strings.ToUpper(stage.Table))
 }
 
-// Number of fixed columns before the per-stage columns: FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE.
-const fileStatusFixedCols = 5
+// The fixed columns before the per-stage columns: FILE_ID, FILE_PATH,
+// FILE_NAME, FILE_URL, SOURCE_TYPE, SOURCE_STATUS, ITEM_KIND.
+const (
+	sourceStatusCol     = 5
+	itemKindCol         = 6
+	fileStatusFixedCols = 7
+)
+
+// itemKind reports whether each crawled item is a file, folder or shortcut. A
+// source that records files only has no KIND, so it defaults to a file.
+const itemKind = "COALESCE(KIND, 'file') AS ITEM_KIND"
+
+// sourceStates are the source record statuses reported as themselves rather
+// than as failed.
+var sourceStates = map[string]filestatus.StageState{
+	"inaccessible": filestatus.StageInaccessible,
+	"deleted":      filestatus.StageDeleted,
+	"skipped":      filestatus.StageSkipped,
+}
 
 // scanFileStatusRows scans dynamically-columned rows into FileStatusResult.
-// Column order: FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE,
+// Column order: FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE, SOURCE_STATUS, ITEM_KIND,
 // ERROR_0..ERROR_{N-1}, FOUND_0..FOUND_{N-1}, TOTAL_COUNT, FAILED_COUNT,
 // PIPELINE_SOURCE_TYPE. Every row carries the counts and the source type.
 func scanFileStatusRows(rows *sql.Rows, stages []filestatus.StageMV) (*filestatus.FileStatusResult, error) {
@@ -197,7 +229,9 @@ func scanFileStatusRows(rows *sql.Rows, stages []filestatus.StageMV) (*filestatu
 			FilePath: values[1].String,
 			FileName: values[2].String,
 			FileURL:  values[3].String,
-			Stages:   stageStatuses(stages, values[fileStatusFixedCols:foundStart], values[foundStart:countsStart]),
+			Kind:     values[itemKindCol].String,
+			Stages: stageStatuses(stages, values[sourceStatusCol],
+				values[fileStatusFixedCols:foundStart], values[foundStart:countsStart]),
 		})
 	}
 
@@ -209,15 +243,20 @@ func scanFileStatusRows(rows *sql.Rows, stages []filestatus.StageMV) (*filestatu
 }
 
 // stageStatuses reports each stage's outcome for one file. errorCols and
-// foundCols must hold one entry per stage, in the same order.
-func stageStatuses(stages []filestatus.StageMV, errorCols, foundCols []sql.NullString) []filestatus.StageStatus {
+// foundCols must hold one entry per stage, in the same order; sourceStatus is
+// the source record's own status, if it has one.
+func stageStatuses(
+	stages []filestatus.StageMV, sourceStatus sql.NullString, errorCols, foundCols []sql.NullString,
+) []filestatus.StageStatus {
 	statuses := make([]filestatus.StageStatus, len(stages))
 	for i, stage := range stages {
 		var state filestatus.StageState
 		switch {
 		case !foundCols[i].Valid:
 			state = filestatus.StageNotReached
-		case errorCols[i].Valid: // the same test FAILED_COUNT uses
+		case i == 0 && sourceStates[sourceStatus.String] != "":
+			state = sourceStates[sourceStatus.String]
+		case errorCols[i].Valid:
 			state = filestatus.StageFailed
 		default:
 			state = filestatus.StageSucceeded
@@ -244,8 +283,8 @@ func (*SnowflakeQuerier) ListPipelineFiles(
 		limit = filestatus.MCPDefaultLimit
 	}
 	query := fmt.Sprintf(
-		`SELECT FILE_ID, FILE_PATH, FILE_NAME, FILE_URL FROM %s ORDER BY FILE_ID LIMIT %d`,
-		qualifiedTable(stage), limit,
+		`SELECT FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, %s FROM %s ORDER BY FILE_ID LIMIT %d`,
+		itemKind, qualifiedTable(stage), limit,
 	)
 	return queryRows[filestatus.FileListResult](ctx, oauthToken, query)
 }

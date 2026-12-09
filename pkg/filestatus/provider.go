@@ -16,7 +16,21 @@ limitations under the License.
 
 package filestatus
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
+
+// CheckStatusFilter returns an error unless status is empty or a value the
+// status filter accepts.
+func CheckStatusFilter(status string) error {
+	switch StageState(status) {
+	case "", StageSucceeded, StageFailed, StageInaccessible, StageDeleted, StageSkipped:
+		return nil
+	default:
+		return fmt.Errorf("invalid status %q: use succeeded, failed, inaccessible, deleted or skipped", status)
+	}
+}
 
 const (
 	DefaultPageSize = 100
@@ -59,6 +73,11 @@ const (
 	// StageNotReached means the stage has no record of the file, because the
 	// file has not got that far or never will.
 	StageNotReached StageState = "not_reached"
+	// StageInaccessible, StageDeleted and StageSkipped come from a source
+	// record's own status. Only inaccessible counts as failed.
+	StageInaccessible StageState = "inaccessible"
+	StageDeleted      StageState = "deleted"
+	StageSkipped      StageState = "skipped"
 )
 
 type StageStatus struct {
@@ -69,11 +88,13 @@ type StageStatus struct {
 }
 
 type FileStatus struct {
-	FileID   string        `json:"file_id"`
-	FilePath string        `json:"file_path"`
-	FileName string        `json:"file_name"`
-	FileURL  string        `json:"file_url"`
-	Stages   []StageStatus `json:"stages"`
+	FileID   string `json:"file_id"`
+	FilePath string `json:"file_path"`
+	FileName string `json:"file_name"`
+	FileURL  string `json:"file_url"`
+	// Kind is file, folder or shortcut.
+	Kind   string        `json:"kind"`
+	Stages []StageStatus `json:"stages"`
 }
 
 type FileStatusResult struct {
@@ -97,6 +118,7 @@ type FileListResult struct {
 	FilePath string `json:"file_path" db:"file_path"`
 	FileName string `json:"file_name" db:"file_name"`
 	FileURL  string `json:"file_url" db:"file_url"`
+	Kind     string `json:"kind" db:"item_kind"`
 }
 
 type StatusQuerier interface {

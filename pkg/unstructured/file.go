@@ -43,7 +43,9 @@ type RawFileMetadata struct {
 	FileName   string `json:"fileName,omitempty"`
 	FileURL    string `json:"fileURL,omitempty"`
 	SourceType string `json:"sourceType,omitempty"`
-	Error      string `json:"error,omitempty"`
+	// Error is empty for a successful item and otherwise starts with the
+	// status, e.g. "inaccessible: ...", so it can be filtered on.
+	Error string `json:"error,omitempty"`
 }
 
 func MetadataPath(rawFilePath string) string {

@@ -98,6 +98,11 @@ func (h *FileStatusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			filestatus.MaxPageSize), http.StatusBadRequest)
 		return
 	}
+	if err := filestatus.CheckStatusFilter(q.Get("status")); err != nil {
+		log.Warn("invalid status parameter", "error", err)
+		writeJSONError(w, log, err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	querier, err := h.newQuerier(qc.ProviderType)
 	if err != nil {

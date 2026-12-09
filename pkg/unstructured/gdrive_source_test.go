@@ -270,8 +270,10 @@ func TestGDriveSyncWritesARecordPerItem(t *testing.T) {
 
 	doc := readRecord(t, store, "doc1.pdf.json")
 	want := DriveItemRecord{
-		RawFileMetadata: RawFileMetadata{FilePath: testOutputDir + "doc1.pdf", UID: "doc1:" + t1},
-		FileName:        "Report.pdf", FileURL: "https://drive.google.com/open?id=doc1", SourceType: "googleDrive",
+		RawFileMetadata: RawFileMetadata{
+			FilePath: testOutputDir + "doc1.pdf", UID: "doc1:" + t1,
+			FileName: "Report.pdf", FileURL: "https://drive.google.com/open?id=doc1", SourceType: "googleDrive",
+		},
 		Kind: gdrive.KindFile, Status: gdrive.StatusSuccessful, MimeType: "application/pdf", ModifiedTime: t1,
 		RootFolderID: "root", ParentFolderID: "root", ParentFolderName: "Root",
 	}
@@ -1035,8 +1037,10 @@ func TestMarkAbsent(t *testing.T) {
 		wantStatus   string
 	}{
 		{
-			name:       "confirmed misses far apart still need three",
-			record:     DriveItemRecord{Status: gdrive.StatusSuccessful, SourceType: "googleDrive"},
+			name: "confirmed misses far apart still need three",
+			record: DriveItemRecord{
+				Status: gdrive.StatusSuccessful, RawFileMetadata: RawFileMetadata{SourceType: "googleDrive"},
+			},
 			steps:      []absence{absenceMissing, absenceMissing},
 			gap:        25 * time.Hour,
 			wantStatus: gdrive.StatusSuccessful,
@@ -1044,7 +1048,8 @@ func TestMarkAbsent(t *testing.T) {
 		{
 			name: "an outage after withdrawal keeps the status",
 			record: DriveItemRecord{
-				Status: gdrive.StatusInaccessible, SourceType: "googleDrive", MissedCrawls: missedCrawlLimit,
+				Status: gdrive.StatusInaccessible, RawFileMetadata: RawFileMetadata{SourceType: "googleDrive"},
+				MissedCrawls:   missedCrawlLimit,
 				FirstMissingAt: start.Add(-time.Hour).Format(time.RFC3339),
 			},
 			steps:        []absence{absenceUnknown},
@@ -1052,8 +1057,10 @@ func TestMarkAbsent(t *testing.T) {
 			wantStatus:   gdrive.StatusInaccessible,
 		},
 		{
-			name:         "an unreadable tree withdraws after 24 hours",
-			record:       DriveItemRecord{Status: gdrive.StatusSuccessful, SourceType: "googleDrive"},
+			name: "an unreadable tree withdraws after 24 hours",
+			record: DriveItemRecord{
+				Status: gdrive.StatusSuccessful, RawFileMetadata: RawFileMetadata{SourceType: "googleDrive"},
+			},
 			steps:        []absence{absenceUnknown, absenceUnknown},
 			gap:          unknownGracePeriod,
 			wantWithdraw: true,
@@ -1061,8 +1068,10 @@ func TestMarkAbsent(t *testing.T) {
 		},
 		{
 			// Fail closed: the 24 hours count from the first miss of any kind.
-			name:         "a confirmed miss then 24 hours of unreadable tree withdraws",
-			record:       DriveItemRecord{Status: gdrive.StatusSuccessful, SourceType: "googleDrive"},
+			name: "a confirmed miss then 24 hours of unreadable tree withdraws",
+			record: DriveItemRecord{
+				Status: gdrive.StatusSuccessful, RawFileMetadata: RawFileMetadata{SourceType: "googleDrive"},
+			},
 			steps:        []absence{absenceMissing, absenceUnknown},
 			gap:          unknownGracePeriod,
 			wantWithdraw: true,
