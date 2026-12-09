@@ -141,9 +141,8 @@ func main() {
 		// --metrics-bind-address can stay disabled: there is nothing left for
 		// a scrape endpoint to serve that is not already being pushed.
 		//
-		// Two known bridge limitations, neither of which affects this metric
-		// set: Prometheus Summary metrics are dropped, and Prometheus
-		// histograms arrive as fixed-bucket OTel histograms.
+		// The native histograms (reconcile time, workqueue latency) arrive as
+		// OTel exponential histograms, so the Collector and backend must accept them.
 		MetricProducer: prometheusbridge.NewMetricProducer(
 			prometheusbridge.WithGatherer(ctrlmetrics.Registry),
 		),

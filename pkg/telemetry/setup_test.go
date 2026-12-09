@@ -26,6 +26,7 @@ import (
 	"go.opentelemetry.io/otel"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/telemetry"
@@ -42,6 +43,9 @@ func clearTelemetryEnv(t *testing.T) {
 		"OTEL_EXPORTER_OTLP_ENDPOINT",
 		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
 		"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+		"OTEL_EXPORTER_OTLP_PROTOCOL",
+		"OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+		"OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
 		"OTEL_SERVICE_NAME",
 		"OTEL_RESOURCE_ATTRIBUTES",
 		"OTEL_TRACES_SAMPLER",
@@ -214,4 +218,64 @@ func TestShutdownIsIdempotent(t *testing.T) {
 func TestShutdownOnNilProvider(t *testing.T) {
 	var provider *telemetry.Provider
 	assert.NoError(t, provider.Shutdown(context.Background()))
+}
+
+func TestSetupRollsBackTracingWhenMetricsFail(t *testing.T) {
+	clearTelemetryEnv(t)
+	// Tracing is set up first and succeeds, so there is a live SDK provider to undo.
+	t.Setenv("OTEL_TRACES_EXPORTER", "console")
+	t.Setenv("OTEL_METRICS_EXPORTER", "jaeger")
+
+	provider, err := telemetry.Setup(context.Background(), telemetry.Config{
+		ServiceName: "rollback-test",
+		Logger:      testr.New(t),
+	})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `unsupported OTEL_METRICS_EXPORTER value "jaeger"`)
+	assert.False(t, provider.Enabled())
+	// A global left on the shut-down provider would silently drop every span.
+	assert.IsType(t, tracenoop.NewTracerProvider(), otel.GetTracerProvider())
+	assert.IsType(t, metricnoop.NewMeterProvider(), otel.GetMeterProvider())
+}
+
+func TestSetupToleratesMalformedResourceAttributes(t *testing.T) {
+	clearTelemetryEnv(t)
+	// A malformed telemetry setting must not fail startup, even with no exporter configured.
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment.name=staging,region")
+
+	provider, err := telemetry.Setup(context.Background(), telemetry.Config{
+		ServiceName: "partial-resource-test",
+		Logger:      testr.New(t),
+	})
+
+	require.NoError(t, err)
+	assert.False(t, provider.Enabled())
+}
+
+func TestSetupDropsRootClientSpansEvenWithSamplerOverride(t *testing.T) {
+	clearTelemetryEnv(t)
+	t.Setenv("OTEL_TRACES_EXPORTER", "console")
+	// The strongest override: on its own it would sample every span.
+	t.Setenv("OTEL_TRACES_SAMPLER", "always_on")
+
+	provider, err := telemetry.Setup(context.Background(), telemetry.Config{
+		ServiceName: "client-span-test",
+		Logger:      testr.New(t),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, provider.Shutdown(context.Background())) })
+
+	tracer := otel.Tracer("client-span-test")
+
+	_, orphan := tracer.Start(context.Background(), "outbound", trace.WithSpanKind(trace.SpanKindClient))
+	assert.False(t, orphan.SpanContext().IsSampled(), "a client span with no parent must not be exported")
+	orphan.End()
+
+	ctx, parent := tracer.Start(context.Background(), "reconcile")
+	_, child := tracer.Start(ctx, "outbound", trace.WithSpanKind(trace.SpanKindClient))
+	assert.True(t, parent.SpanContext().IsSampled())
+	assert.True(t, child.SpanContext().IsSampled(), "a client span inside our own trace is kept")
+	child.End()
+	parent.End()
 }
