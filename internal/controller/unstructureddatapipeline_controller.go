@@ -100,6 +100,17 @@ func (r *UnstructuredDataPipelineReconciler) Reconcile(ctx context.Context, req 
 		return ctrl.Result{}, nil
 	}
 
+	profile, err := r.pinProfile(ctx, unstructuredDataPipelineCR)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if stages, err = profiledStages(profile, stages); err != nil {
+		// Fixing this needs an edit to the pipeline, which triggers a reconcile.
+		return ctrl.Result{}, controllerutils.StatusPatch(ctx, r.Client, unstructuredDataPipelineCR, func() {
+			unstructuredDataPipelineCR.UpdateStatus("", err)
+		})
+	}
+
 	for _, stage := range stages {
 		if err := r.ensureChildCR(ctx, stage, unstructuredDataPipelineCR); err != nil {
 			logger.Error(err, "failed to ensure child CR", "stage", stage.Name)
@@ -120,6 +131,50 @@ func (r *UnstructuredDataPipelineReconciler) Reconcile(ctx context.Context, req 
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// pinProfile returns the pipeline's profile. A pipeline without one is
+// labelled before its stages are touched: legacy if it already has stage CRs,
+// so they keep their settings, otherwise LatestProfile.
+func (r *UnstructuredDataPipelineReconciler) pinProfile(ctx context.Context, pipeline *operatorv1alpha1.UnstructuredDataPipeline) (string, error) {
+	if profile := pipeline.Labels[operatorv1alpha1.ProfileLabel]; profile != "" {
+		return profile, nil
+	}
+	profile := operatorv1alpha1.LatestProfile
+	for _, stage := range operatorv1alpha1.ListStages() {
+		if err := r.List(ctx, stage.ObjectList, client.InNamespace(pipeline.Namespace),
+			client.MatchingLabels{PipelineLabel: pipeline.Name}); err != nil {
+			return "", err
+		}
+		if meta.LenList(stage.ObjectList) > 0 {
+			profile = operatorv1alpha1.ProfileLegacy
+			break
+		}
+	}
+	// The optimistic lock fails the patch rather than overwrite a label set meanwhile.
+	patch := client.MergeFromWithOptions(pipeline.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	metav1.SetMetaDataLabel(&pipeline.ObjectMeta, operatorv1alpha1.ProfileLabel, profile)
+	if err := r.Patch(ctx, pipeline, patch); err != nil {
+		return "", fmt.Errorf("labelling pipeline with profile %s: %w", profile, err)
+	}
+	log.FromContext(ctx).Info("pinned pipeline to profile", "profile", profile)
+	return profile, nil
+}
+
+// profiledStages returns copies of stages with the profile applied, or an
+// error if the profile is unknown or the stages break its rules.
+func profiledStages(profile string, stages []operatorv1alpha1.PipelineStage) ([]operatorv1alpha1.PipelineStage, error) {
+	profiled := make([]operatorv1alpha1.PipelineStage, len(stages))
+	for i := range stages {
+		stages[i].DeepCopyInto(&profiled[i])
+		if err := operatorv1alpha1.ApplyProfile(profile, &profiled[i]); err != nil {
+			return nil, err
+		}
+	}
+	if err := operatorv1alpha1.ValidateProfile(profile, profiled); err != nil {
+		return nil, fmt.Errorf("profile %s: %w", profile, err)
+	}
+	return profiled, nil
 }
 
 func (r *UnstructuredDataPipelineReconciler) markStageCreated(ctx context.Context, pipeline *operatorv1alpha1.UnstructuredDataPipeline, stageName string) error {
@@ -354,7 +409,9 @@ func (r *UnstructuredDataPipelineReconciler) ensureChildCR(ctx context.Context, 
 // SetupWithManager sets up the controller with the Manager.
 func (r *UnstructuredDataPipelineReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&operatorv1alpha1.UnstructuredDataPipeline{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// Label changes too, since the profile is selected by a label.
+		For(&operatorv1alpha1.UnstructuredDataPipeline{}, builder.WithPredicates(
+			predicate.Or(predicate.GenerationChangedPredicate{}, predicate.LabelChangedPredicate{}))).
 		Owns(&operatorv1alpha1.SourceCrawler{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Owns(&operatorv1alpha1.DocumentProcessor{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Owns(&operatorv1alpha1.ChunksGenerator{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
