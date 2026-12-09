@@ -192,7 +192,8 @@ func (p *Provider) setupTracing(ctx context.Context, cfg Config, res *resource.R
 		return nil
 	}
 
-	sampler := samplerFromEnv(cfg.TraceSampleRatio, cfg.Logger)
+	// Wrapped after env resolution so OTEL_TRACES_SAMPLER cannot re-enable orphan library spans.
+	sampler := rootClientSpanFilter{delegate: samplerFromEnv(cfg.TraceSampleRatio, cfg.Logger)}
 	cfg.Logger.Info("OpenTelemetry tracing enabled", "sampler", sampler.Description())
 
 	p.tracerProvider = sdktrace.NewTracerProvider(

@@ -23,12 +23,32 @@ import (
 
 	"github.com/go-logr/logr"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
 	samplerEnvKey    = "OTEL_TRACES_SAMPLER"
 	samplerArgEnvKey = "OTEL_TRACES_SAMPLER_ARG"
 )
+
+// rootClientSpanFilter drops client spans that have no parent and leaves every
+// other decision to delegate. Library instrumentation (Google's API client traces
+// every call) would otherwise export unattributable one-span traces whose
+// url.full can carry document IDs and user search text.
+type rootClientSpanFilter struct {
+	delegate sdktrace.Sampler
+}
+
+func (f rootClientSpanFilter) ShouldSample(params sdktrace.SamplingParameters) sdktrace.SamplingResult {
+	if params.Kind == trace.SpanKindClient && !trace.SpanContextFromContext(params.ParentContext).IsValid() {
+		return sdktrace.SamplingResult{Decision: sdktrace.Drop}
+	}
+	return f.delegate.ShouldSample(params)
+}
+
+func (f rootClientSpanFilter) Description() string {
+	return "RootClientSpanFilter{" + f.delegate.Description() + "}"
+}
 
 // samplerFromEnv resolves OTEL_TRACES_SAMPLER, falling back to a parent-based
 // ratio sampler at defaultRatio.

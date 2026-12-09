@@ -18,6 +18,7 @@ package telemetry
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -25,6 +26,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // recordingSink captures log output so tests can assert that a
@@ -33,18 +36,38 @@ import (
 // between a deliberate default and a swallowed typo.
 type recordingSink struct {
 	messages []string
+	values   []string
 }
 
-func (*recordingSink) Init(logr.RuntimeInfo)                 {}
-func (*recordingSink) Enabled(int) bool                      { return true }
-func (s *recordingSink) Info(_ int, msg string, _ ...any)    { s.messages = append(s.messages, msg) }
-func (s *recordingSink) Error(_ error, msg string, _ ...any) { s.messages = append(s.messages, msg) }
-func (s *recordingSink) WithValues(_ ...any) logr.LogSink    { return s }
-func (s *recordingSink) WithName(_ string) logr.LogSink      { return s }
+func (*recordingSink) Init(logr.RuntimeInfo)                          {}
+func (*recordingSink) Enabled(int) bool                               { return true }
+func (s *recordingSink) Info(_ int, msg string, keysAndValues ...any) { s.record(msg, keysAndValues) }
+func (s *recordingSink) Error(_ error, msg string, keysAndValues ...any) {
+	s.record(msg, keysAndValues)
+}
+func (s *recordingSink) WithValues(_ ...any) logr.LogSink { return s }
+func (s *recordingSink) WithName(_ string) logr.LogSink   { return s }
+
+func (s *recordingSink) record(msg string, keysAndValues []any) {
+	s.messages = append(s.messages, msg)
+	for _, value := range keysAndValues {
+		s.values = append(s.values, fmt.Sprint(value))
+	}
+}
 
 func (s *recordingSink) logged(substr string) bool {
 	for _, msg := range s.messages {
 		if strings.Contains(msg, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+// loggedValue reports whether any logged key or value contains substr.
+func (s *recordingSink) loggedValue(substr string) bool {
+	for _, value := range s.values {
+		if strings.Contains(value, substr) {
 			return true
 		}
 	}
@@ -273,6 +296,7 @@ func TestWarnOnSchemelessEndpoint(t *testing.T) {
 			wantWarning: true,
 		},
 		{name: "bare IP:port is reported", endpoint: "127.0.0.1:4317", wantWarning: true},
+		{name: "credentials in a schemeless endpoint", endpoint: "user:s3cret@collector.svc:4317", wantWarning: true},
 	}
 
 	for _, tt := range tests {
@@ -285,8 +309,98 @@ func TestWarnOnSchemelessEndpoint(t *testing.T) {
 			warnOnSchemelessEndpoint(log)
 
 			assert.Equal(t, tt.wantWarning, sink.logged("no http:// or https:// scheme"))
+			if tt.endpoint != "" {
+				// An endpoint URL can embed credentials, so only the variable name is logged.
+				assert.False(t, sink.loggedValue(tt.endpoint), "endpoint value must not be logged")
+			}
 		})
 	}
+}
+
+func TestWarnOnNonGRPCProtocol(t *testing.T) {
+	tests := []struct {
+		name        string
+		envKey      string
+		value       string
+		wantWarning bool
+	}{
+		{name: "unset", envKey: otlpProtocolEnvKey, value: "", wantWarning: false},
+		{name: "grpc", envKey: otlpProtocolEnvKey, value: "grpc", wantWarning: false},
+		{name: "http/protobuf is reported", envKey: otlpProtocolEnvKey, value: "http/protobuf", wantWarning: true},
+		{name: "traces override is reported", envKey: otlpTracesProtocolEnvKey, value: "http/json", wantWarning: true},
+		{name: "metrics override is reported", envKey: otlpMetricsProtocolEnvKey, value: "http/protobuf", wantWarning: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, key := range []string{otlpProtocolEnvKey, otlpTracesProtocolEnvKey, otlpMetricsProtocolEnvKey} {
+				t.Setenv(key, "")
+			}
+			t.Setenv(tt.envKey, tt.value)
+
+			log, sink := newRecordingLogger()
+			warnOnNonGRPCProtocol(log)
+
+			assert.Equal(t, tt.wantWarning, sink.logged("OTLP protocol is not gRPC"))
+		})
+	}
+}
+
+func TestRootClientSpanFilter(t *testing.T) {
+	parentConfig := trace.SpanContextConfig{
+		TraceID:    trace.TraceID{1},
+		SpanID:     trace.SpanID{1},
+		TraceFlags: trace.FlagsSampled,
+	}
+	localParent := trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(parentConfig))
+	remoteParent := trace.ContextWithRemoteSpanContext(context.Background(), trace.NewSpanContext(parentConfig))
+
+	tests := []struct {
+		name   string
+		parent context.Context
+		kind   trace.SpanKind
+		want   sdktrace.SamplingDecision
+	}{
+		{name: "root client span is dropped", parent: context.Background(), kind: trace.SpanKindClient, want: sdktrace.Drop},
+		{name: "root server span is delegated", parent: context.Background(), kind: trace.SpanKindServer,
+			want: sdktrace.RecordAndSample},
+		{name: "root internal span is delegated", parent: context.Background(), kind: trace.SpanKindInternal,
+			want: sdktrace.RecordAndSample},
+		{name: "client span with a local parent is delegated", parent: localParent, kind: trace.SpanKindClient,
+			want: sdktrace.RecordAndSample},
+		{name: "client span with a remote parent is delegated", parent: remoteParent, kind: trace.SpanKindClient,
+			want: sdktrace.RecordAndSample},
+	}
+
+	filter := rootClientSpanFilter{delegate: sdktrace.AlwaysSample()}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := filter.ShouldSample(sdktrace.SamplingParameters{
+				ParentContext: tt.parent,
+				TraceID:       trace.TraceID{2},
+				Name:          "span",
+				Kind:          tt.kind,
+			})
+			assert.Equal(t, tt.want, result.Decision)
+		})
+	}
+
+	assert.Equal(t, "RootClientSpanFilter{AlwaysOnSampler}", filter.Description())
+}
+
+func TestNewResourceKeepsValidAttributesWhenSomeAreMalformed(t *testing.T) {
+	t.Setenv("OTEL_SERVICE_NAME", "")
+	// "region" has no value, which the SDK reports as a partial resource.
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment.name=staging,region")
+
+	log, sink := newRecordingLogger()
+	res, err := newResource(context.Background(), Config{ServiceName: "partial-test", Logger: log})
+	require.NoError(t, err)
+
+	attrs := attributeMap(res.Attributes())
+	assert.Equal(t, "staging", attrs["deployment.environment.name"])
+	assert.Equal(t, "partial-test", attrs["service.name"])
+	assert.True(t, sink.logged("malformed and ignored"))
 }
 
 func TestNewResource(t *testing.T) {
