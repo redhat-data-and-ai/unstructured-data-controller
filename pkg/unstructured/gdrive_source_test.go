@@ -110,6 +110,8 @@ type memStore struct {
 	// failPrefix limits storeErr to paths under it, when set.
 	failPrefix string
 	stores     int
+	deleteErrs map[string]error
+	deletes    int
 }
 
 func newMemStore() *memStore { return &memStore{files: map[string][]byte{}} }
@@ -153,6 +155,17 @@ func (m *memStore) ListFilesInPath(_ context.Context, prefix string) ([]string, 
 	}
 	slices.Sort(paths)
 	return paths, nil
+}
+
+func (m *memStore) Delete(_ context.Context, filePath string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.deleteErrs[filePath]; err != nil {
+		return err
+	}
+	delete(m.files, filePath)
+	m.deletes++
+	return nil
 }
 
 func (m *memStore) storeCount() int {
@@ -336,6 +349,9 @@ func TestGDriveSyncRewritesNothingWhenNothingChanged(t *testing.T) {
 
 	if source.MetadataWritten != 0 || store.storeCount() != storesAfterFirst {
 		t.Errorf("a repeat crawl wrote %d files", store.storeCount()-storesAfterFirst)
+	}
+	if store.deletes != 0 {
+		t.Errorf("a repeat crawl deleted %d files", store.deletes)
 	}
 	if client.downloadCount() != 1 {
 		t.Errorf("downloads = %d, want the unchanged file fetched once", client.downloadCount())
@@ -879,6 +895,19 @@ func TestDriveRecordPath(t *testing.T) {
 			},
 			"f.pdf.json",
 		},
+		{
+			"a Sheet",
+			gdrive.CrawlRecord{Kind: gdrive.KindFile, FileID: "f", FileName: "Budget", MimeType: sheetMimeType},
+			"f.xlsx.json",
+		},
+		{
+			"an uploaded .ods, exported as xlsx",
+			gdrive.CrawlRecord{
+				Kind: gdrive.KindFile, FileID: "f", FileName: "budget.ods",
+				MimeType: "application/vnd.oasis.opendocument.spreadsheet",
+			},
+			"f.xlsx.json",
+		},
 		{"a folder", gdrive.CrawlRecord{Kind: gdrive.KindFolder, FileID: "d"}, "d.folder.json"},
 		{"a shortcut", gdrive.CrawlRecord{Kind: gdrive.KindShortcut, FileID: "s"}, "s.shortcut.json"},
 		{
@@ -1241,5 +1270,108 @@ func TestGDriveSyncDeniedRootSeenUnderAnotherRootKeepsItsPermissions(t *testing.
 	}
 	if permissionsOf(store, "rootA") == "[]" {
 		t.Error("a folder seen successfully must not be denied to everyone")
+	}
+}
+
+const sheetMimeType = "application/vnd.google-apps.spreadsheet"
+
+// seedPDFCopy stores a Sheet's content and record where crawls that exported
+// Sheets as PDF left them.
+func seedPDFCopy(t *testing.T, store *memStore, fileID string) {
+	t.Helper()
+	record := newDriveItemRecord(fileRecord(fileID, "Budget", sheetMimeType, t1))
+	record.RawFileMetadata = RawFileMetadata{FilePath: testOutputDir + fileID + ".pdf", UID: fileID + ":" + t1}
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatalf("marshalling record: %v", err)
+	}
+	store.files[testOutputDir+fileID+".pdf"] = []byte("%PDF")
+	store.files[testOutputDir+fileID+".pdf.json"] = data
+}
+
+// driveFilesOf returns the names stored for fileID outside the permissions
+// directory, sorted.
+func driveFilesOf(store *memStore, fileID string) []string {
+	var names []string
+	for filePath := range store.files {
+		if name := strings.TrimPrefix(filePath, testOutputDir); strings.HasPrefix(name, fileID+".") {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// A Sheet once exported as PDF moves to .xlsx, and the PDF copy must go or the
+// Sheet is published twice.
+func TestGDriveSyncReplacesASheetsPDFCopy(t *testing.T) {
+	client := newFakeDriveClient()
+	client.content["s1"] = []byte("PK")
+	client.crawls["root"] = crawlOf(rootRecord("root"), fileRecord("s1", "Budget", sheetMimeType, t1))
+	store := newMemStore()
+	seedPDFCopy(t, store, "s1")
+
+	stored := runSync(t, newTestSource(client, newClock()), store)
+
+	if got, want := driveFilesOf(store, "s1"), []string{"s1.xlsx", "s1.xlsx.json"}; !slices.Equal(got, want) {
+		t.Errorf("files = %v, want %v", got, want)
+	}
+	if len(stored) != 1 || stored[0].FilePath != testOutputDir+"s1.xlsx" {
+		t.Errorf("stored = %+v, want only the xlsx copy", stored)
+	}
+	if permissionsOf(store, "s1") == "" {
+		t.Error("the permission file is shared by both paths and must stay")
+	}
+}
+
+func TestGDriveSyncKeepsASheetsPDFCopyUntilTheXLSXIsStored(t *testing.T) {
+	client := newFakeDriveClient()
+	client.downloadErrs["s1"] = &googleapi.Error{Code: http.StatusInternalServerError}
+	client.crawls["root"] = crawlOf(rootRecord("root"), fileRecord("s1", "Budget", sheetMimeType, t1))
+	store := newMemStore()
+	seedPDFCopy(t, store, "s1")
+	source := newTestSource(client, newClock())
+
+	runSync(t, source, store)
+
+	want := []string{"s1.pdf", "s1.pdf.json", "s1.xlsx.json"}
+	if got := driveFilesOf(store, "s1"); !slices.Equal(got, want) {
+		t.Fatalf("after a failed export, files = %v, want %v", got, want)
+	}
+
+	delete(client.downloadErrs, "s1")
+	client.content["s1"] = []byte("PK")
+	runSync(t, source, store)
+
+	if got, want := driveFilesOf(store, "s1"), []string{"s1.xlsx", "s1.xlsx.json"}; !slices.Equal(got, want) {
+		t.Errorf("after the retry, files = %v, want %v", got, want)
+	}
+}
+
+func TestGDriveSyncKeepsTheOldRecordWhileItsContentCannotBeDeleted(t *testing.T) {
+	client := newFakeDriveClient()
+	client.content["s2"] = []byte("PK")
+	client.crawls["root"] = crawlOf(rootRecord("root"), fileRecord("s2", "Budget", sheetMimeType, t1))
+	store := newMemStore()
+	seedPDFCopy(t, store, "s2")
+	deleteErr := errors.New("bucket unavailable")
+	store.deleteErrs = map[string]error{testOutputDir + "s2.pdf": deleteErr}
+	source := newTestSource(client, newClock())
+
+	_, err := source.sync(context.Background(), store)
+
+	if !errors.Is(err, deleteErr) {
+		t.Fatalf("sync error = %v, want the delete failure", err)
+	}
+	want := []string{"s2.pdf", "s2.pdf.json", "s2.xlsx", "s2.xlsx.json"}
+	if got := driveFilesOf(store, "s2"); !slices.Equal(got, want) {
+		t.Fatalf("files = %v, want %v: no record may go while its content stays", got, want)
+	}
+
+	store.deleteErrs = nil
+	runSync(t, source, store)
+
+	if got, want := driveFilesOf(store, "s2"), []string{"s2.xlsx", "s2.xlsx.json"}; !slices.Equal(got, want) {
+		t.Errorf("after the retry, files = %v, want %v", got, want)
 	}
 }

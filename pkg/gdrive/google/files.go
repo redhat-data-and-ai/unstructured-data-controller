@@ -47,8 +47,10 @@ const googleAppsMimePrefix = "application/vnd.google-apps."
 var googleWorkspaceExportURLs = map[string]string{
 	"application/vnd.google-apps.document": "" +
 		"https://docs.google.com/document/d/%s/export?format=pdf",
-	"application/vnd.google-apps.spreadsheet": "" +
-		"https://docs.google.com/spreadsheets/d/%s/export?format=pdf",
+	// Not PDF: that fits each tab to the page width, shrinking a wide tab's
+	// text past what a parser can read.
+	sheetsMimeType: "" +
+		"https://docs.google.com/spreadsheets/d/%s/export?format=xlsx",
 	"application/vnd.google-apps.presentation": "" +
 		"https://docs.google.com/presentation/d/%s/export?format=pdf",
 	"application/vnd.google-apps.drawing": "" +
@@ -56,7 +58,7 @@ var googleWorkspaceExportURLs = map[string]string{
 }
 
 // workspaceCompatibleFormats lists uploaded MIME types that can
-// be exported as PDF via Google Docs editor URLs. Only Office
+// be exported via Google Docs editor URLs. Only Office
 // and OpenDocument formats are supported — text/csv, images,
 // and other importable formats return HTTP 400 from the export
 // endpoint even though Drive's importFormats claims support.
@@ -76,8 +78,33 @@ var workspaceCompatibleFormats = map[string]bool{
 	"application/rtf": true, // .rtf
 }
 
+const sheetsMimeType = "application/vnd.google-apps.spreadsheet"
+
+// uploadedSpreadsheetTypes are the workspaceCompatibleFormats exported through
+// Sheets.
+var uploadedSpreadsheetTypes = map[string]bool{
+	"application/vnd.ms-excel": true,
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": true,
+	"application/vnd.oasis.opendocument.spreadsheet":                    true,
+}
+
+// StoredExtension returns the extension of what DownloadFile returns for this
+// MIME type, or "" to keep the file name's own: ".xlsx" for spreadsheets and
+// ".pdf" for other native Workspace files. Uploaded Docs and Slides formats are
+// exported as PDF too but keep their own; docling recognises those by content.
+func StoredExtension(mimeType string) string {
+	switch {
+	case mimeType == sheetsMimeType || uploadedSpreadsheetTypes[mimeType]:
+		return ".xlsx"
+	case strings.HasPrefix(mimeType, googleAppsMimePrefix):
+		return ".pdf"
+	default:
+		return ""
+	}
+}
+
 // Downloadable reports whether DownloadFile can fetch a file of this MIME
-// type: any uploaded file, and the native Workspace types that export to PDF.
+// type: any uploaded file, and the native Workspace types that export.
 func Downloadable(mimeType string) bool {
 	if _, ok := googleWorkspaceExportURLs[mimeType]; ok {
 		return true
@@ -191,10 +218,11 @@ func (c *Client) GetFileMetadata(
 // cases in order:
 //
 //  1. Native Google Workspace files (Docs, Sheets, Slides,
-//     Drawings) — exported as PDF via direct Docs editor URLs.
+//     Drawings) - exported via direct Docs editor URLs, Sheets as
+//     xlsx and the rest as PDF.
 //  2. Uploaded files that Google can open in a Workspace editor
-//     (DOCX, XLSX, PPTX, etc.) — also exported as PDF via Docs
-//     editor URLs, determined by Drive importFormats.
+//     (DOCX, XLSX, PPTX, etc.) - exported the same way, through
+//     the editor Drive importFormats names.
 //  3. All other files — downloaded as raw binary via Drive API.
 //
 // The caller must close the returned ReadCloser.
@@ -225,7 +253,7 @@ func (c *Client) DownloadFile(
 			return nil, fmt.Errorf(
 				"failed to export file %s: %w", fileID, dlErr)
 		}
-		logger.Info("file exported as PDF",
+		logger.Info("Workspace file exported",
 			"fileName", meta.Name,
 			"timeElapsed", time.Since(start),
 		)
@@ -239,7 +267,7 @@ func (c *Client) DownloadFile(
 	}
 
 	// Case 2: Uploaded file that Google can open in a Workspace
-	// editor (DOCX, XLSX, PPTX, etc.) — export as PDF via the
+	// editor (DOCX, XLSX, PPTX, etc.) - export it via the
 	// Docs editor URL instead of downloading raw binary.
 	if exportURL := c.resolveWorkspaceCompatibleExportURL(
 		ctx, fileID, meta.MimeType); exportURL != "" {
@@ -255,7 +283,7 @@ func (c *Client) DownloadFile(
 				"failed to export compatible file %s: %w",
 				fileID, dlErr)
 		}
-		logger.Info("Workspace-compatible file exported as PDF",
+		logger.Info("Workspace-compatible file exported",
 			"fileName", meta.Name,
 			"originalMimeType", meta.MimeType,
 			"timeElapsed", time.Since(start),
