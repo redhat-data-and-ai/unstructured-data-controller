@@ -309,7 +309,7 @@ func (c *ControllerConfig) UpdateStatus(err error) {
 		c.Status.LastAppliedGeneration = c.Generation
 	} else {
 		condition.Status = metav1.ConditionFalse
-		condition.Message = err.Error()
+		condition.Message = BoundConditionMessage(err.Error())
 		condition.Reason = "ReconcileFailed"
 	}
 
