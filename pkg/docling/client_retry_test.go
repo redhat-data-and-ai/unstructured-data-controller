@@ -59,8 +59,7 @@ func TestGetConvertedFileMapsOnlyAPoll404ToTaskNotFound(t *testing.T) {
 		wantNotFound   bool
 		wantHTTPStatus int
 		// taskEnded is set only where the response proves the task is over, so
-		// freeing its slot is correct. A failed poll proves nothing, so that row
-		// makes no claim about the slot either way.
+		// its slot is freed. A failed poll proves nothing, so the slot is kept.
 		taskEnded bool
 	}{
 		{name: "poll 404 means docling lost the task", pollStatus: http.StatusNotFound,
@@ -104,9 +103,43 @@ func TestGetConvertedFileMapsOnlyAPoll404ToTaskNotFound(t *testing.T) {
 			}
 			if test.taskEnded {
 				requireSlotFree(t, client)
+			} else {
+				assert.False(t, client.ClientConfig.sem.TryAcquire(1), "the slot of a task still running was released")
 			}
 		})
 	}
+}
+
+func TestGetConvertedFileReportsAPolledFailureAsAStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeStatus(t, w, TaskStatusFailure)
+	}))
+	defer server.Close()
+
+	client := NewClientFromURL(&ClientConfig{URL: server.URL, MaxConcurrentRequests: 1, RetryPolicy: &noRetry})
+	require.True(t, client.ClientConfig.sem.TryAcquire(1), "taking the slot the submit would hold")
+	client.acquiredTasks.Store("task-1", true)
+
+	status, resp, err := client.GetConvertedFile(context.Background(), "task-1")
+	require.NoError(t, err)
+	assert.Equal(t, TaskStatusFailure, status)
+	assert.Nil(t, resp)
+	requireSlotFree(t, client)
+}
+
+func TestConvertFileRejectsAResponseWithNoTaskID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := w.Write([]byte(`{"task_status":"pending"}`)); err != nil {
+			t.Errorf("writing submit response: %v", err)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClientFromURL(&ClientConfig{URL: server.URL, MaxConcurrentRequests: 1, RetryPolicy: &noRetry})
+
+	_, err := client.ConvertFile(context.Background(), "https://bucket.invalid/a.pdf", DoclingConfig{})
+	require.EqualError(t, err, "docling accepted the conversion request but returned no task id")
+	requireSlotFree(t, client)
 }
 
 func TestTaskSubmitIsNotRetried(t *testing.T) {

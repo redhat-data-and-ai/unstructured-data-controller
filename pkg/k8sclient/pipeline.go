@@ -375,21 +375,29 @@ func (c *Client) GetFileStatusQueryConfig(
 		Name:      name,
 	}, pipeline)
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: %q", ErrPipelineNotFound, name)
+		}
 		return nil, fmt.Errorf("failed to get pipeline %q: %w", name, err)
 	}
 	return fileStatusQueryConfig(pipeline)
 }
 
 // fileStatusQueryConfig splits the pipeline's stages that record their files in
-// Snowflake into the source, the first SourceCrawler among them wherever the
-// spec lists it, and the rest in pipeline order. Errors if no SourceCrawler
-// stage records its files.
+// Snowflake into the source, its one SourceCrawler wherever the spec lists it,
+// and the rest in pipeline order. Errors unless exactly one SourceCrawler
+// stage records its files, since every other stage is joined to its files.
 func fileStatusQueryConfig(pipeline *operatorv1alpha1.UnstructuredDataPipeline) (*filestatus.QueryConfig, error) {
-	sourceIndex := slices.IndexFunc(pipeline.Spec.Stages, func(stage operatorv1alpha1.PipelineStage) bool {
+	isSource := func(stage operatorv1alpha1.PipelineStage) bool {
 		return stage.Type == operatorv1alpha1.StageTypeSourceCrawler && recordsFilesInSnowflake(stage)
-	})
+	}
+	sourceIndex := slices.IndexFunc(pipeline.Spec.Stages, isSource)
 	if sourceIndex < 0 {
 		return nil, fmt.Errorf("pipeline %q has no SourceCrawler stage with a Snowflake query config", pipeline.Name)
+	}
+	if slices.ContainsFunc(pipeline.Spec.Stages[sourceIndex+1:], isSource) {
+		return nil, fmt.Errorf("pipeline %q has more than one SourceCrawler stage with a Snowflake query config, "+
+			"which file status does not support", pipeline.Name)
 	}
 	source := pipeline.Spec.Stages[sourceIndex]
 

@@ -113,13 +113,32 @@ func (r *VectorEmbeddingsGeneratorReconciler) Reconcile(ctx context.Context, req
 		return r.handleError(ctx, vectorEmbeddingsGeneratorCR, err)
 	}
 
+	var failuresStored int64
 	filesProcessed, embeddingErrors := embedFiles(ctx, filePaths, func(chunksFilePath string) (bool, error) {
 		processed, err := processChunkedFile(ctx, chunksFilePath, vectorEmbeddingsGeneratorCR, inputPath, outputPath, fs)
-		if err != nil {
-			storeEmbeddingFailure(ctx, fs, vectorEmbeddingsGeneratorCR, chunksFilePath, inputPath, outputPath, err)
+		if err == nil {
+			return processed, nil
 		}
-		return processed, err
+		reason := "embedding failed"
+		if embedding.Unavailable(err) {
+			reason = "embedding failed: embedding service unavailable"
+		}
+		written, storeErr := storeEmbeddingFailure(ctx, fs, vectorEmbeddingsGeneratorCR, chunksFilePath, inputPath, outputPath, reason)
+		if written {
+			failuresStored++
+		}
+		return processed, errors.Join(err, storeErr)
 	})
+
+	// Recorded before the error return, which would otherwise drop the count.
+	filesProcessed += failuresStored
+	if filesProcessed > 0 {
+		if err := controllerutils.StatusPatch(ctx, r.Client, vectorEmbeddingsGeneratorCR, func() {
+			vectorEmbeddingsGeneratorCR.Status.FilesProcessed += filesProcessed
+		}); err != nil {
+			return r.handleError(ctx, vectorEmbeddingsGeneratorCR, err)
+		}
+	}
 
 	// embedFiles has already logged each file's error, so only a summary goes up.
 	if len(embeddingErrors) > 0 {
@@ -130,7 +149,6 @@ func (r *VectorEmbeddingsGeneratorReconciler) Reconcile(ctx context.Context, req
 	// all done, let's update the status to ready
 	successMessage := fmt.Sprintf("successfully reconciled vector embeddings generator: %s", vectorEmbeddingsGeneratorCR.Name)
 	if err := controllerutils.StatusPatch(ctx, r.Client, vectorEmbeddingsGeneratorCR, func() {
-		vectorEmbeddingsGeneratorCR.Status.FilesProcessed += filesProcessed
 		vectorEmbeddingsGeneratorCR.UpdateStatus(successMessage, nil)
 	}); err != nil {
 		logger.Error(err, "failed to update VectorEmbeddingsGenerator CR status", "namespace", vectorEmbeddingsGeneratorCR.Namespace, "name", vectorEmbeddingsGeneratorCR.Name)
@@ -168,19 +186,15 @@ func embedFiles(ctx context.Context, filePaths []string, process func(string) (b
 	return filesProcessed, embeddingErrors
 }
 
-// storeEmbeddingFailure records embedErr in the embeddings output so file status can report it.
-// A failure record has no embeddings, so needsEmbedding retries the file on the next reconcile.
-func storeEmbeddingFailure(ctx context.Context, fs *filestore.FileStore, vectorEmbeddingsGeneratorCR *operatorv1alpha1.VectorEmbeddingsGenerator, chunksFilePath, inputPath, outputPath string, embedErr error) {
-	logger := log.FromContext(ctx)
+// storeEmbeddingFailure records reason in the embeddings output so file status can report it,
+// and reports whether it wrote. reason is shown to every reader of the pipeline, so it must not
+// carry a raw error. A failure record has no embeddings, so needsEmbedding retries the file.
+func storeEmbeddingFailure(ctx context.Context, fs *filestore.FileStore, vectorEmbeddingsGeneratorCR *operatorv1alpha1.VectorEmbeddingsGenerator, chunksFilePath, inputPath, outputPath, reason string) (bool, error) {
 	vegConfig := vectorEmbeddingsGeneratorCR.Spec.VectorEmbeddingsGeneratorConfig
 	failedPath := unstructured.RemapToOutputDir(chunksFilePath, inputPath, outputPath)
-	if hasUsableOutput(ctx, fs, failedPath, hasEmbeddings) {
-		return
-	}
-	raw, readErr := fs.Retrieve(ctx, chunksFilePath)
-	if readErr != nil {
-		logger.Error(readErr, "not recording embedding failure, chunks file unreadable", "file", chunksFilePath)
-		return
+	raw, err := fs.Retrieve(ctx, chunksFilePath)
+	if err != nil {
+		return false, fmt.Errorf("reading %s to record an embedding failure: %w", chunksFilePath, err)
 	}
 	var convertedFileMetadata *unstructured.ConvertedFileMetadata
 	var chunkFileMetadata *unstructured.ChunksFileMetadata
@@ -199,15 +213,11 @@ func storeEmbeddingFailure(ctx context.Context, fs *filestore.FileStore, vectorE
 				ModelName:               vegConfig.ModelName,
 				NomicEmbedTextV15Config: vegConfig.NomicEmbedTextV15Config,
 				GeminiEmbedding2Config:  vegConfig.GeminiEmbedding2Config,
-				Error:                   embedErr.Error(),
+				Error:                   reason,
 			},
 		},
 	}
-	if failedBytes, marshalErr := json.Marshal(failedEmbed); marshalErr == nil {
-		if storeErr := fs.Store(ctx, failedPath, failedBytes); storeErr != nil {
-			logger.Error(storeErr, "failed to store failed embedding status", "file", chunksFilePath)
-		}
-	}
+	return storeFailureRecord(ctx, fs, failedPath, failedEmbed, hasEmbeddings)
 }
 
 func processChunkedFile(ctx context.Context, chunksFilePath string, vectorEmbeddingsGeneratorCR *operatorv1alpha1.VectorEmbeddingsGenerator, inputPath, outputPath string, fs *filestore.FileStore) (bool, error) {

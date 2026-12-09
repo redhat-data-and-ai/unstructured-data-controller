@@ -113,48 +113,27 @@ func queryRows[T any](ctx context.Context, oauthToken, query string, args ...any
 func queryRowsIn[T any](
 	ctx context.Context, oauthToken, database, schema, query string, args ...any,
 ) ([]T, error) {
-	var lastErr error
-	for attempt := range maxQueryRetries {
-		// each attempt opens a fresh connection, which gets new pre-signed S3 URLs
-		results, err := executeQuery[T](ctx, oauthToken, database, schema, query, args...)
-		if err != nil {
-			lastErr = err
-			// non-network errors (e.g. syntax, auth) won't benefit from retry
-			if !isRetryableError(err) {
-				return nil, err
-			}
-			// backoff before next attempt: 3s, 6s
-			if attempt < maxQueryRetries-1 {
-				select {
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				case <-time.After(time.Duration(attempt+1) * 3 * time.Second):
-				}
-			}
-			continue
-		}
-		return results, nil
-	}
-	return nil, fmt.Errorf("failed after %d attempts: %w", maxQueryRetries, lastErr)
+	return queryIn(ctx, oauthToken, database, schema, query, scanRows[T], args...)
 }
 
-// queryWithFunc is like queryRows but accepts a custom scanner for queries
-// whose columns are not known at compile time. It retries for the same reasons
-// as queryRows: each attempt opens a fresh connection for new result URLs, only
-// retryable errors are retried, and the backoff grows 3s then 6s.
-func queryWithFunc[T any](
-	ctx context.Context, oauthToken, query string,
-	scanFn func(*sql.Rows) (T, error), args ...any,
+// queryIn runs a query in a session with database and schema set, and returns
+// what scan reads from its rows. It retries as queryRows describes.
+func queryIn[T any](
+	ctx context.Context, oauthToken, database, schema, query string,
+	scan func(*sql.Rows) (T, error), args ...any,
 ) (T, error) {
 	var zero T
 	var lastErr error
 	for attempt := range maxQueryRetries {
-		result, err := executeQueryWithFunc(ctx, oauthToken, query, scanFn, args...)
+		// each attempt opens a fresh connection, which gets new pre-signed S3 URLs
+		result, err := executeQuery(ctx, oauthToken, database, schema, query, scan, args...)
 		if err != nil {
 			lastErr = err
+			// non-network errors (e.g. syntax, auth) won't benefit from retry
 			if !isRetryableError(err) {
 				return zero, err
 			}
+			// backoff before next attempt: 3s, 6s
 			if attempt < maxQueryRetries-1 {
 				select {
 				case <-ctx.Done():
@@ -169,12 +148,13 @@ func queryWithFunc[T any](
 	return zero, fmt.Errorf("failed after %d attempts: %w", maxQueryRetries, lastErr)
 }
 
-func executeQueryWithFunc[T any](
-	ctx context.Context, oauthToken, query string,
-	scanFn func(*sql.Rows) (T, error), args ...any,
+// executeQuery runs a single query attempt: open connection, query, scan, close.
+func executeQuery[T any](
+	ctx context.Context, oauthToken, database, schema, query string,
+	scan func(*sql.Rows) (T, error), args ...any,
 ) (T, error) {
 	var zero T
-	db, err := openConnectionIn(oauthToken, "", "")
+	db, err := openConnectionIn(oauthToken, database, schema)
 	if err != nil {
 		return zero, err
 	}
@@ -186,24 +166,5 @@ func executeQueryWithFunc[T any](
 	}
 	defer func() { _ = rows.Close() }()
 
-	return scanFn(rows)
-}
-
-// executeQuery runs a single query attempt: open connection, query, scan, close.
-func executeQuery[T any](
-	ctx context.Context, oauthToken, database, schema, query string, args ...any,
-) ([]T, error) {
-	db, err := openConnectionIn(oauthToken, database, schema)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = db.Close() }()
-
-	rows, err := db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("query failed: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	return scanRows[T](rows)
+	return scan(rows)
 }

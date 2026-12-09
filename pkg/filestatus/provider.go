@@ -73,6 +73,9 @@ const (
 	// StageNotReached means the stage has no record of the file, because the
 	// file has not got that far or never will.
 	StageNotReached StageState = "not_reached"
+	// StageNotApplicable is a later stage for a folder or shortcut, which
+	// only the source stage records.
+	StageNotApplicable StageState = "not_applicable"
 	// StageInaccessible, StageDeleted and StageSkipped come from a source
 	// record's own status. Only inaccessible counts as failed.
 	StageInaccessible StageState = "inaccessible"
@@ -113,15 +116,6 @@ type FileStatusParams struct {
 	PageSize int
 }
 
-type FileListResult struct {
-	FileID   string `json:"file_id" db:"file_id"`
-	FilePath string `json:"file_path" db:"file_path"`
-	FileName string `json:"file_name" db:"file_name"`
-	FileURL  string `json:"file_url" db:"file_url"`
-	Kind     string `json:"kind" db:"item_kind"`
-}
-
 type StatusQuerier interface {
 	GetFileProcessingStatus(ctx context.Context, qc QueryConfig, params FileStatusParams) (*FileStatusResult, error)
-	ListPipelineFiles(ctx context.Context, stage StageMV, limit int) ([]FileListResult, error)
 }

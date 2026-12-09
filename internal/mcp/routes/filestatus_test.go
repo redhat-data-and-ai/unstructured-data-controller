@@ -1,0 +1,130 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package routes
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/auth"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/filestatus"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/k8sclient"
+)
+
+type fakeResolver struct{ err error }
+
+func (f fakeResolver) GetFileStatusQueryConfig(_ context.Context, _ string) (*filestatus.QueryConfig, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &filestatus.QueryConfig{ProviderType: filestatus.StatusQuerierTypeSnowflake}, nil
+}
+
+type fakeQuerier struct {
+	err    error
+	params filestatus.FileStatusParams
+}
+
+func (f *fakeQuerier) GetFileProcessingStatus(
+	_ context.Context, _ filestatus.QueryConfig, params filestatus.FileStatusParams,
+) (*filestatus.FileStatusResult, error) {
+	f.params = params
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &filestatus.FileStatusResult{TotalFiles: 2, Files: []filestatus.FileStatus{}}, nil
+}
+
+func TestFileStatusHandler(t *testing.T) {
+	internalErr := errors.New("dial tcp 10.0.0.7:443: connection refused")
+
+	tests := []struct {
+		name        string
+		pipeline    string
+		query       string
+		noToken     bool
+		resolver    fakeResolver
+		querier     *fakeQuerier
+		querierErr  error
+		wantStatus  int
+		wantBody    string
+		wantPage    int
+		wantPerPage int
+	}{
+		{name: "pipeline_name is required", wantStatus: http.StatusBadRequest,
+			wantBody: `{"error":"pipeline_name is required"}`},
+		{name: "a request with no token is refused", pipeline: "docs", noToken: true,
+			wantStatus: http.StatusUnauthorized, wantBody: `{"error":"oauth token not found"}`},
+		{name: "a missing pipeline is 404", pipeline: "docs",
+			resolver:   fakeResolver{err: fmt.Errorf("%w: %q", k8sclient.ErrPipelineNotFound, "docs")},
+			wantStatus: http.StatusNotFound, wantBody: `{"error":"pipeline \"docs\" not found"}`},
+		{name: "an unreadable pipeline is 500", pipeline: "docs", resolver: fakeResolver{err: internalErr},
+			wantStatus: http.StatusInternalServerError, wantBody: `{"error":"pipeline \"docs\" is misconfigured"}`},
+		{name: "a non-numeric page is refused", pipeline: "docs", query: "page=x",
+			wantStatus: http.StatusBadRequest, wantBody: `{"error":"invalid page parameter"}`},
+		{name: "a page size above the maximum is refused", pipeline: "docs", query: "page_size=1001",
+			wantStatus: http.StatusBadRequest,
+			wantBody:   `{"error":"page and page_size must not be negative, and page_size must be at most 1000"}`},
+		{name: "an unknown status is refused", pipeline: "docs", query: "status=bogus",
+			wantStatus: http.StatusBadRequest,
+			wantBody:   `{"error":"invalid status \"bogus\": use succeeded, failed, inaccessible, deleted or skipped"}`},
+		{name: "an unsupported provider is 500", pipeline: "docs", querierErr: internalErr,
+			wantStatus: http.StatusInternalServerError,
+			wantBody:   `{"error":"pipeline \"docs\" has an unsupported status provider"}`},
+		{name: "a failed query does not pass its cause on", pipeline: "docs", querier: &fakeQuerier{err: internalErr},
+			wantStatus: http.StatusInternalServerError,
+			wantBody:   `{"error":"unable to retrieve file processing status, please try again later"}`},
+		{name: "the status is returned for the page asked for", pipeline: "docs", query: "page=2&page_size=10",
+			wantStatus: http.StatusOK,
+			wantBody:   `{"pipeline_name":"docs","total_files":2,"failed_files":0,"source_type":"","files":[]}`,
+			wantPage:   2, wantPerPage: 10},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			querier := test.querier
+			if querier == nil {
+				querier = &fakeQuerier{}
+			}
+			handler := NewFileStatusHandler(test.resolver,
+				func(filestatus.StatusQuerierType) (filestatus.StatusQuerier, error) { return querier, test.querierErr },
+				slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+			request := httptest.NewRequest(http.MethodGet, "/api/v1/pipelines/x/files?"+test.query, nil)
+			request.SetPathValue("pipeline_name", test.pipeline)
+			if !test.noToken {
+				request = request.WithContext(auth.WithAccessToken(request.Context(), "token"))
+			}
+			recorder := httptest.NewRecorder()
+
+			handler.ServeHTTP(recorder, request)
+
+			assert.Equal(t, test.wantStatus, recorder.Code)
+			assert.JSONEq(t, test.wantBody, recorder.Body.String())
+			assert.Equal(t, test.wantPage, querier.params.Page)
+			assert.Equal(t, test.wantPerPage, querier.params.PageSize)
+		})
+	}
+}

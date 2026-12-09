@@ -124,6 +124,7 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			S3Client:  sourceS3Client,
 			Bucket:    sourceCrawlerConfig.S3Config.Bucket,
 			Region:    sourceAWSConfig.Region,
+			Endpoint:  sourceAWSConfig.Endpoint,
 			Prefix:    sourceCrawlerConfig.S3Config.Prefix,
 			OutputDir: outputDir,
 		}
@@ -481,6 +482,7 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 			RepoURL:     repo.Repo,
 			RepoSlug:    slug,
 			Revision:    revision,
+			Provider:    gitConfig.Provider,
 		}
 
 		storedFiles, syncErr := gitSource.SyncFilesToFilestore(ctx, fs)

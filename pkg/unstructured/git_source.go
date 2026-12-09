@@ -26,6 +26,7 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/filestore"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gitclient"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/pathfilter"
@@ -40,6 +41,7 @@ type GitSource struct {
 	RepoURL     string
 	RepoSlug    string
 	Revision    string
+	Provider    v1alpha1.GitProvider
 }
 
 func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.FileStore) ([]RawFileMetadata, error) {
@@ -72,7 +74,7 @@ func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.File
 			FilePath:   path.Join(g.RepoSlug, entry.Path),
 			UID:        entry.Hash,
 			FileName:   path.Base(entry.Path),
-			FileURL:    fmt.Sprintf("%s/-/blob/%s/%s", g.RepoURL, g.Revision, entry.Path),
+			FileURL:    g.fileURL(entry.Path),
 			SourceType: "git",
 		}
 
@@ -116,6 +118,16 @@ func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.File
 	}
 
 	return storedFiles, nil
+}
+
+// fileURL links to a file on its host, or is empty for a host whose link
+// format is not known.
+func (g *GitSource) fileURL(filePath string) string {
+	if g.Provider != v1alpha1.GitProviderGitLab {
+		return ""
+	}
+	repoURL := strings.TrimSuffix(strings.TrimSuffix(g.RepoURL, "/"), ".git")
+	return fmt.Sprintf("%s/-/blob/%s/%s", repoURL, escapePath(g.Revision), escapePath(filePath))
 }
 
 func (*GitSource) storeFile(
@@ -167,5 +179,6 @@ func (*GitSource) storeFile(
 		return false, fmt.Errorf("failed to store metadata for %s: %w", storagePath, err)
 	}
 
-	return contentChanged, nil
+	// A metadata-only rewrite still has to be synced downstream, so it counts as stored.
+	return true, nil
 }

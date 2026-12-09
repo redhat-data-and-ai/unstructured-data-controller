@@ -1,0 +1,161 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/docling"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/unstructured"
+)
+
+type fakeOutputs struct {
+	files       map[string]string
+	existsErr   error
+	retrieveErr error
+	storeErr    error
+}
+
+func (f fakeOutputs) Exists(_ context.Context, filePath string) (bool, error) {
+	_, ok := f.files[filePath]
+	return ok, f.existsErr
+}
+
+func (f fakeOutputs) Retrieve(_ context.Context, filePath string) ([]byte, error) {
+	return []byte(f.files[filePath]), f.retrieveErr
+}
+
+func (f fakeOutputs) Store(_ context.Context, filePath string, data []byte) error {
+	if f.storeErr == nil {
+		f.files[filePath] = string(data)
+	}
+	return f.storeErr
+}
+
+// A failure record may only replace a missing output or a different earlier
+// failure, and is written once, so each new one moves FilesProcessed once.
+func TestStoreFailureRecord(t *testing.T) {
+	stored := func(body string) fakeOutputs { return fakeOutputs{files: map[string]string{"out": body}} }
+	record := map[string]string{"error": "boom"}
+	const recordJSON = `{"error":"boom"}`
+	timeout := errors.New("timeout")
+
+	tests := []struct {
+		name      string
+		store     fakeOutputs
+		usable    func([]byte) bool
+		wantWrite bool
+		wantErr   string
+		wantFile  string
+	}{
+		{name: "written when there is no output", store: fakeOutputs{files: map[string]string{}}, usable: hasConvertedContent,
+			wantWrite: true, wantFile: recordJSON},
+		{name: "an earlier conversion failure is replaced",
+			store: stored(`{"convertedDocument":{"metadata":{"error":"old"}}}`), usable: hasConvertedContent,
+			wantWrite: true, wantFile: recordJSON},
+		{name: "the same record is not written again", store: stored(recordJSON), usable: hasConvertedContent,
+			wantFile: recordJSON},
+		{name: "a converted file with content is kept",
+			store: stored(`{"convertedDocument":{"content":{"markdown":"# a"}}}`), usable: hasConvertedContent,
+			wantFile: `{"convertedDocument":{"content":{"markdown":"# a"}}}`},
+		{name: "a chunks file with chunks is kept",
+			store: stored(`{"chunksDocument":{"chunks":{"text":["a"]}}}`), usable: hasChunks,
+			wantFile: `{"chunksDocument":{"chunks":{"text":["a"]}}}`},
+		{name: "an earlier chunking failure is replaced",
+			store: stored(`{"chunksDocument":{"metadata":{"error":"old"}}}`), usable: hasChunks,
+			wantWrite: true, wantFile: recordJSON},
+		{name: "an embeddings file with vectors is kept",
+			store: stored(`{"embeddingDocument":{"embeddings":[{"text":"a"}]}}`), usable: hasEmbeddings,
+			wantFile: `{"embeddingDocument":{"embeddings":[{"text":"a"}]}}`},
+		{name: "an earlier embedding failure is replaced",
+			store: stored(`{"embeddingDocument":{"metadata":{"error":"old"}}}`), usable: hasEmbeddings,
+			wantWrite: true, wantFile: recordJSON},
+		{name: "output that cannot be checked is an error",
+			store: fakeOutputs{files: map[string]string{}, existsErr: timeout}, usable: hasConvertedContent,
+			wantErr: "checking out before recording a failure: timeout"},
+		{name: "output that cannot be read is an error",
+			store: fakeOutputs{files: map[string]string{"out": "x"}, retrieveErr: timeout}, usable: hasConvertedContent,
+			wantErr: "reading out before recording a failure: timeout", wantFile: "x"},
+		{name: "a failed store is an error",
+			store: fakeOutputs{files: map[string]string{}, storeErr: timeout}, usable: hasConvertedContent,
+			wantErr: "storing failure record out: timeout"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			written, err := storeFailureRecord(context.Background(), test.store, "out", record, test.usable)
+			if test.wantErr != "" {
+				require.EqualError(t, err, test.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, test.wantWrite, written)
+			assert.Equal(t, test.wantFile, test.store.files["out"])
+		})
+	}
+}
+
+// The reason is shown to pipeline readers, so it never carries the error text.
+func TestConversionRequestFailureReason(t *testing.T) {
+	refused := errors.New(`Post "http://docling.internal:5001/v1/convert": dial tcp 10.0.0.7:5001: connect: connection refused`)
+	assert.Equal(t, "conversion request failed: docling unavailable", conversionRequestFailureReason(refused))
+	assert.Equal(t, "conversion request rejected: docling returned HTTP 422",
+		conversionRequestFailureReason(fmt.Errorf("submitting: %w",
+			&docling.DoclingHTTPError{StatusCode: 422, Endpoint: "http://docling.internal:5001"})))
+}
+
+// A failure record is labelled with the tool the strategy uses, and must not
+// pass for the finished output of a running job under that same tool.
+func TestChunksAlreadyWrittenIgnoresFailureRecords(t *testing.T) {
+	config := operatorv1alpha1.ChunksGeneratorConfig{Strategy: operatorv1alpha1.ChunkingStrategyDoclingHybrid}
+	job := operatorv1alpha1.ChunkJob{FilePath: "a.json", ChunksGeneratorConfig: config}
+	metadata := &unstructured.ChunksFileMetadata{
+		ChunkingTool: unstructured.ChunkingToolForStrategy(config.Strategy), ChunksGeneratorConfig: config,
+	}
+	stored := func(document unstructured.ChunksDocument) fakeOutputs {
+		data, err := json.Marshal(unstructured.ChunksFile{ChunksDocument: &document})
+		require.NoError(t, err)
+		return fakeOutputs{files: map[string]string{"out": string(data)}}
+	}
+
+	tests := []struct {
+		name  string
+		store fakeOutputs
+		want  bool
+	}{
+		{"chunks from this job's tool and config", stored(unstructured.ChunksDocument{
+			Metadata: metadata, Chunks: &unstructured.Chunks{Text: []string{"a"}}}), true},
+		{"a failure record with the same label", stored(unstructured.ChunksDocument{Metadata: &unstructured.ChunksFileMetadata{
+			ChunkingTool: metadata.ChunkingTool, ChunksGeneratorConfig: config, Error: "chunking failed"}}), false},
+		{"no chunks file yet", fakeOutputs{files: map[string]string{}}, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			written, err := chunksAlreadyWritten(context.Background(), job, "out", test.store)
+			require.NoError(t, err)
+			assert.Equal(t, test.want, written)
+		})
+	}
+}

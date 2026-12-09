@@ -441,6 +441,9 @@ func (c *Client) ConvertFile(
 		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
+	if asyncResponse.TaskID == "" {
+		return nil, errors.New("docling accepted the conversion request but returned no task id")
+	}
 	c.acquiredTasks.Store(asyncResponse.TaskID, true)
 	success = true
 	return &asyncResponse, nil
@@ -484,7 +487,10 @@ func (c *Client) GetConvertedFile(ctx context.Context, taskID string) (TaskStatu
 
 	isValidStatus, taskStatus, err := c.getTaskStatus(ctx, taskID)
 	if err != nil {
-		c.releaseTask(taskID)
+		// A failed poll is no evidence the task ended; only a task docling no longer knows has.
+		if errors.Is(err, ErrTaskNotFound) {
+			c.releaseTask(taskID)
+		}
 		return "", nil, fmt.Errorf("failed to get task status: %w", err)
 	}
 
@@ -493,9 +499,10 @@ func (c *Client) GetConvertedFile(ctx context.Context, taskID string) (TaskStatu
 		return "", nil, fmt.Errorf("invalid task status received for task id: %s", taskID)
 	}
 
+	// Returned as a status, not an error, so the caller counts it as a failed attempt.
 	if taskStatus.TaskStatus == TaskStatusFailure {
 		c.releaseTask(taskID)
-		return "", nil, fmt.Errorf("task failed: task id: %s", taskID)
+		return TaskStatusFailure, nil, nil
 	}
 
 	if taskStatus.TaskStatus == TaskStatusStarted || taskStatus.TaskStatus == TaskStatusPending {

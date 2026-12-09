@@ -17,6 +17,7 @@ limitations under the License.
 package unstructured
 
 import (
+	"net/url"
 	"path"
 	"path/filepath"
 	"slices"
@@ -46,6 +47,16 @@ type RawFileMetadata struct {
 	// Error is empty for a successful item and otherwise starts with the
 	// status, e.g. "inaccessible: ...", so it can be filtered on.
 	Error string `json:"error,omitempty"`
+}
+
+// escapePath path-escapes each segment of a slash-separated path, so a name
+// holding "#" or "?" still links to the whole path.
+func escapePath(slashPath string) string {
+	segments := strings.Split(slashPath, "/")
+	for i, segment := range segments {
+		segments[i] = url.PathEscape(segment)
+	}
+	return strings.Join(segments, "/")
 }
 
 func MetadataPath(rawFilePath string) string {

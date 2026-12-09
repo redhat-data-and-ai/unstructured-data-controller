@@ -459,6 +459,21 @@ func TestFileStatusQueryConfig(t *testing.T) {
 	}, cfg)
 }
 
+// A second crawler's files would be joined to the first crawler's and never listed.
+func TestFileStatusQueryConfig_MoreThanOneSource(t *testing.T) {
+	pipeline := pipelineWithStages(
+		snowflakeStage("crawl-s3", operatorv1alpha1.StageTypeSourceCrawler, "S3_FILES"),
+		snowflakeStage("crawl-git", operatorv1alpha1.StageTypeSourceCrawler, "GIT_FILES"),
+	)
+	pipeline.Name = "two"
+
+	cfg, err := fileStatusQueryConfig(pipeline)
+
+	require.EqualError(t, err, `pipeline "two" has more than one SourceCrawler stage with a Snowflake query config, `+
+		"which file status does not support")
+	assert.Nil(t, cfg)
+}
+
 func TestFileStatusQueryConfig_NoSourceToStartFrom(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -493,4 +508,23 @@ func TestFileStatusQueryConfig_NoSourceToStartFrom(t *testing.T) {
 			assert.Nil(t, cfg)
 		})
 	}
+}
+
+// A missing pipeline is reported with the sentinel, so callers can answer 404
+// rather than treat it as a broken one.
+func TestGetFileStatusQueryConfig(t *testing.T) {
+	const namespace = "pipelines"
+	t.Setenv("UNSTRUCTURED_DATA_CONTROLLER_NAMESPACE", namespace)
+	pipeline := pipelineWithStages(snowflakeStage("crawl", operatorv1alpha1.StageTypeSourceCrawler, "CRAWLED_FILES"))
+	pipeline.Name = "docs"
+	pipeline.Namespace = namespace
+	k8sClient := &Client{client: objectReader{pipeline: pipeline}}
+
+	cfg, err := k8sClient.GetFileStatusQueryConfig(context.Background(), "docs")
+	require.NoError(t, err)
+	assert.Equal(t, "CRAWLED_FILES", cfg.Source.Table)
+
+	cfg, err = k8sClient.GetFileStatusQueryConfig(context.Background(), "missing")
+	require.ErrorIs(t, err, ErrPipelineNotFound)
+	assert.Nil(t, cfg)
 }

@@ -19,6 +19,7 @@ package routes
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/auth"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/filestatus"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/k8sclient"
 )
 
 // queryConfigResolver resolves a pipeline to the stages that record its file status.
@@ -73,9 +75,14 @@ func (h *FileStatusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	qc, err := h.k8sClient.GetFileStatusQueryConfig(r.Context(), pipelineName)
+	if errors.Is(err, k8sclient.ErrPipelineNotFound) {
+		log.Warn("pipeline not found", "error", err)
+		writeJSONError(w, log, fmt.Sprintf("pipeline %q not found", pipelineName), http.StatusNotFound)
+		return
+	}
 	if err != nil {
 		log.Error("failed to get pipeline query config", "error", err)
-		writeJSONError(w, log, fmt.Sprintf("pipeline %q not found or misconfigured", pipelineName), http.StatusNotFound)
+		writeJSONError(w, log, fmt.Sprintf("pipeline %q is misconfigured", pipelineName), http.StatusInternalServerError)
 		return
 	}
 
@@ -107,7 +114,8 @@ func (h *FileStatusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	querier, err := h.newQuerier(qc.ProviderType)
 	if err != nil {
 		log.Error("unsupported status provider", "provider", qc.ProviderType, "error", err)
-		writeJSONError(w, log, fmt.Sprintf("unsupported status provider: %v", err), http.StatusBadRequest)
+		writeJSONError(w, log, fmt.Sprintf("pipeline %q has an unsupported status provider", pipelineName),
+			http.StatusInternalServerError)
 		return
 	}
 

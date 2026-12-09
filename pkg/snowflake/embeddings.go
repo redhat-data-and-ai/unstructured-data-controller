@@ -29,12 +29,11 @@ import (
 // Each has to match a db tag on ChunkResult or the scanner drops it without
 // complaining; TestChunkColumnsMatchTheStruct checks both directions.
 var chunkColumns = []string{
-	"FILE_ID", "FILE_PATH", "CHUNK_INDEX", "CHUNK_TEXT", "CHUNK_ID", "RAW_TEXT", "BLOCK_IDS", "REGIONS",
+	"FILE_ID", "CHUNK_INDEX", "CHUNK_TEXT", "CHUNK_ID", "RAW_TEXT", "BLOCK_IDS", "REGIONS",
 }
 
 type ChunkResult struct {
-	FileID   string `json:"file_id" db:"file_id"`
-	FilePath string `json:"file_path,omitempty" db:"file_path"`
+	FileID string `json:"file_id" db:"file_id"`
 	// ChunkIndex is the chunk's position in the flattened view, which is not
 	// ChunkID. Only ChunkID survives the file being embedded again.
 	ChunkIndex string `json:"chunk_index" db:"chunk_index"`
@@ -63,12 +62,14 @@ type ChunkResult struct {
 	RerankerScore *float64 `json:"reranker_score,omitempty"`
 }
 
+// SearchChunks returns the chunks nearest the vector. Both searches skip
+// failure records, which have no EMBEDDING.
 func SearchChunks(
 	ctx context.Context, oauthToken, database, schema, table, vectorLiteral string, limit int,
 ) ([]ChunkResult, error) {
 	query := fmt.Sprintf(
 		`SELECT `+strings.Join(chunkColumns, ", ")+`, VECTOR_COSINE_SIMILARITY(EMBEDDING, %s::VECTOR(FLOAT,768)) AS score `+
-			`FROM %s.%s.%s ORDER BY score DESC LIMIT %d`,
+			`FROM %s.%s.%s WHERE EMBEDDING IS NOT NULL ORDER BY score DESC LIMIT %d`,
 		vectorLiteral, database, schema, table, limit,
 	)
 
@@ -79,13 +80,13 @@ func SearchChunks(
 	return promoteVariants(chunks), nil
 }
 
-// SearchChunksWithFileFilter performs vector similarity search scoped to files matching the given path pattern.
+// SearchChunksWithFileFilter performs vector similarity search scoped to files matching the given pattern.
 func SearchChunksWithFileFilter(
 	ctx context.Context, oauthToken, database, schema, table, vectorLiteral, filePattern string, limit int,
 ) ([]ChunkResult, error) {
 	query := fmt.Sprintf(
 		`SELECT `+strings.Join(chunkColumns, ", ")+`, VECTOR_COSINE_SIMILARITY(EMBEDDING, %s::VECTOR(FLOAT,768)) AS score `+
-			`FROM %s.%s.%s WHERE FILE_PATH LIKE ? ESCAPE '\\' ORDER BY score DESC LIMIT %d`,
+			`FROM %s.%s.%s WHERE EMBEDDING IS NOT NULL AND FILE_ID LIKE ? ESCAPE '\\' ORDER BY score DESC LIMIT %d`,
 		vectorLiteral, database, schema, table, limit,
 	)
 

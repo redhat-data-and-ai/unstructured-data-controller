@@ -123,7 +123,6 @@ func main() {
 	mcptools.RegisterGetProcessedDocument(mcpServer, k8sClient)
 	mcptools.RegisterGetCitationImage(mcpServer, k8sClient)
 	mcptools.RegisterGetPipelineProcessingStatus(mcpServer, k8sClient, newStatusQuerier)
-	mcptools.RegisterListFilesInPipeline(mcpServer, k8sClient, newStatusQuerier)
 
 	if driveSearchOpts, reason := driveSearchOptions(oauthCfg, oauthMiddleware); driveSearchOpts != nil {
 		mcptools.RegisterSearchGoogleDrive(mcpServer, k8sClient, *driveSearchOpts)
