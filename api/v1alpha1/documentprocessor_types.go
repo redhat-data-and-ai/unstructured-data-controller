@@ -275,7 +275,7 @@ func (d *DocumentProcessor) UpdateStatus(message string, err error) {
 		d.Status.LastAppliedGeneration = d.Generation
 	} else {
 		condition.Status = metav1.ConditionFalse
-		condition.Message = message + ", error: " + err.Error()
+		condition.Message = BoundConditionMessage(message + ", error: " + err.Error())
 		condition.Reason = ReconcileFailed
 	}
 
