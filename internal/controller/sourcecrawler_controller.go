@@ -17,8 +17,10 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -46,6 +48,7 @@ import (
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive/google"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gitclient"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gitlab"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/pathfilter"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/unstructured"
 )
@@ -501,6 +504,19 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 		})
 	}
 
+	// Sync project permissions for all repos. Members can change independently
+	// of commits, so this runs on every reconcile regardless of commit SHA.
+	// It uses the same token as git clone, which needs the read_api scope.
+	if gitConfig.Provider == operatorv1alpha1.GitProviderGitLab && token != "" {
+		fetchMembers := func(fetchCtx context.Context, repoURL string) ([]gitlab.Permission, error) {
+			return gitlab.GetProjectMembersForRepo(fetchCtx, token, repoURL)
+		}
+		storedPermissions, failures := syncAllGitLabPermissions(ctx, fetchMembers, gitConfig.Repos, outputDir, fs)
+		allStoredFiles = append(allStoredFiles, storedPermissions...)
+		recordPermissionFailures(repoStatus, failures)
+		gcOrphanedGitPermissions(ctx, outputDir, gitConfig.Repos, fs)
+	}
+
 	if len(repoErrors) == len(gitConfig.Repos) {
 		return allStoredFiles, repoStatus, fmt.Errorf("all git repos failed: %s", strings.Join(repoErrors, "; "))
 	}
@@ -521,6 +537,131 @@ func gitRepoConfigHash(repo operatorv1alpha1.GitRepo) string {
 		_, _ = h.Write([]byte{0})
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))[:16]
+}
+
+// permissionStore is the part of the filestore that permission sync needs.
+type permissionStore interface {
+	Retrieve(ctx context.Context, filePath string) ([]byte, error)
+	Store(ctx context.Context, filePath string, data []byte) error
+}
+
+// fetchMembersFunc returns the members of the repository at repoURL.
+type fetchMembersFunc func(ctx context.Context, repoURL string) ([]gitlab.Permission, error)
+
+// syncAllGitLabPermissions fetches and stores project members for each repo.
+// It returns the permission files whose content changed, so the caller can
+// include them in FilesProcessed and trigger the DestinationSyncer, and the
+// failures keyed by repo URL. A failed repo keeps its previous permission file
+// and does not fail the reconcile, since file sync is separate; the next poll
+// retries it.
+func syncAllGitLabPermissions(
+	ctx context.Context,
+	fetchMembers fetchMembersFunc,
+	repos []operatorv1alpha1.GitRepo,
+	outputDir string,
+	store permissionStore,
+) ([]unstructured.RawFileMetadata, map[string]error) {
+	logger := log.FromContext(ctx)
+	var storedPermissions []unstructured.RawFileMetadata
+	failures := make(map[string]error)
+
+	for _, repo := range repos {
+		permissions, err := fetchMembers(ctx, repo.Repo)
+		if err != nil {
+			logger.Error(err, "failed to fetch GitLab project members", "repo", repo.Repo)
+			failures[repo.Repo] = fmt.Errorf("fetching GitLab project members: %w", err)
+			continue
+		}
+
+		permissionsData, err := json.Marshal(permissions)
+		if err != nil {
+			logger.Error(err, "failed to marshal GitLab permissions", "repo", repo.Repo)
+			failures[repo.Repo] = fmt.Errorf("encoding GitLab permissions: %w", err)
+			continue
+		}
+
+		permissionsPath := path.Join(outputDir, "permissions", repo.Name+".json")
+
+		// Compare with existing content to avoid unnecessary DestinationSyncer
+		// reconciles when membership hasn't changed.
+		existing, readErr := store.Retrieve(ctx, permissionsPath)
+		if readErr == nil && bytes.Equal(existing, permissionsData) {
+			logger.Info("GitLab project permissions unchanged, skipping store",
+				"repo", repo.Repo, "memberCount", len(permissions))
+			continue
+		}
+
+		if err := store.Store(ctx, permissionsPath, permissionsData); err != nil {
+			logger.Error(err, "failed to store GitLab permissions", "repo", repo.Repo, "path", permissionsPath)
+			failures[repo.Repo] = fmt.Errorf("storing GitLab permissions: %w", err)
+			continue
+		}
+
+		storedPermissions = append(storedPermissions, unstructured.RawFileMetadata{
+			FilePath: permissionsPath,
+		})
+
+		logger.Info("synced GitLab project permissions",
+			"repo", repo.Repo, "memberCount", len(permissions))
+	}
+	return storedPermissions, failures
+}
+
+// recordPermissionFailures copies each repo's permission-sync failure into its
+// status entry.
+func recordPermissionFailures(statuses []operatorv1alpha1.GitRepoStatus, failures map[string]error) {
+	for i := range statuses {
+		if err, failed := failures[statuses[i].Repo]; failed {
+			statuses[i].PermissionsError = err.Error()
+		}
+	}
+}
+
+// gcOrphanedGitPermissions removes permission files for repos that are no
+// longer in the pipeline configuration.
+func gcOrphanedGitPermissions(
+	ctx context.Context,
+	outputDir string,
+	repos []operatorv1alpha1.GitRepo,
+	fs *filestore.FileStore,
+) {
+	logger := log.FromContext(ctx)
+
+	// The trailing slash keeps the S3 prefix listing from also matching a
+	// sibling repo directory such as "permissions-api/".
+	permissionsDir := path.Join(outputDir, "permissions") + "/"
+	files, err := fs.ListFilesInPath(ctx, permissionsDir)
+	if err != nil {
+		logger.Error(err, "failed to list permission files for gc", "permissionsDir", permissionsDir)
+		return
+	}
+
+	for _, filePath := range orphanedPermissionFiles(files, permissionsDir, repos) {
+		logger.Info("removing permission file for repo no longer in config", "file", filePath)
+		if err := fs.Delete(ctx, filePath); err != nil {
+			logger.Error(err, "failed to delete orphaned permission file", "file", filePath)
+		}
+	}
+}
+
+// orphanedPermissionFiles returns the permission files in permissionsDir, which
+// must end in "/", that belong to no configured repo. Only direct children
+// count, so files outside the directory or nested inside it are never picked.
+func orphanedPermissionFiles(files []string, permissionsDir string, repos []operatorv1alpha1.GitRepo) []string {
+	active := make(map[string]bool, len(repos))
+	for _, repo := range repos {
+		active[repo.Name+".json"] = true
+	}
+
+	var orphaned []string
+	for _, filePath := range files {
+		name, inDir := strings.CutPrefix(filePath, permissionsDir)
+		if !inDir || strings.Contains(name, "/") || active[name] {
+			continue
+		}
+		orphaned = append(orphaned, filePath)
+	}
+	return orphaned
 }
 
 func (r *SourceCrawlerReconciler) handleError(ctx context.Context, sourceCrawlerCR *operatorv1alpha1.SourceCrawler, err error) error {

@@ -71,6 +71,10 @@ type GitRepoStatus struct {
 	CommitSHA  string `json:"commitSHA,omitempty"`
 	ConfigHash string `json:"configHash,omitempty"`
 	Error      string `json:"error,omitempty"`
+	// PermissionsError is the latest GitLab permission-sync failure, kept apart
+	// from Error, which reports file sync. While it is set, the repository keeps
+	// its previous permission file; the next poll retries.
+	PermissionsError string `json:"permissionsError,omitempty"`
 }
 
 // SourceCrawlerStatus defines the observed state of SourceCrawler.

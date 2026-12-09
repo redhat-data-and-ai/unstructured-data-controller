@@ -282,6 +282,12 @@ spec:
                       type: string
                     error:
                       type: string
+                    permissionsError:
+                      description: |-
+                        PermissionsError is the latest GitLab permission-sync failure, kept apart
+                        from Error, which reports file sync. While it is set, the repository keeps
+                        its previous permission file; the next poll retries.
+                      type: string
                     repo:
                       type: string
                   required:
