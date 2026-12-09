@@ -83,6 +83,8 @@ kubectl apply -f config/samples/operator_v1alpha1_unstructureddatapipeline.yaml 
 
 This creates the pipeline and all stage CRs automatically. Each stage watches its upstream dependencies and processes files as they appear.
 
+To crawl Google Drive, start from `config/samples/operator_v1alpha1_unstructureddatapipeline_gdrive.yaml` instead. To crawl as a Google Workspace user rather than a service account, for example for Shared Drives closed to outside sharing, see [Crawl Google Drive as a Workspace user](google-drive-workspace-user.md).
+
 ## Verifying
 
 Check pipeline and stage statuses:

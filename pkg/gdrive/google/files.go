@@ -30,6 +30,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
+// fileFields is the metadata requested for every file, by listings and by
+// single gets alike, so a crawled item looks the same whichever way it was
+// reached. canListChildren is what tells a limited-access folder, whose
+// listing is always empty, apart from an empty one.
+const fileFields = "id, name, mimeType, createdTime, modifiedTime, " +
+	"owners(emailAddress), size, shortcutDetails, trashed, " +
+	"capabilities(canListChildren)"
+
+// googleAppsMimePrefix starts every native Google Workspace MIME type.
+const googleAppsMimePrefix = "application/vnd.google-apps."
+
 // googleWorkspaceExportURLs maps native Google Workspace MIME
 // types to their direct export URL templates. These bypass the
 // 10 MB limit of the Files.Export API.
@@ -65,6 +76,15 @@ var workspaceCompatibleFormats = map[string]bool{
 	"application/rtf": true, // .rtf
 }
 
+// Downloadable reports whether DownloadFile can fetch a file of this MIME
+// type: any uploaded file, and the native Workspace types that export to PDF.
+func Downloadable(mimeType string) bool {
+	if _, ok := googleWorkspaceExportURLs[mimeType]; ok {
+		return true
+	}
+	return !strings.HasPrefix(mimeType, googleAppsMimePrefix)
+}
+
 // GetFilePermissions retrieves all permissions for a given file
 // ID from the Drive API with retry support.
 func (c *Client) GetFilePermissions(
@@ -77,37 +97,54 @@ func (c *Client) GetFilePermissions(
 
 	logger.V(1).Info("calling Drive API to fetch permissions")
 
-	var permissionsList *drive.PermissionList
-	err := withRetry(ctx, maxRetries,
-		fmt.Sprintf("GetFilePermissions(%s)", fileID),
-		func() error {
-			var callErr error
-			permissionsList, callErr = c.driveService.
-				Permissions.List(fileID).
-				Context(ctx).
-				Fields("permissions(type,role," +
-					"emailAddress,displayName,domain)").
-				SupportsAllDrives(true).
-				Do()
-			return callErr
-		})
-
-	if err != nil {
-		logger.Error(err, "Drive API call failed",
-			"timeElapsed", time.Since(start),
-		)
-		return nil, fmt.Errorf(
-			"failed to get permissions for file %s: %w",
-			fileID, err)
+	// A Shared Drive file returns at most permissionsPageSize permissions a
+	// page, so stopping at the first page would leave readers out of the ACL.
+	var permissions []*drive.Permission
+	pageToken := ""
+	for {
+		var page *drive.PermissionList
+		err := withRetry(ctx, maxRetries,
+			fmt.Sprintf("GetFilePermissions(%s)", fileID),
+			func() error {
+				call := c.driveService.
+					Permissions.List(fileID).
+					Context(ctx).
+					Fields("nextPageToken, permissions(type,role," +
+						"emailAddress,displayName,domain)").
+					SupportsAllDrives(true).
+					PageSize(permissionsPageSize)
+				if pageToken != "" {
+					call = call.PageToken(pageToken)
+				}
+				var callErr error
+				page, callErr = call.Do()
+				return callErr
+			})
+		if err != nil {
+			logger.Error(err, "Drive API call failed",
+				"timeElapsed", time.Since(start),
+			)
+			return nil, fmt.Errorf(
+				"failed to get permissions for file %s: %w",
+				fileID, err)
+		}
+		permissions = append(permissions, page.Permissions...)
+		if page.NextPageToken == "" {
+			break
+		}
+		pageToken = page.NextPageToken
 	}
 
 	logger.V(1).Info("Drive API call successful",
-		"permissionCount", len(permissionsList.Permissions),
+		"permissionCount", len(permissions),
 		"timeElapsed", time.Since(start),
 	)
 
-	return permissionsList.Permissions, nil
+	return permissions, nil
 }
+
+// permissionsPageSize is the most permissions.list returns per page.
+const permissionsPageSize = 100
 
 // GetFileMetadata retrieves metadata for a single file or folder.
 func (c *Client) GetFileMetadata(
@@ -127,9 +164,7 @@ func (c *Client) GetFileMetadata(
 			var callErr error
 			file, callErr = c.driveService.Files.Get(fileID).
 				Context(ctx).
-				Fields("id, name, mimeType, createdTime, " +
-					"modifiedTime, owners(emailAddress), " +
-					"size, shortcutDetails").
+				Fields(fileFields).
 				SupportsAllDrives(true).
 				Do()
 			return callErr
@@ -198,11 +233,9 @@ func (c *Client) DownloadFile(
 	}
 
 	// Non-downloadable Google types (Forms, Sites, Maps, etc.)
-	if strings.HasPrefix(
-		meta.MimeType, "application/vnd.google-apps.") {
-		return nil, fmt.Errorf(
-			"file %s has non-downloadable MIME type: %s",
-			fileID, meta.MimeType)
+	if !Downloadable(meta.MimeType) {
+		return nil, fmt.Errorf("%w: file %s has MIME type %s",
+			ErrNotDownloadable, fileID, meta.MimeType)
 	}
 
 	// Case 2: Uploaded file that Google can open in a Workspace
@@ -347,14 +380,23 @@ func (c *Client) downloadFromURL(
 				return doErr
 			}
 			if resp.StatusCode != http.StatusOK {
-				_ = resp.Body.Close()
-				return &googleapi.Error{
-					Code:    resp.StatusCode,
-					Message: fmt.Sprintf("export returned HTTP %d", resp.StatusCode),
-				}
+				return exportError(resp)
 			}
 			body = resp.Body
 			return nil
 		})
 	return body, err
+}
+
+// exportError turns a failed export response into a *googleapi.Error, keeping
+// the headers so Retry-After is honoured. The body is closed unread: the Docs
+// export URLs answer with an HTML page that carries no error reasons, and
+// reading a stalled one would hang the crawl.
+func exportError(resp *http.Response) error {
+	_ = resp.Body.Close()
+	return &googleapi.Error{
+		Code:    resp.StatusCode,
+		Message: fmt.Sprintf("export returned HTTP %d", resp.StatusCode),
+		Header:  resp.Header,
+	}
 }

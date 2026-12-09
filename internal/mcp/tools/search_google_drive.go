@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -98,6 +99,18 @@ type DriveSearchOptions struct {
 	// string. Required: the Snowflake query runs as whoever the session says
 	// the caller is, so a request from someone else must not be served on it.
 	Identifier auth.TokenIdentifier
+}
+
+// rejectedCredentialError answers a Drive failure caused by Google refusing the
+// pipeline's credential itself. Searching again cannot fix that, unlike the
+// generic failures, so the caller is pointed at an administrator instead.
+func rejectedCredentialError(log *slog.Logger, pipelineName string, err error) (*mcp.CallToolResult, bool) {
+	if !google.IsTokenRejected(err) {
+		return nil, false
+	}
+	return toolError(log, "Google rejected the pipeline's Google credential", err,
+		fmt.Sprintf("Error: Google no longer accepts the credential pipeline %q uses for Google Drive, so searching again will not help. Ask an administrator to replace it.",
+			pipelineName)), true
 }
 
 // folderTreeTTL bounds how stale a cached folder tree may be. A folder added to
@@ -237,7 +250,7 @@ On error: report the exact error to the user and STOP. Do NOT retry with other p
 			return toolError(log, "failed to resolve pipeline Drive config", err, message), nil, nil
 		}
 
-		driveClient, err := google.NewClientFromJSON(ctx, driveConfig.CredentialsJSON)
+		driveClient, err := google.NewClientFromCredential(ctx, driveConfig.Credential)
 		if err != nil {
 			return toolError(log, "failed to create Drive client", err,
 				fmt.Sprintf("Error: could not reach Google Drive for pipeline %q.", args.PipelineName)), nil, nil
@@ -257,9 +270,12 @@ On error: report the exact error to the user and STOP. Do NOT retry with other p
 			// Worth its own message: this is a misconfiguration an administrator
 			// can fix, and it otherwise looks like the corpus is simply empty.
 			if errors.Is(err, gdrive.ErrFolderUnreachable) {
-				return toolError(log, "a configured folder is not shared with the service account", err,
-					fmt.Sprintf("Error: pipeline %q names a Google Drive folder its service account cannot open. Ask an administrator to share the folder with it.",
+				return toolError(log, "a configured folder is not shared with the pipeline's Google account", err,
+					fmt.Sprintf("Error: pipeline %q names a Google Drive folder its Google account cannot open. Ask an administrator to share the folder with that account.",
 						args.PipelineName)), nil, nil
+			}
+			if result, rejected := rejectedCredentialError(log, args.PipelineName, err); rejected {
+				return result, nil, nil
 			}
 			return toolError(log, "failed to expand the pipeline's folder tree", err,
 				fmt.Sprintf("Error: could not read the folders for pipeline %q.", args.PipelineName)), nil, nil
@@ -304,6 +320,9 @@ On error: report the exact error to the user and STOP. Do NOT retry with other p
 				return toolError(log, "could not check which files the caller may read", err,
 					fmt.Sprintf("Error: could not confirm which files in pipeline %q you are allowed to see, so no results are shown. Ask an administrator to check the pipeline's Snowflake configuration.",
 						args.PipelineName)), nil, nil
+			}
+			if result, rejected := rejectedCredentialError(log, args.PipelineName, err); rejected {
+				return result, nil, nil
 			}
 			return toolError(log, "drive search failed", err,
 				"Error: the Google Drive search could not be completed. This is usually temporary, so it is worth retrying."), nil, nil

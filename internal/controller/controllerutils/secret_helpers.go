@@ -27,6 +27,7 @@ import (
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/awsclienthandler"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive/google"
 )
 
 // ParentPipelineNameFromOwnerReference extracts the pipeline name from the controller owner reference.
@@ -88,10 +89,12 @@ func providerTokenKey(provider operatorv1alpha1.GitProvider) string {
 	}
 }
 
-// GDriveCredentialsFromSecret reads the Google service account JSON
-// from a K8s Secret. The secret must contain a key named
-// "SOURCE_GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON".
-func GDriveCredentialsFromSecret(ctx context.Context, c client.Client, secretName, namespace string) ([]byte, error) {
+// GDriveCredentialFromSecret reads a pipeline's Google Drive credential from
+// its Secret, which must hold exactly one of the keys google.PipelineCredential
+// accepts.
+func GDriveCredentialFromSecret(
+	ctx context.Context, c client.Client, secretName, namespace string,
+) (*google.Credential, error) {
 	if secretName == "" {
 		return nil, errors.New("secretRef is required for gdrive source type")
 	}
@@ -99,10 +102,9 @@ func GDriveCredentialsFromSecret(ctx context.Context, c client.Client, secretNam
 	if err := c.Get(ctx, types.NamespacedName{Name: secretName, Namespace: namespace}, secret); err != nil {
 		return nil, fmt.Errorf("failed to fetch secret %s: %w", secretName, err)
 	}
-	const key = "SOURCE_GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON"
-	credentialsJSON, ok := secret.Data[key]
-	if !ok || len(credentialsJSON) == 0 {
-		return nil, fmt.Errorf("secret %s does not contain key %s", secretName, key)
+	credential, err := google.PipelineCredential(secret.Data)
+	if err != nil {
+		return nil, fmt.Errorf("secret %s: %w", secretName, err)
 	}
-	return credentialsJSON, nil
+	return credential, nil
 }

@@ -140,6 +140,20 @@ spec:
                       GDriveConfig configures Google Drive folder crawling at the pipeline level.
                       Controller-level settings (maxRetries, concurrency, LDAP) are in ControllerConfig.
                     properties:
+                      credentialsFrom:
+                        default: pipelineSecret
+                        description: |-
+                          CredentialsFrom names where this crawl's Google credential comes from:
+                          pipelineSecret reads the pipeline Secret, controllerServiceAccount and
+                          controllerWorkspaceUser use an account declared in ControllerConfig. No
+                          other credential is ever tried. Drive search in the MCP server uses the same.
+                          The account is left out of every file's readers, so a Workspace user must
+                          be one that no person signs in as.
+                        enum:
+                        - pipelineSecret
+                        - controllerServiceAccount
+                        - controllerWorkspaceUser
+                        type: string
                       folders:
                         description: FolderIDs is the list of Google Drive folder
                           IDs to crawl recursively.

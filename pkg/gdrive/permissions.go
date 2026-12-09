@@ -59,6 +59,7 @@ func (c *Client) GetFilePermissions(
 	permissionsList := make([]Permission, 0, len(permissions))
 	var warnings []string
 	skippedServiceAccounts := 0
+	skippedOwnAccount := 0
 
 	for _, p := range permissions {
 		switch p.Type {
@@ -69,6 +70,12 @@ func (c *Client) GetFilePermissions(
 			}
 			if p.EmailAddress == "" {
 				warnings = append(warnings, "user permission with empty email address")
+				continue
+			}
+			// The crawl's own account can read every file it crawls, and none
+			// of its readers sign in as that account.
+			if c.isOwnAccount(p.EmailAddress) {
+				skippedOwnAccount++
 				continue
 			}
 
@@ -151,6 +158,7 @@ func (c *Client) GetFilePermissions(
 		"totalPermissions", len(permissionsList),
 		"rawPermissions", len(permissions),
 		"skippedServiceAccounts", skippedServiceAccounts,
+		"skippedOwnAccount", skippedOwnAccount,
 		"warnings", len(warnings),
 		"timeElapsed", time.Since(start),
 	)
@@ -197,12 +205,13 @@ func (c *Client) groupMembers(ctx context.Context, groupEmail string) ([]string,
 }
 
 // resolveMembers maps group member addresses to LDAP uids. Service accounts,
-// nested groups and addresses outside the directory are skipped and counted.
+// the crawl's own account, nested groups and addresses outside the directory
+// are skipped and counted.
 func (c *Client) resolveMembers(ctx context.Context, members []string) ([]string, int, error) {
 	uids := make([]string, 0, len(members))
 	skipped := 0
 	for _, member := range members {
-		if member == "" || isServiceAccount(member) {
+		if member == "" || isServiceAccount(member) || c.isOwnAccount(member) {
 			skipped++
 			continue
 		}
@@ -305,4 +314,9 @@ func isServiceAccount(email string) bool {
 		return false
 	}
 	return strings.HasSuffix(strings.ToLower(email[at+1:]), ".iam.gserviceaccount.com")
+}
+
+// isOwnAccount reports whether email is the address the crawl acts as.
+func (c *Client) isOwnAccount(email string) bool {
+	return c.accountEmail != "" && strings.EqualFold(email, c.accountEmail)
 }

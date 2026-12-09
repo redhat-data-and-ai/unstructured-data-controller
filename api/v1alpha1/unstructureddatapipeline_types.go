@@ -226,6 +226,38 @@ type GoogleDriveConfig struct {
 	// SkipFolderNames is an optional list of folder names to skip during crawling.
 	// +optional
 	SkipFolders []SkipFolders `json:"skipFolders,omitempty"`
+	// CredentialsFrom names where this crawl's Google credential comes from:
+	// pipelineSecret reads the pipeline Secret, controllerServiceAccount and
+	// controllerWorkspaceUser use an account declared in ControllerConfig. No
+	// other credential is ever tried. Drive search in the MCP server uses the same.
+	// The account is left out of every file's readers, so a Workspace user must
+	// be one that no person signs in as.
+	// +kubebuilder:validation:Enum=pipelineSecret;controllerServiceAccount;controllerWorkspaceUser
+	// +kubebuilder:default=pipelineSecret
+	// +optional
+	CredentialsFrom *GoogleDriveCredentialsSource `json:"credentialsFrom,omitempty"`
+}
+
+// GoogleDriveCredentialsSource names where a Google Drive crawl's credential comes from.
+type GoogleDriveCredentialsSource string
+
+const (
+	// CredentialsFromPipelineSecret reads the one Google credential in the pipeline Secret.
+	CredentialsFromPipelineSecret GoogleDriveCredentialsSource = "pipelineSecret"
+	// CredentialsFromControllerServiceAccount uses ControllerConfig's googleDriveConfig.serviceAccount.
+	CredentialsFromControllerServiceAccount GoogleDriveCredentialsSource = "controllerServiceAccount"
+	// CredentialsFromControllerWorkspaceUser uses ControllerConfig's googleDriveConfig.workspaceUser.
+	CredentialsFromControllerWorkspaceUser GoogleDriveCredentialsSource = "controllerWorkspaceUser"
+)
+
+// CredentialsSource returns where the crawl's credential comes from. A nil
+// field reads as pipelineSecret, the schema default, for objects that never
+// passed through the API server.
+func (g *GoogleDriveConfig) CredentialsSource() GoogleDriveCredentialsSource {
+	if g == nil || g.CredentialsFrom == nil {
+		return CredentialsFromPipelineSecret
+	}
+	return *g.CredentialsFrom
 }
 
 type GoogleDriveFolders struct {

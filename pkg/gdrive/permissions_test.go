@@ -86,13 +86,21 @@ func (r *recordingCache) Set(ctx context.Context, key string, value any, ttl tim
 
 func newTestClient(t *testing.T, googleClient *stubGoogle, directory *stubLDAP) (*Client, *recordingCache) {
 	t.Helper()
+	return newTestClientAs(t, googleClient, directory, "")
+}
+
+// newTestClientAs is newTestClient for a crawl acting as accountEmail.
+func newTestClientAs(
+	t *testing.T, googleClient *stubGoogle, directory *stubLDAP, accountEmail string,
+) (*Client, *recordingCache) {
+	t.Helper()
 	config := cache.DefaultConfig()
 	inMemory, err := cache.New(&config)
 	if err != nil {
 		t.Fatalf("cache.New() error = %v", err)
 	}
 	recorder := &recordingCache{Cache: inMemory, ttls: map[string]time.Duration{}}
-	client, err := NewClient(googleClient, googleClient, directory, recorder)
+	client, err := NewClient(googleClient, googleClient, directory, recorder, accountEmail)
 	if err != nil {
 		t.Fatalf("NewClient() error = %v", err)
 	}
@@ -430,5 +438,73 @@ func TestGetFilePermissionsRejectsAnLDAPEntryWithoutUID(t *testing.T) {
 	_, _, err := client.GetFilePermissions(context.Background(), "file-1", 1)
 	if err == nil || !strings.Contains(err.Error(), "ldapConfig.attributes must include uid") {
 		t.Fatalf("GetFilePermissions() error = %v, want the missing uid configuration error", err)
+	}
+}
+
+// The crawl's own account can read every file it crawls, so kept in the ACL it
+// would be listed as a reader of the whole corpus. Group members are matched by
+// full address, so a member who only shares the account's local part is kept.
+func TestGetFilePermissionsLeavesOutTheCrawlersOwnAccount(t *testing.T) {
+	const crawler = "crawler@example.com"
+	permissions := []*drive.Permission{
+		userGrant("alice@example.com", "reader"),
+		userGrant(crawler, "reader"),
+		userGrant("Crawler@Example.com", "reader"),
+		{Type: "group", Role: "reader", EmailAddress: "team@example.com"},
+	}
+	groups := map[string][]string{
+		"team@example.com": {"bob@example.com", crawler, "CRAWLER@EXAMPLE.COM", "crawler@corp.example"},
+	}
+	directory := map[string]string{
+		"alice@example.com":    "alice",
+		"bob@example.com":      "bob",
+		crawler:                "crawler",
+		"Crawler@Example.com":  "crawler",
+		"CRAWLER@EXAMPLE.COM":  "crawler",
+		"crawler@corp.example": "ccorp",
+	}
+
+	tests := []struct {
+		name         string
+		accountEmail string
+		wantUIDs     []string
+	}{
+		{
+			name:         "the account's direct and group entries are dropped in any case",
+			accountEmail: crawler,
+			wantUIDs:     []string{"alice", "bob", "ccorp"},
+		},
+		{
+			name:         "with no account address every entry is resolved",
+			accountEmail: "",
+			wantUIDs:     []string{"alice", "crawler", "crawler", "bob", "crawler", "crawler", "ccorp"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			googleClient := &stubGoogle{permissions: permissions, groups: groups}
+			ldapDirectory := &stubLDAP{uids: directory}
+			client, _ := newTestClientAs(t, googleClient, ldapDirectory, tt.accountEmail)
+
+			got, _, err := client.GetFilePermissions(context.Background(), "file-id", 0)
+			if err != nil {
+				t.Fatalf("GetFilePermissions() error = %v", err)
+			}
+			uids := make([]string, 0, len(got))
+			for _, permission := range got {
+				uids = append(uids, permission.UID)
+			}
+			if !slices.Equal(uids, tt.wantUIDs) {
+				t.Errorf("UIDs = %v, want %v", uids, tt.wantUIDs)
+			}
+			if tt.accountEmail != "" {
+				for _, lookup := range ldapDirectory.lookups {
+					if strings.EqualFold(lookup, tt.accountEmail) {
+						t.Errorf("looked up the crawl's own account %q in LDAP", lookup)
+					}
+				}
+			}
+		})
 	}
 }

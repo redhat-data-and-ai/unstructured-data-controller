@@ -41,8 +41,28 @@ type FolderIDs struct {
 	FolderIDs []string `json:"folder_ids"`
 }
 
-// CrawlRecord represents one file discovered during folder crawling.
+// Kinds of Drive item a CrawlRecord describes.
+const (
+	KindFile     = "file"
+	KindFolder   = "folder"
+	KindShortcut = "shortcut"
+)
+
+// Statuses a CrawlRecord can carry.
+const (
+	StatusSuccessful = "successful"
+	StatusSkipped    = "skipped"
+	// StatusInaccessible means Drive refused the service account: the item
+	// is not shared with it, or no longer exists.
+	StatusInaccessible = "inaccessible"
+	// StatusError means the item could not be read for some other reason,
+	// such as an outage, and should be retried.
+	StatusError = "error"
+)
+
+// CrawlRecord represents one item discovered during folder crawling.
 type CrawlRecord struct {
+	Kind             string `json:"kind"`
 	FileID           string `json:"file_id"`
 	FileName         string `json:"file_name"`
 	MimeType         string `json:"mime_type"`
@@ -53,6 +73,7 @@ type CrawlRecord struct {
 	RootFolderID     string `json:"root_folder_id"`
 	ParentFolderID   string `json:"parent_folder_id"`
 	ParentFolderName string `json:"parent_folder_name"`
+	ShortcutTargetID string `json:"shortcut_target_id,omitempty"`
 	Status           string `json:"status"`
 	Reason           string `json:"reason,omitempty"`
 }

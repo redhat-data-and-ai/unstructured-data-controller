@@ -29,7 +29,7 @@ func IsAWSClientNotInitializedError(err error) bool {
 func IsConfigCRHealthy(ctx context.Context, kubeClient client.Client, namespace string) (bool, error) {
 	controllerConfigCR := &operatorv1alpha1.ControllerConfig{}
 	if err := kubeClient.Get(ctx, types.NamespacedName{
-		Name:      "controllerconfig",
+		Name:      operatorv1alpha1.ControllerConfigName,
 		Namespace: namespace,
 	}, controllerConfigCR); err != nil {
 		return false, err

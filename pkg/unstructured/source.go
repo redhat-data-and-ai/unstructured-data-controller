@@ -22,9 +22,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"golang.org/x/sync/errgroup"
@@ -33,6 +36,7 @@ import (
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/awsclienthandler"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/filestore"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive/google"
 )
 
 const maxFileSize int64 = 128 << 20 // 128 MB — Snowflake external stage limit
@@ -241,9 +245,38 @@ type FailedRootFolder struct {
 	Error    string
 }
 
+// DriveClient is what GDriveSource needs from Google Drive.
+type DriveClient interface {
+	CrawlFolder(
+		ctx context.Context, rootFolderID string, skipFolderNames []string, maxRetries int,
+	) (*gdrive.CrawlResult, error)
+	DownloadFile(ctx context.Context, fileID string, maxRetries int) (io.ReadCloser, error)
+	GetFilePermissions(ctx context.Context, fileID string, maxRetries int) ([]gdrive.Permission, []string, error)
+	Close()
+}
+
+// objectStore is the part of the filestore GDriveSource uses.
+type objectStore interface {
+	Store(ctx context.Context, filePath string, data []byte) error
+	Retrieve(ctx context.Context, filePath string) ([]byte, error)
+	Exists(ctx context.Context, filePath string) (bool, error)
+	ListFilesInPath(ctx context.Context, prefix string) ([]string, error)
+}
+
+var errAllRootsFailed = errors.New(
+	"all configured root folders are inaccessible (the pipeline's Google account may lack access)")
+
+// errTooLarge means a download went past maxFileSize.
+var errTooLarge = errors.New("file exceeds the max file size limit")
+
 // GDriveSource implements DataSource for Google Drive folders.
+//
+// Every crawled file, folder and shortcut gets a DriveItemRecord. Nothing is
+// deleted: an item that disappears is marked deleted, or inaccessible if
+// Drive refused it, once it has been absent for missedCrawlLimit crawls, and
+// its permissions are then withdrawn.
 type GDriveSource struct {
-	GDriveClient        *gdrive.Client
+	GDriveClient        DriveClient
 	FolderIDs           []string
 	SkipFolderNames     []string
 	MaxRetries          int
@@ -251,6 +284,14 @@ type GDriveSource struct {
 	ConcurrentDownloads int
 	OutputDir           string
 	FailedRootFolders   []FailedRootFolder
+	// MetadataWritten counts the item records and permission files the last
+	// sync wrote.
+	MetadataWritten int
+
+	// now is time.Now unless a test replaces it.
+	now func() time.Time
+	// sizeLimit is maxFileSize unless a test lowers it.
+	sizeLimit int64
 }
 
 // Close releases resources held by the underlying clients.
@@ -258,10 +299,91 @@ func (g *GDriveSource) Close() {
 	g.GDriveClient.Close()
 }
 
-func (g *GDriveSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.FileStore) ([]RawFileMetadata, error) {
-	logger := log.FromContext(ctx)
+// driveCrawl is the merged outcome of crawling every root folder.
+type driveCrawl struct {
+	// items holds one record per Drive ID, in crawl order.
+	items []gdrive.CrawlRecord
+	seen  map[string]bool
+	// deniedRoots and incompleteRoots hold roots Drive refused, and roots
+	// that could not be read in full for any other reason.
+	deniedRoots     map[string]bool
+	incompleteRoots map[string]bool
+	// deniedTargets holds the targets of shortcuts Drive refused.
+	deniedTargets map[string]bool
+}
 
-	// Phase 1: Crawl all root folders concurrently
+// SyncFilesToFilestore crawls the configured folders, stores the content and
+// permissions of every downloadable file and a record for every item, and
+// returns the files whose content is stored. Per-item Drive failures are
+// recorded on the item rather than returned; the error reports filestore
+// failures, and every root folder failing.
+func (g *GDriveSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.FileStore) ([]RawFileMetadata, error) {
+	return g.sync(ctx, fs)
+}
+
+func (g *GDriveSource) sync(ctx context.Context, store objectStore) ([]RawFileMetadata, error) {
+	logger := log.FromContext(ctx)
+	if g.now == nil {
+		g.now = time.Now
+	}
+	if g.sizeLimit == 0 {
+		g.sizeLimit = maxFileSize
+	}
+	g.FailedRootFolders = nil
+	g.MetadataWritten = 0
+
+	crawl := g.crawlRoots(ctx)
+
+	// Listed before the items are written, so it holds only what earlier
+	// crawls left behind.
+	storedPaths, err := store.ListFilesInPath(ctx, g.OutputDir)
+	if err != nil {
+		return nil, fmt.Errorf("listing %s: %w", g.OutputDir, err)
+	}
+
+	logger.Info("gdrive crawl complete, syncing items",
+		"items", len(crawl.items),
+		"concurrentDownloads", g.ConcurrentDownloads,
+	)
+
+	var mu sync.Mutex
+	var storedFiles []RawFileMetadata
+	var errs []error
+	itemGroup, _ := errgroup.WithContext(ctx)
+	itemGroup.SetLimit(g.ConcurrentDownloads)
+	for _, item := range crawl.items {
+		itemGroup.Go(func() error {
+			deniedRoot := crawl.deniedRoots[item.FileID] && item.Status != gdrive.StatusSuccessful
+			stored, written, err := g.syncItem(ctx, store, item, deniedRoot)
+			mu.Lock()
+			defer mu.Unlock()
+			g.MetadataWritten += written
+			if err != nil {
+				errs = append(errs, err)
+			}
+			if stored != nil {
+				storedFiles = append(storedFiles, *stored)
+			}
+			return nil
+		})
+	}
+	_ = itemGroup.Wait()
+
+	written, err := g.markAbsentItems(ctx, store, crawl, storedPaths)
+	g.MetadataWritten += written
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	if len(g.FailedRootFolders) == len(g.FolderIDs) {
+		errs = append(errs, errAllRootsFailed)
+	}
+	return storedFiles, errors.Join(errs...)
+}
+
+// crawlRoots crawls every root folder concurrently and merges the results.
+func (g *GDriveSource) crawlRoots(ctx context.Context) *driveCrawl {
+	logger := log.FromContext(ctx)
 	logger.Info("starting gdrive folder crawl",
 		"folderCount", len(g.FolderIDs),
 		"concurrentFolders", g.ConcurrentFolders,
@@ -274,7 +396,6 @@ func (g *GDriveSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.F
 	results := make([]folderResult, len(g.FolderIDs))
 	crawlGroup, _ := errgroup.WithContext(ctx)
 	crawlGroup.SetLimit(g.ConcurrentFolders)
-
 	for i, folderID := range g.FolderIDs {
 		crawlGroup.Go(func() error {
 			crawlRes, crawlErr := g.GDriveClient.CrawlFolder(
@@ -285,227 +406,374 @@ func (g *GDriveSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.F
 	}
 	_ = crawlGroup.Wait()
 
-	// Merge and filter crawl records to only successful non-folder files
-	var fileRecords []gdrive.CrawlRecord
-	seen := make(map[string]bool)
+	crawl := &driveCrawl{
+		seen:            map[string]bool{},
+		deniedRoots:     map[string]bool{},
+		incompleteRoots: map[string]bool{},
+		deniedTargets:   map[string]bool{},
+	}
+	position := map[string]int{}
+	add := func(record gdrive.CrawlRecord) {
+		if i, ok := position[record.FileID]; ok {
+			// The same item under two roots: a successful sighting wins.
+			if crawl.items[i].Status != gdrive.StatusSuccessful && record.Status == gdrive.StatusSuccessful {
+				crawl.items[i] = record
+			}
+			return
+		}
+		position[record.FileID] = len(crawl.items)
+		crawl.items = append(crawl.items, record)
+		crawl.seen[record.FileID] = true
+	}
+
 	for i, r := range results {
+		folderID := g.FolderIDs[i]
 		if r.err != nil {
-			logger.Error(r.err, "folder crawl failed", "folderID", g.FolderIDs[i])
+			logger.Error(r.err, "folder crawl failed", "folderID", folderID)
 			g.FailedRootFolders = append(g.FailedRootFolders, FailedRootFolder{
-				FolderID: g.FolderIDs[i],
+				FolderID: folderID,
 				Error:    r.err.Error(),
+			})
+			if !google.IsAccessDenied(r.err) {
+				crawl.incompleteRoots[folderID] = true
+				continue
+			}
+			crawl.deniedRoots[folderID] = true
+			add(gdrive.CrawlRecord{
+				Kind:         gdrive.KindFolder,
+				FileID:       folderID,
+				MimeType:     "application/vnd.google-apps.folder",
+				RootFolderID: folderID,
+				Status:       gdrive.StatusInaccessible,
+				Reason:       gdrive.ReasonFolderDenied,
 			})
 			continue
 		}
+		if r.result.Incomplete {
+			crawl.incompleteRoots[folderID] = true
+		}
 		for _, record := range r.result.Records {
-			if record.Status != "successful" {
+			add(record)
+			if record.Status != gdrive.StatusInaccessible {
 				continue
 			}
-			if record.MimeType == "application/vnd.google-apps.folder" {
-				continue
-			}
-			if record.FileSize > 0 && record.FileSize > maxFileSize {
-				logger.Info("WARNING: skipping file exceeding max file size limit",
-					"fileID", record.FileID, "fileName", record.FileName,
-					"sizeMB", record.FileSize/(1<<20))
-				continue
-			}
-			if !seen[record.FileID] {
-				seen[record.FileID] = true
-				fileRecords = append(fileRecords, record)
+			if record.FileID == folderID {
+				// A limited-access root: visible, but its contents are refused.
+				crawl.deniedRoots[folderID] = true
+			} else if record.Kind == gdrive.KindShortcut {
+				crawl.deniedTargets[record.ShortcutTargetID] = true
 			}
 		}
 	}
-
-	if len(g.FailedRootFolders) == len(g.FolderIDs) {
-		return nil, errors.New("all configured root folders are inaccessible (service account may lack access)")
-	}
-
-	logger.Info("gdrive crawl complete, starting file download",
-		"discoveredFiles", len(fileRecords),
-		"concurrentDownloads", g.ConcurrentDownloads,
-	)
-
-	// Phase 2: Download files, fetch permissions, store to filestore
-	var mu sync.Mutex
-	var storedFiles []RawFileMetadata
-	errorList := map[string]error{}
-	// Maps fileID → expected fileName for GC rename detection
-	currentFiles := make(map[string]string, len(fileRecords))
-
-	dlGroup, _ := errgroup.WithContext(ctx)
-	dlGroup.SetLimit(g.ConcurrentDownloads)
-
-	for _, record := range fileRecords {
-		ext := path.Ext(record.FileName)
-		if strings.HasPrefix(record.MimeType, "application/vnd.google-apps.") {
-			ext = ".pdf"
-		}
-		currentFiles[record.FileID] = ext
-		dlGroup.Go(func() error {
-			filestorePath := path.Join(g.OutputDir, record.FileID+ext)
-			uid := record.FileID + ":" + record.UpdatedAt
-			file := RawFileMetadata{
-				FilePath: filestorePath,
-				UID:      uid,
-			}
-
-			stored, err := g.storeFile(ctx, fs, &file, record.FileID)
-			if err != nil {
-				logger.Error(err, "failed to store gdrive file",
-					"fileID", record.FileID, "fileName", record.FileName)
-				mu.Lock()
-				errorList[record.FileID] = err
-				mu.Unlock()
-				return nil
-			}
-			if stored {
-				logger.Info("stored gdrive file",
-					"fileID", record.FileID, "fileName", record.FileName)
-			}
-
-			// still append the file to the storedFiles list,
-			mu.Lock()
-			storedFiles = append(storedFiles, file)
-			mu.Unlock()
-
-			return nil
-		})
-	}
-	_ = dlGroup.Wait()
-
-	// Phase 3: Garbage collection — delete files and permissions no longer in source
-	localFiles, err := fs.ListFilesInPath(ctx, g.OutputDir)
-	if err != nil {
-		logger.Error(err, "failed to list files in filestore for gc", "outputDir", g.OutputDir)
-	} else {
-		permissionsPrefix := path.Join(g.OutputDir, "permissions") + "/"
-		for _, localFilePath := range localFiles {
-			// Handle permissions directory: delete orphaned <fileID>.json files
-			if baseName, ok := strings.CutPrefix(localFilePath, permissionsPrefix); ok {
-				permFileID := strings.TrimSuffix(baseName, ".json")
-				if _, exists := currentFiles[permFileID]; !exists {
-					logger.Info("permissions file no longer in source, deleting", "file", localFilePath)
-					if err := fs.Delete(ctx, localFilePath); err != nil {
-						logger.Error(err, "failed to delete permissions file", "file", localFilePath)
-					}
-				}
-				continue
-			}
-
-			fileID := g.extractFileID(localFilePath)
-			if fileID == "" {
-				continue
-			}
-			if _, exists := currentFiles[fileID]; !exists {
-				logger.Info("file no longer in source, deleting from filestore", "file", localFilePath)
-				if err := fs.Delete(ctx, localFilePath); err != nil {
-					logger.Error(err, "failed to delete file from filestore", "file", localFilePath)
-				}
-			}
-		}
-	}
-
-	errorMessage := ""
-	for fileID, err := range errorList {
-		errorMessage += fmt.Sprintf("fileID: %s, error: %v\n", fileID, err)
-	}
-	if len(errorMessage) > 0 {
-		return storedFiles, errors.New(errorMessage)
-	}
-
-	return storedFiles, nil
+	return crawl
 }
 
-// storeFile downloads a Google Drive file and stores it with metadata,
-// then fetches and stores permissions. Permissions are always refreshed
-// even when file content hasn't changed, since permissions can change
-// independently. Returns true if the file content was newly stored or
-// updated, false if file content was skipped due to dedup.
-func (g *GDriveSource) storeFile(
-	ctx context.Context, fs *filestore.FileStore, file *RawFileMetadata, fileID string,
-) (bool, error) {
-	logger := log.FromContext(ctx)
-	filePath := file.FilePath
-	metadataPath := MetadataPath(filePath)
+// syncItem stores one crawled item's content, permissions and record. It
+// returns the file's metadata if its content is stored, how many files it
+// wrote, and an error only for a filestore failure.
+func (g *GDriveSource) syncItem(
+	ctx context.Context, store objectStore, item gdrive.CrawlRecord, deniedRoot bool,
+) (*RawFileMetadata, int, error) {
+	logger := log.FromContext(ctx).WithValues("fileID", item.FileID, "kind", item.Kind)
 
-	// Check dedup via metadata sidecar — only for file content
-	fileChanged := true
-	fileExists, err := fs.Exists(ctx, filePath)
+	// IDs become path segments and URLs.
+	if !gdrive.ValidID(item.FileID) {
+		logger.Info("skipping item with an invalid Drive ID")
+		return nil, 0, nil
+	}
+
+	recordPath := driveRecordPath(g.OutputDir, item)
+	previous, previousData, err := readDriveRecord(ctx, store, recordPath)
+	if errors.Is(err, errNotARecord) {
+		// Another version's content sits where the record belongs; leave it
+		// rather than overwrite it, but keep the item's permissions current.
+		logger.Info("record path holds other content, refreshing permissions only", "path", recordPath)
+		scratch := newDriveItemRecord(item)
+		permissions, err := g.permissionsFor(ctx, item, &scratch, deniedRoot)
+		if err != nil || permissions == nil {
+			return nil, 0, err
+		}
+		written, err := g.storePermissions(ctx, store, item.FileID, permissions)
+		return nil, written, err
+	}
 	if err != nil {
-		return false, err
+		return nil, 0, err
 	}
-	metadataExists, err := fs.Exists(ctx, metadataPath)
+
+	record := newDriveItemRecord(item)
+	if previous != nil {
+		// Content stored earlier stays referenced unless replaced below.
+		record.RawFileMetadata = previous.RawFileMetadata
+		// A root Drive refuses comes back without its name.
+		if record.FileName == "" {
+			record.FileName = previous.FileName
+		}
+	}
+
+	permissions, err := g.permissionsFor(ctx, item, &record, deniedRoot)
 	if err != nil {
-		return false, err
+		return nil, 0, err
 	}
 
-	if fileExists && metadataExists {
-		metadata, err := fs.Retrieve(ctx, metadataPath)
-		if err != nil {
-			return false, err
-		}
-		var existingFile RawFileMetadata
-		if err := json.Unmarshal(metadata, &existingFile); err != nil {
-			return false, err
-		}
-		if existingFile.UID == file.UID {
-			logger.V(1).Info("gdrive file unchanged, skipping download",
-				"fileID", fileID, "file", filePath)
-			fileChanged = false
-		}
+	// New content is only fetched once its permissions are known, so it is
+	// never published under the previous revision's permissions.
+	// An export can be far larger than the size Drive reports, so remember a
+	// revision found too large instead of downloading it on every crawl.
+	knownTooLarge := previous != nil && previous.ModifiedTime == item.UpdatedAt &&
+		previous.Error == gdrive.StatusSkipped+": "+reasonTooLarge
+	if knownTooLarge {
+		record.setStatus(gdrive.StatusSkipped, reasonTooLarge)
 	}
 
-	if fileChanged {
-		reader, err := g.GDriveClient.DownloadFile(ctx, fileID, g.MaxRetries)
-		if err != nil {
-			return false, fmt.Errorf("failed to download file %s: %w", fileID, err)
-		}
-		defer func() { _ = reader.Close() }()
-
-		data, err := io.ReadAll(io.LimitReader(reader, maxFileSize+1))
-		if err != nil {
-			return false, fmt.Errorf("failed to read file %s: %w", fileID, err)
-		}
-
-		if int64(len(data)) > maxFileSize {
-			logger.Info("WARNING: skipping file exceeding max file size limit",
-				"fileID", fileID, "sizeMB", len(data)/(1<<20))
-			return false, nil
-		}
-
-		if err := fs.Store(ctx, filePath, data); err != nil {
-			return false, fmt.Errorf("failed to store file %s: %w", fileID, err)
-		}
-
-		metadataData, err := json.Marshal(file)
-		if err != nil {
-			return false, fmt.Errorf("failed to marshal metadata for %s: %w", fileID, err)
-		}
-		if err := fs.Store(ctx, metadataPath, metadataData); err != nil {
-			return false, fmt.Errorf("failed to store metadata for %s: %w", fileID, err)
+	var stored *RawFileMetadata
+	if item.Kind == gdrive.KindFile && item.Status == gdrive.StatusSuccessful && permissions != nil && !knownTooLarge {
+		if stored, err = g.syncContent(ctx, store, item, &record); err != nil {
+			return nil, 0, err
 		}
 	}
 
-	// Always fetch and store permissions — they can change independently of file content
-	permissions, warnings, err := g.GDriveClient.GetFilePermissions(ctx, fileID, g.MaxRetries)
+	// The record is written before the permission file, so any permissions
+	// granted have a record a later crawl can use to withdraw them.
+	written := 0
+	data, err := json.Marshal(record)
 	if err != nil {
-		return false, fmt.Errorf("failed to get permissions for %s: %w", fileID, err)
+		return nil, written, fmt.Errorf("marshalling record for %s: %w", item.FileID, err)
+	}
+	recordWritten, err := storeIfChanged(ctx, store, recordPath, data, previousData)
+	if err != nil {
+		return nil, written, err
+	}
+	if recordWritten {
+		written++
+	}
+
+	if permissions != nil {
+		permissionsWritten, err := g.storePermissions(ctx, store, item.FileID, permissions)
+		written += permissionsWritten
+		if err != nil {
+			return nil, written, err
+		}
+	}
+	if record.Status != gdrive.StatusSuccessful {
+		logger.Info("recorded item that was not crawled successfully",
+			"status", record.Status, "error", record.Error)
+	}
+	return stored, written, nil
+}
+
+// syncContent downloads a file whose stored copy is missing or out of date,
+// and updates record with the outcome. It returns the file's metadata if its
+// current content is stored, and an error only for a filestore failure.
+func (g *GDriveSource) syncContent(
+	ctx context.Context, store objectStore, item gdrive.CrawlRecord, record *DriveItemRecord,
+) (*RawFileMetadata, error) {
+	logger := log.FromContext(ctx).WithValues("fileID", item.FileID, "fileName", item.FileName)
+
+	if item.FileSize > g.sizeLimit {
+		record.setStatus(gdrive.StatusSkipped, reasonTooLarge)
+		return nil, nil
+	}
+	if !google.Downloadable(item.MimeType) {
+		record.setStatus(gdrive.StatusSkipped, reasonNotDownloadable)
+		return nil, nil
+	}
+
+	contentPath := driveContentPath(g.OutputDir, item)
+	uid := item.FileID + ":" + item.UpdatedAt
+	contentExists, err := store.Exists(ctx, contentPath)
+	if err != nil {
+		return nil, fmt.Errorf("checking %s: %w", contentPath, err)
+	}
+	if contentExists && record.UID == uid && record.FilePath == contentPath {
+		logger.V(1).Info("gdrive file unchanged, skipping download")
+		return &record.RawFileMetadata, nil
+	}
+
+	data, err := g.download(ctx, item.FileID)
+	if err != nil {
+		logger.Error(err, "failed to download gdrive file")
+		switch {
+		case errors.Is(err, errTooLarge):
+			record.setStatus(gdrive.StatusSkipped, reasonTooLarge)
+		case errors.Is(err, google.ErrNotDownloadable):
+			record.setStatus(gdrive.StatusSkipped, reasonNotDownloadable)
+		case google.IsAccessDenied(err):
+			record.setStatus(gdrive.StatusInaccessible, reasonDownloadDenied)
+		default:
+			record.setStatus(gdrive.StatusError, reasonDownloadFailed)
+		}
+		// Keeping the old uid makes the next crawl try again.
+		if !contentExists {
+			record.RawFileMetadata = RawFileMetadata{}
+		}
+		return nil, nil
+	}
+
+	if err := store.Store(ctx, contentPath, data); err != nil {
+		return nil, fmt.Errorf("storing file %s: %w", item.FileID, err)
+	}
+	logger.Info("stored gdrive file")
+	record.RawFileMetadata = RawFileMetadata{FilePath: contentPath, UID: uid}
+	return &record.RawFileMetadata, nil
+}
+
+// download reads a file's content, failing with errTooLarge past the size
+// limit.
+func (g *GDriveSource) download(ctx context.Context, fileID string) ([]byte, error) {
+	reader, err := g.GDriveClient.DownloadFile(ctx, fileID, g.MaxRetries)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = reader.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(reader, g.sizeLimit+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading file %s: %w", fileID, err)
+	}
+	if int64(len(data)) > g.sizeLimit {
+		return nil, errTooLarge
+	}
+	return data, nil
+}
+
+// storePermissions writes an item's permission file unless it already holds
+// data, and returns how many files it wrote.
+func (g *GDriveSource) storePermissions(
+	ctx context.Context, store objectStore, fileID string, data []byte,
+) (int, error) {
+	permissionsPath := drivePermissionsPath(g.OutputDir, fileID)
+	previous, err := retrieveIfExists(ctx, store, permissionsPath)
+	if err != nil {
+		return 0, err
+	}
+	written, err := storeIfChanged(ctx, store, permissionsPath, data, previous)
+	if err != nil || !written {
+		return 0, err
+	}
+	return 1, nil
+}
+
+// permissionsFor returns the permission file contents for an item: deny-all
+// for a root Drive refused, otherwise the item's ACL. It returns nil when the
+// ACL cannot be read, and downgrades a successful record to an error so the
+// next crawl retries; the previous permission file is then left in place.
+func (g *GDriveSource) permissionsFor(
+	ctx context.Context, item gdrive.CrawlRecord, record *DriveItemRecord, deniedRoot bool,
+) ([]byte, error) {
+	if deniedRoot {
+		return denyAllPermissions, nil
+	}
+
+	permissions, warnings, err := g.GDriveClient.GetFilePermissions(ctx, item.FileID, g.MaxRetries)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "failed to get permissions", "fileID", item.FileID)
+		if record.Status == gdrive.StatusSuccessful {
+			record.setStatus(gdrive.StatusError, reasonPermissionsFailed)
+		}
+		return nil, nil
 	}
 	if len(warnings) > 0 {
-		logger.Info("permission warnings", "fileID", fileID, "warnings", warnings)
+		log.FromContext(ctx).Info("permission warnings", "fileID", item.FileID, "warnings", warnings)
 	}
-
-	permissionsData, err := json.Marshal(permissions)
+	if permissions == nil {
+		permissions = []gdrive.Permission{}
+	}
+	data, err := json.Marshal(permissions)
 	if err != nil {
-		return false, fmt.Errorf("failed to marshal permissions for %s: %w", fileID, err)
+		return nil, fmt.Errorf("marshalling permissions for %s: %w", item.FileID, err)
 	}
-	permissionsPath := path.Join(g.OutputDir, "permissions", fileID+".json")
-	if err := fs.Store(ctx, permissionsPath, permissionsData); err != nil {
-		return false, fmt.Errorf("failed to store permissions for %s: %w", fileID, err)
+	return data, nil
+}
+
+// markAbsentItems advances the record of every stored item this crawl did
+// not see, and withdraws the permissions of those absent long enough. It
+// returns how many files it wrote.
+func (g *GDriveSource) markAbsentItems(
+	ctx context.Context, store objectStore, crawl *driveCrawl, storedPaths []string,
+) (int, error) {
+	logger := log.FromContext(ctx)
+	now := g.now()
+
+	pathsByID := map[string][]string{}
+	for _, storedPath := range storedPaths {
+		if fileID := g.extractFileID(storedPath); fileID != "" && !crawl.seen[fileID] {
+			pathsByID[fileID] = append(pathsByID[fileID], storedPath)
+		}
 	}
 
-	return fileChanged, nil
+	written := 0
+	var errs []error
+	for _, fileID := range slices.Sorted(maps.Keys(pathsByID)) {
+		withdraw := false
+		for _, recordPath := range recordPaths(pathsByID[fileID]) {
+			record, data, err := readDriveRecord(ctx, store, recordPath)
+			if errors.Is(err, errNotARecord) {
+				logger.V(1).Info("skipping JSON file that is not a record", "path", recordPath)
+				continue
+			}
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if record == nil || (record.SourceType == "" && (record.FilePath == "" || record.UID == "")) {
+				// A JSON file that is not a record, such as the content of
+				// an uploaded .json file whose sidecar is missing. Keys match
+				// case-insensitively, so require what only records carry.
+				continue
+			}
+			if record.markAbsent(crawl.absence(fileID, record.RootFolderID), now) {
+				withdraw = true
+			}
+			updated, err := json.Marshal(record)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("marshalling record for %s: %w", fileID, err))
+				continue
+			}
+			recordWritten, err := storeIfChanged(ctx, store, recordPath, updated, data)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if recordWritten {
+				written++
+				logger.Info("updated record of item absent from the source",
+					"fileID", fileID, "status", record.Status, "missedCrawls", record.MissedCrawls)
+			}
+		}
+		if !withdraw {
+			continue
+		}
+		permissionsPath := drivePermissionsPath(g.OutputDir, fileID)
+		previous, err := retrieveIfExists(ctx, store, permissionsPath)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		permissionsWritten, err := storeIfChanged(ctx, store, permissionsPath, denyAllPermissions, previous)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if permissionsWritten {
+			written++
+		}
+	}
+	return written, errors.Join(errs...)
+}
+
+// absence says why an item recorded under rootFolderID was not seen.
+func (c *driveCrawl) absence(fileID, rootFolderID string) absence {
+	switch {
+	case c.deniedTargets[fileID] || c.deniedRoots[rootFolderID]:
+		return absenceDenied
+	case c.incompleteRoots[rootFolderID]:
+		return absenceUnknown
+	case rootFolderID == "" && len(c.incompleteRoots) > 0:
+		// A sidecar from before records carried a root could be anywhere.
+		return absenceUnknown
+	default:
+		return absenceMissing
+	}
 }
 
 // extractFileID extracts the Google Drive file ID from a filestore

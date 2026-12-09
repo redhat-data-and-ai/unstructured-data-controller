@@ -5,7 +5,7 @@ on:
     branches: [main, release-*]
     tags:
       - "v*"
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - reopened
@@ -20,49 +20,18 @@ env:
   MCP_IMAGE_NAME: ${{ github.repository }}-mcp-server
 
 jobs:
-  check-author:
-    name: Check Author Permissions
-    if: github.event_name == 'pull_request_target'
-    runs-on: ubuntu-latest
-    outputs:
-      environment: ${{ steps.check.outputs.environment }}
-    steps:
-      - name: Determine approval requirement
-        id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          AUTHOR="${{ github.event.pull_request.user.login }}"
-          PERM=$(gh api "repos/${{ github.repository }}/collaborators/$AUTHOR/permission" --jq '.permission' 2>/dev/null || echo "none")
-          echo "author=$AUTHOR permission=$PERM"
-          case "$PERM" in
-            admin|write|maintain) echo "environment=" >> $GITHUB_OUTPUT ;;
-            *) echo "environment=e2e-tests" >> $GITHUB_OUTPUT ;;
-          esac
-
-  authorize:
-    name: CI Approval Gate
-    needs: check-author
-    if: always()
-    runs-on: ubuntu-latest
-    environment: ${{ needs.check-author.outputs.environment }}
-    steps:
-      - run: echo "Authorized"
-
   build-and-push:
     name: Build Container Image
     runs-on: ubuntu-latest
-    needs: authorize
-    if: ${{ !cancelled() && needs.authorize.result == 'success' }}
     permissions:
       contents: read
       packages: write
 
     steps:
-      - name: Checkout base
-        uses: actions/checkout@v6.0.3
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
       - name: Determine image tag
         id: image-tag
@@ -70,6 +39,7 @@ jobs:
           echo "tag=sha-$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
 
       - name: Log in to Container Registry
+        if: github.event_name == 'push'
         uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
@@ -86,7 +56,6 @@ jobs:
           tags: |
             type=raw,value=latest,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
             type=ref,event=branch,enable=${{ startsWith(github.ref, 'refs/heads/release-') }}
-            type=ref,event=pr
             type=ref,event=tag
             type=raw,value=${{ steps.image-tag.outputs.tag }},enable=${{ github.ref_type != 'tag' }}
 
@@ -94,7 +63,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          push: true
+          push: ${{ github.event_name == 'push' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
@@ -106,10 +75,10 @@ jobs:
       packages: write
 
     steps:
-      - name: Checkout base
-        uses: actions/checkout@v6.0.3
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
       - name: Determine image tag
         id: image-tag
@@ -117,6 +86,7 @@ jobs:
           echo "tag=sha-$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
 
       - name: Log in to Container Registry
+        if: github.event_name == 'push'
         uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
@@ -133,7 +103,6 @@ jobs:
           tags: |
             type=raw,value=latest,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
             type=ref,event=branch,enable=${{ startsWith(github.ref, 'refs/heads/release-') }}
-            type=ref,event=pr
             type=ref,event=tag
             type=raw,value=${{ steps.image-tag.outputs.tag }},enable=${{ github.ref_type != 'tag' }}
 
@@ -142,24 +111,25 @@ jobs:
         with:
           context: .
           file: ./Dockerfile.mcp
-          push: true
+          push: ${{ github.event_name == 'push' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
   test-e2e:
     name: Run E2E Tests
     runs-on: ubuntu-latest
-    needs: [authorize, build-and-push]
-    if: ${{ !cancelled() && needs.authorize.result == 'success' && needs.build-and-push.result == 'success' }}
     permissions:
       contents: read
-      packages: read
+    env:
+      # A non-latest tag keeps the default imagePullPolicy at IfNotPresent, so
+      # the image loaded into Kind is used instead of being pulled.
+      IMG: example.com/unstructured-data-controller:e2e
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6.0.3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v6
@@ -167,15 +137,15 @@ jobs:
           go-version-file: "go.mod"
           cache: false
 
-      - name: Determine image tag
-        id: image-tag
-        run: |
-          echo "tag=sha-$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
-
       - name: Create Kind cluster
         uses: helm/kind-action@v1
         with:
           cluster_name: ${{ env.KIND_CLUSTER }}
+
+      - name: Build image and load it into Kind
+        run: |
+          make docker-build IMG="${IMG}"
+          kind load docker-image "${IMG}" --name "${KIND_CLUSTER}"
 
       - name: Install sponge
         run: sudo apt-get update && sudo apt-get install -y moreutils
@@ -183,7 +153,7 @@ jobs:
       - name: Run e2e tests
         env:
           SKIP_CLUSTER_SETUP: "true"
+          GDRIVE_E2E_SA_JSON: ${{ secrets.GDRIVE_E2E_SA_JSON }}
         run: |
-          IMG="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.image-tag.outputs.tag }}"
           kubectl create namespace ${{ env.NAMESPACE }}
-          make test-e2e IMG=${IMG}
+          make test-e2e IMG="${IMG}"

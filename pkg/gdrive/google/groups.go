@@ -18,6 +18,7 @@ package google
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -32,6 +33,11 @@ func (c *Client) GetGroupMembers(
 	ctx context.Context,
 	groupEmail string,
 ) ([]string, error) {
+	if c.cloudIdentityService == nil {
+		return nil, errors.New(
+			"group lookup needs a client built from a service account")
+	}
+
 	logger := log.FromContext(ctx).WithValues(
 		"groupEmail", groupEmail,
 	)

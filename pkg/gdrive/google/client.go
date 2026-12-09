@@ -18,6 +18,7 @@ package google
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -44,9 +45,6 @@ type GoogleClient interface {
 	GetFileMetadata(
 		ctx context.Context, fileID string, maxRetries int,
 	) (*drive.File, error)
-	IsFolderAccessible(
-		ctx context.Context, folderID string,
-	) bool
 	DownloadFile(
 		ctx context.Context, fileID string, maxRetries int,
 	) (io.ReadCloser, error)
@@ -114,15 +112,26 @@ func NewClient(
 	}, nil
 }
 
-// NewClientFromJSON creates a new Google API client using raw service
-// account credentials JSON, avoiding the need to write credentials
-// to a temporary file.
-func NewClientFromJSON(
+// NewClientFromCredential creates a Google API client that acts as the
+// credential's account, with read-only Drive access. Only a service account
+// also gets the Cloud Identity service for group lookups: a user's token is
+// granted Drive access alone.
+func NewClientFromCredential(
 	ctx context.Context,
-	credentialsJSON []byte,
+	credential *Credential,
 ) (*Client, error) {
+	// With no JSON the libraries fall back to ambient credentials, such as the
+	// node's metadata server, instead of failing.
+	if credential == nil || len(credential.raw) == 0 {
+		return nil, fmt.Errorf(
+			"%w: no credential to build a client from", ErrInvalidCredential)
+	}
+	// google.golang.org/api does not enforce the declared type on this path,
+	// so ParseCredential is what guarantees the JSON matches it.
+	credentialsOption := option.WithAuthCredentialsJSON(
+		credential.credentialType, credential.raw)
 	opts := []option.ClientOption{
-		option.WithAuthCredentialsJSON(option.ServiceAccount, credentialsJSON),
+		credentialsOption,
 		option.WithScopes(drive.DriveReadonlyScope),
 	}
 
@@ -132,9 +141,23 @@ func NewClientFromJSON(
 			"failed to create Drive service: %w", err)
 	}
 
+	httpClient, _, err := htransport.NewClient(ctx, opts...)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"failed to create HTTP client: %w", err)
+	}
+
+	client := &Client{
+		driveService: driveService,
+		httpClient:   httpClient,
+	}
+	if credential.credentialType != option.ServiceAccount {
+		return client, nil
+	}
+
 	cloudIdentityService, err := cloudidentity.NewService(
 		ctx,
-		option.WithAuthCredentialsJSON(option.ServiceAccount, credentialsJSON),
+		credentialsOption,
 		option.WithScopes(
 			cloudidentity.CloudIdentityGroupsReadonlyScope),
 	)
@@ -142,16 +165,33 @@ func NewClientFromJSON(
 		return nil, fmt.Errorf(
 			"failed to create Cloud Identity service: %w", err)
 	}
+	client.cloudIdentityService = cloudIdentityService
+	return client, nil
+}
 
-	httpClient, _, err := htransport.NewClient(ctx, opts...)
+// AccountEmail asks Drive which address the client acts as. It always makes the
+// call, so it also proves the key or token still works: a rejected credential
+// fails here, and IsTokenRejected recognises the error.
+func (c *Client) AccountEmail(
+	ctx context.Context,
+	maxRetries int,
+) (string, error) {
+	var about *drive.About
+	err := withRetry(ctx, maxRetries, "AccountEmail",
+		func() error {
+			var callErr error
+			about, callErr = c.driveService.About.Get().
+				Context(ctx).
+				Fields("user(emailAddress)").
+				Do()
+			return callErr
+		})
 	if err != nil {
-		return nil, fmt.Errorf(
-			"failed to create HTTP client: %w", err)
+		return "", fmt.Errorf(
+			"failed to read the account address from Drive: %w", err)
 	}
-
-	return &Client{
-		driveService:         driveService,
-		cloudIdentityService: cloudIdentityService,
-		httpClient:           httpClient,
-	}, nil
+	if about.User == nil || about.User.EmailAddress == "" {
+		return "", errors.New("drive reported no address for this credential")
+	}
+	return about.User.EmailAddress, nil
 }
