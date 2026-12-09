@@ -261,7 +261,6 @@ type objectStore interface {
 	Retrieve(ctx context.Context, filePath string) ([]byte, error)
 	Exists(ctx context.Context, filePath string) (bool, error)
 	ListFilesInPath(ctx context.Context, prefix string) ([]string, error)
-	Delete(ctx context.Context, filePath string) error
 }
 
 var errAllRootsFailed = errors.New(
@@ -272,11 +271,10 @@ var errTooLarge = errors.New("file exceeds the max file size limit")
 
 // GDriveSource implements DataSource for Google Drive folders.
 //
-// Every crawled file, folder and shortcut gets a DriveItemRecord. An item that
-// disappears is never deleted: it is marked deleted, or inaccessible if Drive
-// refused it, once it has been absent for missedCrawlLimit crawls, and its
-// permissions are then withdrawn. The only deletion is of a copy that an item
-// still present has replaced under a new path.
+// Every crawled file, folder and shortcut gets a DriveItemRecord. Nothing is
+// deleted: an item that disappears is marked deleted, or inaccessible if
+// Drive refused it, once it has been absent for missedCrawlLimit crawls, and
+// its permissions are then withdrawn.
 type GDriveSource struct {
 	GDriveClient        DriveClient
 	FolderIDs           []string
@@ -342,12 +340,6 @@ func (g *GDriveSource) sync(ctx context.Context, store objectStore) ([]RawFileMe
 	if err != nil {
 		return nil, fmt.Errorf("listing %s: %w", g.OutputDir, err)
 	}
-	earlierPaths := map[string][]string{}
-	for _, storedPath := range storedPaths {
-		if fileID := g.extractFileID(storedPath); fileID != "" {
-			earlierPaths[fileID] = append(earlierPaths[fileID], storedPath)
-		}
-	}
 
 	logger.Info("gdrive crawl complete, syncing items",
 		"items", len(crawl.items),
@@ -362,7 +354,7 @@ func (g *GDriveSource) sync(ctx context.Context, store objectStore) ([]RawFileMe
 	for _, item := range crawl.items {
 		itemGroup.Go(func() error {
 			deniedRoot := crawl.deniedRoots[item.FileID] && item.Status != gdrive.StatusSuccessful
-			stored, written, err := g.syncItem(ctx, store, item, deniedRoot, earlierPaths[item.FileID])
+			stored, written, err := g.syncItem(ctx, store, item, deniedRoot)
 			mu.Lock()
 			defer mu.Unlock()
 			g.MetadataWritten += written
@@ -476,12 +468,11 @@ func (g *GDriveSource) crawlRoots(ctx context.Context) *driveCrawl {
 	return crawl
 }
 
-// syncItem stores one crawled item's content, permissions and record, given
-// the paths earlier crawls stored for it. It returns the file's metadata if its
-// content is stored, how many files it wrote, and an error only for a
-// filestore failure.
+// syncItem stores one crawled item's content, permissions and record. It
+// returns the file's metadata if its content is stored, how many files it
+// wrote, and an error only for a filestore failure.
 func (g *GDriveSource) syncItem(
-	ctx context.Context, store objectStore, item gdrive.CrawlRecord, deniedRoot bool, earlierPaths []string,
+	ctx context.Context, store objectStore, item gdrive.CrawlRecord, deniedRoot bool,
 ) (*RawFileMetadata, int, error) {
 	logger := log.FromContext(ctx).WithValues("fileID", item.FileID, "kind", item.Kind)
 
@@ -563,40 +554,11 @@ func (g *GDriveSource) syncItem(
 			return nil, written, err
 		}
 	}
-	// Only once the current content is stored, so a failed download leaves
-	// the old copy in place.
-	if stored != nil {
-		if err := retireSupersededPaths(ctx, store, earlierPaths, stored.FilePath, recordPath); err != nil {
-			return stored, written, err
-		}
-	}
 	if record.Status != gdrive.StatusSuccessful {
 		logger.Info("recorded item that was not crawled successfully",
 			"status", record.Status, "error", record.Error)
 	}
 	return stored, written, nil
-}
-
-// retireSupersededPaths deletes what earlier crawls stored for a file at paths
-// other than its current content and record, as when its extension changes.
-// The permission file is shared by every path, so it stays.
-func retireSupersededPaths(
-	ctx context.Context, store objectStore, earlierPaths []string, contentPath, recordPath string,
-) error {
-	logger := log.FromContext(ctx)
-	// Sorted, so content goes before its record (the same path plus ".json"),
-	// and stopping at a failure means no record goes while its content stays.
-	for _, earlierPath := range slices.Sorted(slices.Values(earlierPaths)) {
-		if earlierPath == contentPath || earlierPath == recordPath {
-			continue
-		}
-		if err := store.Delete(ctx, earlierPath); err != nil {
-			return fmt.Errorf("deleting superseded %s: %w", earlierPath, err)
-		}
-		logger.Info("deleted copy superseded by the file's current path",
-			"path", earlierPath, "currentPath", contentPath)
-	}
-	return nil
 }
 
 // syncContent downloads a file whose stored copy is missing or out of date,
