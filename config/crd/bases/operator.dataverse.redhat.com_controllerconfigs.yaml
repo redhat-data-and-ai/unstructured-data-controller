@@ -141,8 +141,10 @@ spec:
                       field.
                     type: string
                   emailAttribute:
-                    description: EmailAttribute is the LDAP attribute containing user
-                      email addresses (e.g., "mail").
+                    description: |-
+                      EmailAttribute is an attribute searched alongside mail when resolving a Google Drive
+                      address to a user, for directories that keep aliases in a separate attribute
+                      (e.g., "mailAlternateAddress"). Defaults to mail.
                     type: string
                   groupDN:
                     description: GroupDN is the base DN for group searches.

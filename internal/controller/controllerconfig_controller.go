@@ -256,8 +256,9 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			BindPassword:     ldapPassword,
 		}, ldap.InitLDAP)
 		if err != nil {
-			logger.Error(err, "failed to initialize LDAP client, will retry")
-			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+			retryAfter := ldap.RetryDelay(err)
+			logger.Error(err, "failed to initialize LDAP client, will retry", "retryAfter", retryAfter)
+			return ctrl.Result{RequeueAfter: retryAfter}, nil
 		}
 
 		_, forceReconcile := config.Labels[controllerutils.ForceReconcileLabel]

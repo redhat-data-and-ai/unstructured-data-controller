@@ -253,7 +253,9 @@ type LDAPConfig struct {
 	// UserSearchFilter is the LDAP filter for user searches (e.g., "(objectClass=person)").
 	// +optional
 	UserSearchFilter string `json:"userSearchFilter,omitempty"`
-	// EmailAttribute is the LDAP attribute containing user email addresses (e.g., "mail").
+	// EmailAttribute is an attribute searched alongside mail when resolving a Google Drive
+	// address to a user, for directories that keep aliases in a separate attribute
+	// (e.g., "mailAlternateAddress"). Defaults to mail.
 	// +optional
 	EmailAttribute string `json:"emailAttribute,omitempty"`
 	// Attributes is the list of LDAP attributes to retrieve.

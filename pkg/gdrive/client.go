@@ -35,6 +35,7 @@ type Client struct {
 	ldapClient         ldap.Client
 	cacheClient        cache.Cache
 	groupFlight        singleflight.Group
+	userFlight         singleflight.Group
 	// accountEmail is the address googleClient acts as.
 	accountEmail string
 }
