@@ -38,6 +38,10 @@ Users authenticate through your OIDC identity provider (Keycloak, Red Hat SSO, O
 
 ## Quick start (local development)
 
+Run `make local-dev-setup` to deploy the controller, Docling, Ollama, and LocalStack in a dedicated Kind cluster. See [Local development with Kind](DEVELOPMENT.md) for prerequisites, a sample upload, and cleanup.
+
+### Manual setup
+
 Prerequisites: Go 1.25+, `kubectl`, Docker or Podman, and a Kubernetes cluster (e.g. [Kind](https://kind.sigs.k8s.io/)). The full walkthrough also uses [LocalStack](https://localstack.cloud/), [docling-serve](https://github.com/docling-project/docling-serve), and [Ollama](https://ollama.com/). See the [setup guide](docs/setup-unstructured-controller.md) for details, including pointing the ControllerConfig at a locally running docling.
 
 ```bash

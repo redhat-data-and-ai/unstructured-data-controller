@@ -1,0 +1,49 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: docling-serve
+spec:
+  selector:
+    app: docling-serve
+  ports:
+    - name: http
+      port: 5001
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: docling-serve
+spec:
+  replicas: 1
+  progressDeadlineSeconds: 1800
+  selector:
+    matchLabels:
+      app: docling-serve
+  template:
+    metadata:
+      labels:
+        app: docling-serve
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: docling-serve
+          image: ghcr.io/docling-project/docling-serve-cpu:v1.41.0
+          ports:
+            - name: http
+              containerPort: 5001
+          env:
+            - name: DOCLING_SERVE_ENABLE_UI
+              value: "true"
+            # Docling fetches the controller's presigned URLs from this Service.
+            - name: DOCLINGCORE_ALLOWED_PRIVATE_IPS
+              value: '["$(LOCALSTACK_SERVICE_HOST)"]'
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "1"
+              memory: 3Gi

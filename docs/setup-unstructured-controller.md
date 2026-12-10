@@ -2,6 +2,8 @@
 
 Simple guide to get the Unstructured Data Controller up and running using [LocalStack](https://localstack.cloud/) for local development and testing.
 
+For a one-command setup with the services and controller running in Kind, see [Local development with Kind](../DEVELOPMENT.md).
+
 ## Prerequisites
 
 - [Docker](https://docs.docker.com/get-docker/) (or Podman with Docker socket)

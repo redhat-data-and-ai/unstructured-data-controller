@@ -98,6 +98,13 @@ help: ## Display this help.
 
 ##@ Development
 
+.PHONY: local-dev-setup local-dev-cleanup
+local-dev-setup: ## Start a dedicated Kind cluster with the controller, Docling, Ollama and LocalStack.
+	bash scripts/local-dev.sh setup
+
+local-dev-cleanup: ## Delete the local development cluster and its data.
+	bash scripts/local-dev.sh cleanup
+
 .PHONY: manifests
 manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
 	$(CONTROLLER_GEN) rbac:roleName=manager-role crd webhook paths="./..." output:crd:artifacts:config=config/crd/bases

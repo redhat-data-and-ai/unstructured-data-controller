@@ -1,0 +1,14 @@
+apiVersion: operator.dataverse.redhat.com/v1alpha1
+kind: ControllerConfig
+metadata:
+  name: controllerconfig
+spec:
+  secretRef: operator-secret
+  doclingServeURL: http://docling-serve:5001
+  nomicEndpoint: http://ollama:11434/v1/embeddings
+  dataStorageBucket: data-storage-bucket
+  dataStorageBucketEndpoint: http://localstack:4566
+  dataStorageBucketRegion: us-east-1
+  dataStorageDirectory: /data/storage
+  maxConcurrentDoclingTasks: 1
+  maxConcurrentLangchainTasks: 2
