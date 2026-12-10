@@ -28,6 +28,7 @@ import (
 
 	"github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive/google"
 )
 
 // DriveStatusDeleted marks an item that has been absent from the source for
@@ -46,8 +47,7 @@ const (
 	// part of the tree it was in cannot be read.
 	unknownGracePeriod = 24 * time.Hour
 
-	googleAppsMimePrefix = "application/vnd.google-apps."
-	driveFileURLFormat   = "https://drive.google.com/open?id=%s"
+	driveFileURLFormat = "https://drive.google.com/open?id=%s"
 
 	reasonTooLarge          = "file is larger than the 128 MB limit"
 	reasonNotDownloadable   = "file type cannot be downloaded"
@@ -174,16 +174,16 @@ func (r *DriveItemRecord) markAbsent(reason absence, now time.Time) bool {
 	return true
 }
 
-// driveContentPath is where a file's content is stored. Workspace files are
-// exported as PDF; an extension that is overlong or contains whitespace is
-// not a real one and is dropped.
+// driveContentPath is where a file's content is stored, with the extension of
+// what DownloadFile returns for it. Otherwise the file name's extension is
+// kept, unless it is overlong or contains whitespace and so is not a real one.
 func driveContentPath(outputDir string, item gdrive.CrawlRecord) string {
-	ext := path.Ext(item.FileName)
-	if len(ext) > maxExtensionLength || strings.ContainsAny(ext, " \t") {
-		ext = ""
-	}
-	if strings.HasPrefix(item.MimeType, googleAppsMimePrefix) {
-		ext = ".pdf"
+	ext := google.StoredExtension(item.MimeType)
+	if ext == "" {
+		ext = path.Ext(item.FileName)
+		if len(ext) > maxExtensionLength || strings.ContainsAny(ext, " \t") {
+			ext = ""
+		}
 	}
 	return path.Join(outputDir, item.FileID+ext)
 }
