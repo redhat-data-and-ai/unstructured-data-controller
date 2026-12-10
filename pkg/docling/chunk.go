@@ -221,6 +221,7 @@ func (c *Client) ChunkDoclingDocument(
 		return nil, errors.New("docling accepted the chunk request but returned no task id")
 	}
 
+	c.acquiredTasks.Store(asyncResponse.TaskID, true)
 	accepted = true
 	return &asyncResponse, nil
 }
@@ -248,7 +249,7 @@ func (c *Client) GetChunks(ctx context.Context, taskID string) (TaskStatus, *Chu
 	}
 
 	if taskStatus.TaskStatus == TaskStatusFailure {
-		c.safeRelease()
+		c.releaseTask(taskID)
 		return "", nil, fmt.Errorf("%w: chunk task failed: task id: %s", ErrChunkTaskEnded, taskID)
 	}
 
@@ -259,14 +260,14 @@ func (c *Client) GetChunks(ctx context.Context, taskID string) (TaskStatus, *Chu
 
 	taskResultURL, err := c.getTaskResultEndpoint(taskID)
 	if err != nil {
-		c.safeRelease()
+		c.releaseTask(taskID)
 		return "", nil, fmt.Errorf("%w: failed to get task result endpoint: %w", ErrChunkTaskEnded, err)
 	}
 
 	logger.Info("sending request to get chunks", "url", taskResultURL)
 	bodyResponse, err := c.doDoclingRequest(ctx, c.retryHTTPClient, http.MethodGet, taskResultURL, nil)
 	if err != nil {
-		c.safeRelease()
+		c.releaseTask(taskID)
 		return "", nil, fmt.Errorf("%w: failed to get the chunk result: %w", ErrChunkTaskEnded, err)
 	}
 	defer func() {
@@ -277,14 +278,14 @@ func (c *Client) GetChunks(ctx context.Context, taskID string) (TaskStatus, *Chu
 
 	var chunkResponse ChunkResponse
 	if err := json.NewDecoder(bodyResponse).Decode(&chunkResponse); err != nil {
-		c.safeRelease()
+		c.releaseTask(taskID)
 		return "", nil, fmt.Errorf("%w: failed to decode chunk response: %w", ErrChunkTaskEnded, err)
 	}
 
 	// The result body carries no status of its own, unlike a conversion
 	// result. Reaching here means the poll said the task had finished, so the
 	// slot is released whatever the body turned out to hold.
-	c.safeRelease()
+	c.releaseTask(taskID)
 	logger.Info("chunk task completed", "task id", taskID, "chunks", len(chunkResponse.Chunks))
 
 	// A chunker that could not load its tokenizer answers with

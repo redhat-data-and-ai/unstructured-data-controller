@@ -27,11 +27,13 @@ type ProcessedDocumentResult struct {
 	MarkdownContent string `json:"markdown_content" db:"markdown_content"`
 }
 
+// GetProcessedDocument returns a file's markdown. Every reader here skips
+// failure records, which have no MARKDOWN_CONTENT.
 func GetProcessedDocument(
 	ctx context.Context, oauthToken, database, schema, table, fileID string,
 ) (*ProcessedDocumentResult, error) {
 	query := fmt.Sprintf(
-		`SELECT FILE_ID, MARKDOWN_CONTENT FROM %s.%s.%s WHERE FILE_ID = ? LIMIT 1`,
+		`SELECT FILE_ID, MARKDOWN_CONTENT FROM %s.%s.%s WHERE FILE_ID = ? AND MARKDOWN_CONTENT IS NOT NULL LIMIT 1`,
 		database, schema, table,
 	)
 
@@ -50,7 +52,7 @@ func CountProcessedDocumentsByFilePath(
 	ctx context.Context, oauthToken, database, schema, table, filePattern string,
 ) (int, error) {
 	query := fmt.Sprintf(
-		`SELECT COUNT(*) AS count FROM %s.%s.%s WHERE FILE_ID LIKE ? ESCAPE '\\'`,
+		`SELECT COUNT(*) AS count FROM %s.%s.%s WHERE MARKDOWN_CONTENT IS NOT NULL AND FILE_ID LIKE ? ESCAPE '\\'`,
 		database, schema, table,
 	)
 	type countResult struct {
@@ -71,7 +73,7 @@ func ListFileIDsByFilePath(
 	ctx context.Context, oauthToken, database, schema, table, filePattern string,
 ) ([]string, error) {
 	query := fmt.Sprintf(
-		`SELECT FILE_ID FROM %s.%s.%s WHERE FILE_ID LIKE ? ESCAPE '\\'`,
+		`SELECT FILE_ID FROM %s.%s.%s WHERE MARKDOWN_CONTENT IS NOT NULL AND FILE_ID LIKE ? ESCAPE '\\'`,
 		database, schema, table,
 	)
 	type fileIDResult struct {
@@ -94,7 +96,8 @@ func GetProcessedDocumentsByFilePath(
 	ctx context.Context, oauthToken, database, schema, table, filePattern string, limit int,
 ) ([]ProcessedDocumentResult, error) {
 	query := fmt.Sprintf(
-		`SELECT FILE_ID, MARKDOWN_CONTENT FROM %s.%s.%s WHERE FILE_ID LIKE ? ESCAPE '\\' LIMIT %d`,
+		`SELECT FILE_ID, MARKDOWN_CONTENT FROM %s.%s.%s `+
+			`WHERE MARKDOWN_CONTENT IS NOT NULL AND FILE_ID LIKE ? ESCAPE '\\' LIMIT %d`,
 		database, schema, table, limit,
 	)
 

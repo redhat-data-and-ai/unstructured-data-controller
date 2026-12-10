@@ -17,10 +17,12 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -283,30 +285,8 @@ func storePageImages(ctx context.Context,
 	return stored, nil
 }
 
-func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job operatorv1alpha1.Job, documentProcessorCR *operatorv1alpha1.DocumentProcessor, inputPath, outputPath string, fs *filestore.FileStore) (err error) {
+func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job operatorv1alpha1.Job, documentProcessorCR *operatorv1alpha1.DocumentProcessor, inputPath, outputPath string, fs *filestore.FileStore) error {
 	logger := log.FromContext(ctx)
-	// recover from panic semaphore panic
-	defer func() {
-		if panicErr := recover(); panicErr != nil {
-			logger.Info("recovered from panic in processJob, likely stale job from previous session", "panic", panicErr, "taskID", job.TaskID, "filePath", job.FilePath)
-			if panicMessage, ok := panicErr.(string); ok && strings.Contains(panicMessage, docling.SemaphorePanicError) {
-				logger.Info("semaphore panic detected, removing stale job", "taskID", job.TaskID)
-				if updateErr := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
-					documentProcessorCR.DeleteJobByFilePath(job.FilePath)
-				}); updateErr != nil {
-					logger.Error(updateErr, "failed to delete stale job after panic", "filePath", job.FilePath)
-					err = updateErr
-					return
-				}
-
-				logger.Info("successfully removed stale job after semaphore panic", "filePath", job.FilePath)
-				err = fmt.Errorf("reconcileJob() function exited with panic: %v", panicErr)
-				return
-			}
-			// we don't want to recover from other types of panic
-			panic(panicErr)
-		}
-	}()
 
 	doclingTaskStatus, doclingResponse, err := doclingClient.GetConvertedFile(ctx, job.TaskID)
 	if err != nil {
@@ -315,13 +295,37 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 
 	switch doclingTaskStatus {
 	case docling.TaskStatusSuccess, docling.TaskStatusPartialSuccess:
+		partialErr := partialConversionError(doclingResponse)
+		if partialErr != "" {
+			logger.Info("docling converted only part of the file", "taskID", job.TaskID, "filePath", job.FilePath,
+				"errors", doclingResponse.Errors, "attempts", job.Attempts)
+			// Retried like a failure, since a page error such as a rate limit may pass;
+			// kept as partial, with the error recorded, once the attempts run out.
+			if job.Attempts < maxDoclingConversionAttempts {
+				return controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+					markForResubmission(documentProcessorCR, job)
+				})
+			}
+		}
 		logger.Info("docling task has been completed successfully, storing the converted file in the filestore", "taskID", job.TaskID, "filePath", job.FilePath)
-		// store the converted file in the filestore
+
+		rawMeta, err := getRawFileMetadata(ctx, job.FilePath, fs)
+		if err != nil {
+			// The result is fetched and its slot freed, so store it rather than lose it.
+			logger.Error(err, "failed to read raw file metadata, storing conversion without it", "filePath", job.FilePath)
+			rawMeta = &unstructured.RawFileMetadata{UID: job.FileIdentifier}
+		}
+
 		convertedFileMetadata := unstructured.ConvertedFileMetadata{
 			RawFilePath:       job.FilePath,
 			FileIdentifier:    job.FileIdentifier,
+			FilePath:          rawMeta.FilePath,
+			FileName:          rawMeta.FileName,
+			FileURL:           rawMeta.FileURL,
+			SourceType:        rawMeta.SourceType,
 			DocumentConverter: unstructured.DocumentConverterDocling,
 			DoclingConfig:     documentProcessorCR.Spec.DocumentProcessorConfig.DoclingConfig,
+			Error:             partialErr,
 		}
 		content := &unstructured.Content{
 			Markdown: doclingResponse.Document.MDContent,
@@ -387,14 +391,31 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 		// if the attempts > max attempts, remove the job from the status
 		if job.Attempts >= maxDoclingConversionAttempts {
 			logger.Error(fmt.Errorf("failed to convert file, max attempts reached for file: %s", job.FilePath), "failed to convert file, max attempts reached")
+			rawMeta, metaErr := getRawFileMetadata(ctx, job.FilePath, fs)
+			if metaErr != nil {
+				logger.Error(metaErr, "failed to read raw file metadata for failed conversion", "filePath", job.FilePath)
+				rawMeta = &unstructured.RawFileMetadata{UID: job.FileIdentifier}
+			}
+			written, err := writeFailedConversionResult(ctx, job.FilePath, rawMeta, maxConversionAttemptsReason,
+				documentProcessorCR.Spec.DocumentProcessorConfig.DoclingConfig, inputPath, outputPath, fs)
+			if err != nil {
+				return err
+			}
 			if updateErr := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
 				documentProcessorCR.AddPermanentlyFailingFile(job.FilePath)
 				documentProcessorCR.DeleteJobByFilePath(job.FilePath)
+				if written {
+					documentProcessorCR.Status.FilesProcessed++
+				}
 			}); updateErr != nil {
 				logger.Error(updateErr, "failed to delete job from status as it has failed or skipped", "filePath", job.FilePath)
 				return updateErr
 			}
 			logger.Info("successfully deleted job from status as it has failed or skipped", "filePath", job.FilePath)
+		} else if updateErr := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+			markForResubmission(documentProcessorCR, job)
+		}); updateErr != nil {
+			return updateErr
 		}
 
 	case docling.TaskStatusPending, docling.TaskStatusStarted:
@@ -424,10 +445,9 @@ func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFi
 		return nil
 	}
 
-	// fetch the File UID
-	fileUID, err := getFileUID(ctx, rawFilePath, fs)
+	// fetch the raw file metadata
+	rawMeta, err := getRawFileMetadata(ctx, rawFilePath, fs)
 	if err != nil {
-		logger.Error(err, "Failed to get file UID")
 		return err
 	}
 
@@ -439,10 +459,22 @@ func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFi
 	}
 	response, err := doclingClient.ConvertFile(ctx, fileURL, *doclingCfg)
 	if err != nil {
-		logger.Error(err, "failed to convert file")
 		if strings.Contains(err.Error(), docling.SemaphoreAcquireError) {
-			logger.Error(err, "failed to convert file, semaphore acquire error, will try again later")
-			return nil // no error, just skip the conversion this time
+			logger.Info("semaphore full, will try again later", "filePath", rawFilePath)
+			return nil
+		}
+		logger.Error(err, "failed to convert file")
+		written, storeErr := writeFailedConversionResult(ctx, rawFilePath, rawMeta, conversionRequestFailureReason(err),
+			documentProcessorCR.Spec.DocumentProcessorConfig.DoclingConfig, inputPath, outputPath, fs)
+		if storeErr != nil {
+			return errors.Join(err, storeErr)
+		}
+		if written {
+			if patchErr := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+				documentProcessorCR.Status.FilesProcessed++
+			}); patchErr != nil {
+				return errors.Join(err, patchErr)
+			}
 		}
 		return err
 	}
@@ -459,7 +491,7 @@ func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFi
 	if err := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
 		documentProcessorCR.AddOrUpdateJob(operatorv1alpha1.Job{
 			FilePath:          rawFilePath,
-			FileIdentifier:    fileUID,
+			FileIdentifier:    rawMeta.UID,
 			DocumentConverter: string(unstructured.DocumentConverterDocling),
 			DoclingConfig:     documentProcessorCR.Spec.DocumentProcessorConfig.DoclingConfig,
 			TaskID:            response.TaskID,
@@ -501,12 +533,12 @@ func (r *DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFi
 		return false, nil
 	}
 
-	// fetch the File UID
-	fileUID, err := getFileUID(ctx, rawFilePath, fs)
+	// fetch the raw file metadata
+	rawMeta, err := getRawFileMetadata(ctx, rawFilePath, fs)
 	if err != nil {
-		logger.Error(err, "Failed to get file UID")
 		return false, err
 	}
+	fileUID := rawMeta.UID
 
 	// does the converted file exist in the output directory?
 	convertedFilePath := unstructured.RemapToOutputDir(
@@ -536,7 +568,11 @@ func (r *DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFi
 			DoclingConfig:     documentProcessorCR.Spec.DocumentProcessorConfig.DoclingConfig,
 		}
 
-		if currentConvertedFileMetadata.Equal(&fileToConvertMetadata) {
+		// A failure record is not a usable conversion, so it falls through to the
+		// permanent-failure and job checks rather than resubmitting unconditionally.
+		if convertedFile.ConvertedDocument.Content == nil {
+			logger.Info("converted file is a failure record, checking whether to convert again", "filePath", rawFilePath)
+		} else if currentConvertedFileMetadata.Equal(&fileToConvertMetadata) {
 			logger.Info("converted file has the same configuration, no conversion needed", "filePath", rawFilePath)
 			// A lost job left behind by a conversion that did finish would
 			// otherwise stay in status, and keep the resource requeuing, forever.
@@ -587,9 +623,17 @@ func (r *DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFi
 		}
 		return true, nil
 	case jobGiveUp:
+		written, err := writeFailedConversionResult(ctx, rawFilePath, rawMeta, maxConversionAttemptsReason,
+			documentProcessorCR.Spec.DocumentProcessorConfig.DoclingConfig, inputPath, outputPath, fs)
+		if err != nil {
+			return false, err
+		}
 		if err := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
 			documentProcessorCR.AddPermanentlyFailingFile(rawFilePath)
 			documentProcessorCR.DeleteJobByFilePath(rawFilePath)
+			if written {
+				documentProcessorCR.Status.FilesProcessed++
+			}
 		}); err != nil {
 			return false, fmt.Errorf("giving up on %s: %w", rawFilePath, err)
 		}
@@ -597,6 +641,34 @@ func (r *DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFi
 	default:
 		return false, fmt.Errorf("unknown job action %d for %s", action, rawFilePath)
 	}
+}
+
+// markForResubmission records a failed attempt: with no task id the file loop
+// resubmits the job, carrying its Attempts.
+func markForResubmission(documentProcessorCR *operatorv1alpha1.DocumentProcessor, job operatorv1alpha1.Job) {
+	job.TaskID = ""
+	job.Status = string(docling.TaskStatusFailure)
+	documentProcessorCR.AddOrUpdateJob(job)
+}
+
+// partialConversionError summarises the errors docling reported for a result it
+// only partly converted, or is empty if there are none. Only module names are
+// kept, since the messages can carry URLs and the summary is shown to readers.
+func partialConversionError(response *docling.DoclingResponse) string {
+	if response.Status != docling.TaskStatusPartialSuccess || len(response.Errors) == 0 {
+		return ""
+	}
+	var modules []string
+	for _, doclingErr := range response.Errors {
+		if doclingErr.ModuleName != "" && !slices.Contains(modules, doclingErr.ModuleName) {
+			modules = append(modules, doclingErr.ModuleName)
+		}
+	}
+	summary := fmt.Sprintf("partial conversion: docling reported %d error(s)", len(response.Errors))
+	if len(modules) > 0 {
+		summary += " in " + strings.Join(modules, ", ")
+	}
+	return summary
 }
 
 // settleFinishedLostJob drops a lost job whose conversion is already stored and
@@ -650,22 +722,18 @@ func existingJobDecision(
 	}
 }
 
-func getFileUID(ctx context.Context, rawFilePath string, fs *filestore.FileStore) (string, error) {
-	logger := log.FromContext(ctx)
+func getRawFileMetadata(ctx context.Context, rawFilePath string, fs *filestore.FileStore) (*unstructured.RawFileMetadata, error) {
 	metaDataFileRaw, err := fs.Retrieve(ctx, unstructured.MetadataPath(rawFilePath))
 	if err != nil {
-		logger.Error(err, "Failed to retrieve metadata file")
-		return "", err
+		return nil, fmt.Errorf("reading metadata for %s: %w", rawFilePath, err)
 	}
 
-	metaDataFile := unstructured.RawFileMetadata{}
-	err = json.Unmarshal(metaDataFileRaw, &metaDataFile)
-	if err != nil {
-		logger.Error(err, "Failed to unmarshal metadata file")
-		return "", err
+	metaDataFile := &unstructured.RawFileMetadata{}
+	if err := json.Unmarshal(metaDataFileRaw, metaDataFile); err != nil {
+		return nil, fmt.Errorf("decoding metadata for %s: %w", rawFilePath, err)
 	}
 
-	return metaDataFile.UID, nil
+	return metaDataFile, nil
 }
 
 func (r *DocumentProcessorReconciler) findDependents(ctx context.Context, obj client.Object) []reconcile.Request {
@@ -707,6 +775,89 @@ func (r *DocumentProcessorReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			MaxConcurrentReconciles: controllerutils.ConcurrencyOverride(controllerutils.EnvConcurrencyDocumentProcessor),
 		}).
 		Complete(r)
+}
+
+// writeFailedConversionResult stores a conversion failure record and reports
+// whether it wrote one. reason is shown to every reader of the pipeline, so it
+// must not carry a raw error, which can name internal hosts.
+func writeFailedConversionResult(ctx context.Context, rawFilePath string, rawMeta *unstructured.RawFileMetadata, reason string, doclingConfig operatorv1alpha1.DoclingConfig, inputPath, outputPath string, fs *filestore.FileStore) (bool, error) {
+	failedFile := unstructured.ConvertedFile{
+		ConvertedDocument: &unstructured.ConvertedDocument{
+			Metadata: &unstructured.ConvertedFileMetadata{
+				RawFilePath:       rawFilePath,
+				FileIdentifier:    rawMeta.UID,
+				FilePath:          rawMeta.FilePath,
+				FileName:          rawMeta.FileName,
+				FileURL:           rawMeta.FileURL,
+				SourceType:        rawMeta.SourceType,
+				DocumentConverter: unstructured.DocumentConverterDocling,
+				DoclingConfig:     doclingConfig,
+				Error:             reason,
+			},
+		},
+	}
+	failedPath := unstructured.RemapToOutputDir(rawFilePath+".json", inputPath, outputPath)
+	return storeFailureRecord(ctx, fs, failedPath, failedFile, hasConvertedContent)
+}
+
+var maxConversionAttemptsReason = fmt.Sprintf("conversion failed: max attempts (%d) reached", maxDoclingConversionAttempts)
+
+// conversionRequestFailureReason says why docling did not take a conversion
+// request, without the error text itself.
+func conversionRequestFailureReason(err error) string {
+	if httpErr, ok := errors.AsType[*docling.DoclingHTTPError](err); ok {
+		return fmt.Sprintf("conversion request rejected: docling returned HTTP %d", httpErr.StatusCode)
+	}
+	return "conversion request failed: docling unavailable"
+}
+
+type outputStore interface {
+	Exists(ctx context.Context, filePath string) (bool, error)
+	Retrieve(ctx context.Context, filePath string) ([]byte, error)
+	Store(ctx context.Context, filePath string, data []byte) error
+}
+
+// storeFailureRecord writes record to filePath unless the file holds usable
+// output or the same record, and reports whether it wrote. Callers count a
+// write in FilesProcessed, which is what wakes the DestinationSyncer. It errors
+// when it cannot check or write the file, so the caller can try again later.
+func storeFailureRecord(ctx context.Context, fs outputStore, filePath string, record any, usable func([]byte) bool) (bool, error) {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return false, fmt.Errorf("marshaling failure record for %s: %w", filePath, err)
+	}
+	exists, err := fs.Exists(ctx, filePath)
+	if err != nil {
+		return false, fmt.Errorf("checking %s before recording a failure: %w", filePath, err)
+	}
+	if exists {
+		existing, err := fs.Retrieve(ctx, filePath)
+		if err != nil {
+			return false, fmt.Errorf("reading %s before recording a failure: %w", filePath, err)
+		}
+		if usable(existing) || bytes.Equal(existing, data) {
+			return false, nil
+		}
+	}
+	if err := fs.Store(ctx, filePath, data); err != nil {
+		return false, fmt.Errorf("storing failure record %s: %w", filePath, err)
+	}
+	return true, nil
+}
+
+func hasConvertedContent(data []byte) bool {
+	var file unstructured.ConvertedFile
+	return json.Unmarshal(data, &file) == nil && file.ConvertedDocument != nil && file.ConvertedDocument.Content != nil
+}
+
+func hasChunks(data []byte) bool {
+	var file unstructured.ChunksFile
+	return json.Unmarshal(data, &file) == nil && file.ChunksDocument != nil && file.ChunksDocument.Chunks != nil
+}
+
+func hasEmbeddings(data []byte) bool {
+	var file unstructured.EmbeddingsFile
+	return json.Unmarshal(data, &file) == nil && file.EmbeddingDocument != nil && file.EmbeddingDocument.Embeddings != nil
 }
 
 func (r *DocumentProcessorReconciler) handleError(ctx context.Context, documentProcessorCR *operatorv1alpha1.DocumentProcessor, err error) (ctrl.Result, error) {

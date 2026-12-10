@@ -17,6 +17,7 @@ limitations under the License.
 package unstructured
 
 import (
+	"net/url"
 	"path"
 	"path/filepath"
 	"slices"
@@ -38,8 +39,24 @@ func RemapToOutputDir(filePath, inputDir, outputDir string) string {
 }
 
 type RawFileMetadata struct {
-	FilePath string `json:"filePath,omitempty"`
-	UID      string `json:"uid,omitempty"`
+	FilePath   string `json:"filePath,omitempty"`
+	UID        string `json:"uid,omitempty"`
+	FileName   string `json:"fileName,omitempty"`
+	FileURL    string `json:"fileURL,omitempty"`
+	SourceType string `json:"sourceType,omitempty"`
+	// Error is empty for a successful item and otherwise starts with the
+	// status, e.g. "inaccessible: ...", so it can be filtered on.
+	Error string `json:"error,omitempty"`
+}
+
+// escapePath path-escapes each segment of a slash-separated path, so a name
+// holding "#" or "?" still links to the whole path.
+func escapePath(slashPath string) string {
+	segments := strings.Split(slashPath, "/")
+	for i, segment := range segments {
+		segments[i] = url.PathEscape(segment)
+	}
+	return strings.Join(segments, "/")
 }
 
 func MetadataPath(rawFilePath string) string {

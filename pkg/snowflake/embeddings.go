@@ -62,12 +62,14 @@ type ChunkResult struct {
 	RerankerScore *float64 `json:"reranker_score,omitempty"`
 }
 
+// SearchChunks returns the chunks nearest the vector. Both searches skip
+// failure records, which have no EMBEDDING.
 func SearchChunks(
 	ctx context.Context, oauthToken, database, schema, table, vectorLiteral string, limit int,
 ) ([]ChunkResult, error) {
 	query := fmt.Sprintf(
 		`SELECT `+strings.Join(chunkColumns, ", ")+`, VECTOR_COSINE_SIMILARITY(EMBEDDING, %s::VECTOR(FLOAT,768)) AS score `+
-			`FROM %s.%s.%s ORDER BY score DESC LIMIT %d`,
+			`FROM %s.%s.%s WHERE EMBEDDING IS NOT NULL ORDER BY score DESC LIMIT %d`,
 		vectorLiteral, database, schema, table, limit,
 	)
 
@@ -84,7 +86,7 @@ func SearchChunksWithFileFilter(
 ) ([]ChunkResult, error) {
 	query := fmt.Sprintf(
 		`SELECT `+strings.Join(chunkColumns, ", ")+`, VECTOR_COSINE_SIMILARITY(EMBEDDING, %s::VECTOR(FLOAT,768)) AS score `+
-			`FROM %s.%s.%s WHERE FILE_ID LIKE ? ESCAPE '\\' ORDER BY score DESC LIMIT %d`,
+			`FROM %s.%s.%s WHERE EMBEDDING IS NOT NULL AND FILE_ID LIKE ? ESCAPE '\\' ORDER BY score DESC LIMIT %d`,
 		vectorLiteral, database, schema, table, limit,
 	)
 

@@ -113,46 +113,58 @@ func queryRows[T any](ctx context.Context, oauthToken, query string, args ...any
 func queryRowsIn[T any](
 	ctx context.Context, oauthToken, database, schema, query string, args ...any,
 ) ([]T, error) {
+	return queryIn(ctx, oauthToken, database, schema, query, scanRows[T], args...)
+}
+
+// queryIn runs a query in a session with database and schema set, and returns
+// what scan reads from its rows. It retries as queryRows describes.
+func queryIn[T any](
+	ctx context.Context, oauthToken, database, schema, query string,
+	scan func(*sql.Rows) (T, error), args ...any,
+) (T, error) {
+	var zero T
 	var lastErr error
 	for attempt := range maxQueryRetries {
 		// each attempt opens a fresh connection, which gets new pre-signed S3 URLs
-		results, err := executeQuery[T](ctx, oauthToken, database, schema, query, args...)
+		result, err := executeQuery(ctx, oauthToken, database, schema, query, scan, args...)
 		if err != nil {
 			lastErr = err
 			// non-network errors (e.g. syntax, auth) won't benefit from retry
 			if !isRetryableError(err) {
-				return nil, err
+				return zero, err
 			}
 			// backoff before next attempt: 3s, 6s
 			if attempt < maxQueryRetries-1 {
 				select {
 				case <-ctx.Done():
-					return nil, ctx.Err()
+					return zero, ctx.Err()
 				case <-time.After(time.Duration(attempt+1) * 3 * time.Second):
 				}
 			}
 			continue
 		}
-		return results, nil
+		return result, nil
 	}
-	return nil, fmt.Errorf("failed after %d attempts: %w", maxQueryRetries, lastErr)
+	return zero, fmt.Errorf("failed after %d attempts: %w", maxQueryRetries, lastErr)
 }
 
 // executeQuery runs a single query attempt: open connection, query, scan, close.
 func executeQuery[T any](
-	ctx context.Context, oauthToken, database, schema, query string, args ...any,
-) ([]T, error) {
+	ctx context.Context, oauthToken, database, schema, query string,
+	scan func(*sql.Rows) (T, error), args ...any,
+) (T, error) {
+	var zero T
 	db, err := openConnectionIn(oauthToken, database, schema)
 	if err != nil {
-		return nil, err
+		return zero, err
 	}
 	defer func() { _ = db.Close() }()
 
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("query failed: %w", err)
+		return zero, fmt.Errorf("query failed: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 
-	return scanRows[T](rows)
+	return scan(rows)
 }

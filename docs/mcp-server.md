@@ -263,12 +263,13 @@ The full authorization flow follows the [MCP Authorization specification (2025-1
 | `GET`                   | `/auth/callback/oidc`                     | None         | SSO callback handler                     |
 | `GET`                   | `/auth/complete/{token}`                  | None         | Post-authentication completion page      |
 | `POST`                  | `/auth/token`                             | None         | Token endpoint (code exchange, refresh)  |
+| `GET`                   | `/api/v1/pipelines/{pipeline_name}/files` | Bearer token | File processing status (REST)            |
 | `GET`                   | `/healthz`                                | None         | Liveness probe                           |
 | `GET`                   | `/readyz`                                 | None         | Readiness probe                          |
 
 ## Tools
 
-All five tools are reached over `POST <MCP_PUBLIC_URL>/mcp` with a Bearer token. Access is row-level: every tool runs its Snowflake queries as the authenticated user, so a caller only ever sees the rows their Snowflake grants and row access policies allow.
+Every tool is reached over `POST <MCP_PUBLIC_URL>/mcp` with a Bearer token. Access is row-level: every tool runs its Snowflake queries as the authenticated user, so a caller only ever sees the rows their Snowflake grants and row access policies allow.
 
 ### Call order
 
@@ -533,6 +534,57 @@ The tool registers only when introspection is on, and logs the reason when it is
 | Setting                                    | Why it is required                                                                 |
 | ------------------------------------------ | ------------------------------------------------------------------------------------ |
 | `SSO_DISABLE_INTROSPECTION` unset or false | The caller's verified identity is what the Snowflake query runs as, so an unverified one would mean an unfiltered search. |
+
+### `get_pipeline_processing_status`
+
+Reports how far each item the pipeline's SourceCrawler recorded got through every stage that records its files in Snowflake. The same result is served over REST by `GET /api/v1/pipelines/{pipeline_name}/files`.
+
+**Request:**
+
+| Parameter       | Type    | Required | Description                                                                                                         |
+| --------------- | ------- | -------- | ------------------------------------------------------------------------------------------------------------------- |
+| `pipeline_name` | string  | Yes      | Name of the UnstructuredDataPipeline. If not known, call `list_unstructured_data_pipelines_for_user` first.         |
+| `file_id`       | string  | No       | Exact file identifier. Mutually exclusive with `file_name`.                                                         |
+| `file_name`     | string  | No       | Case-insensitive substring of the file name. Mutually exclusive with `file_id`.                                     |
+| `status`        | string  | No       | `succeeded`, `failed`, `inaccessible`, `deleted` or `skipped`. Narrows the files returned, not the counts. Any other value is refused. |
+| `limit`         | integer | No       | Maximum files to return. Defaults to 300, at most 1000.                                                             |
+
+**Response:**
+
+| Field                  | Type    | Description                                                                                             |
+| ---------------------- | ------- | ------------------------------------------------------------------------------------------------------- |
+| `pipeline_name`        | string  | The pipeline queried.                                                                                   |
+| `total_files`          | integer | Files matching `file_id` / `file_name`. Folders and shortcuts are listed but not counted.               |
+| `failed_files`         | integer | Of those, files with an error in any stage. Deleted and skipped files are not failures; inaccessible files are. |
+| `source_type`          | string  | The source the crawler reads, `s3`, `git` or `googleDrive`.                                               |
+| `files[].file_id`      | string  | File identifier.                                                                                        |
+| `files[].file_path`, `files[].file_name`, `files[].file_url` | string | Where the item lives in its source. `file_url` is empty when no link can be built. |
+| `files[].kind`         | string  | `file`, `folder` or `shortcut`.                                                                         |
+| `files[].stages[]`     | array   | One entry per stage, source first: `name`, `type`, `status` and `error`.                               |
+
+A stage's `status` is `succeeded`, `failed`, or `not_reached` when the stage has no record of the file yet. The source stage can also report `inaccessible`, `deleted` or `skipped`. Later stages are `not_applicable` for folders and shortcuts. A failure's `error` is a short reason such as `conversion failed: max attempts (3) reached`; the full error is only in the controller log. A document docling converted only partly is retried, then kept with its convert stage `failed` and an error such as `partial conversion: docling reported 2 error(s) in VlmPipeline`, so later stages can still succeed on what was converted.
+
+```json
+{
+  "pipeline_name": "product-docs",
+  "total_files": 2,
+  "failed_files": 1,
+  "source_type": "s3",
+  "files": [
+    {
+      "file_id": "guide.pdf", "file_path": "docs/guide.pdf", "file_name": "guide.pdf", "file_url": "https://...", "kind": "file",
+      "stages": [
+        { "name": "crawl", "type": "SourceCrawler", "status": "succeeded", "error": "" },
+        { "name": "convert", "type": "DocumentProcessor", "status": "failed", "error": "conversion failed: max attempts (3) reached" }
+      ]
+    }
+  ]
+}
+```
+
+**REST:** `GET /api/v1/pipelines/{pipeline_name}/files` takes a Bearer token and the same `file_id`, `file_name` and `status` as query parameters, paged with `page` (from 1) and `page_size` (default 100, at most 1000) instead of `limit`. It returns the response above as JSON, or `{"error": "..."}` with 400 for a bad parameter, 401 without a token, 404 for an unknown pipeline and 500 for a misconfigured pipeline or a failed query.
+
+**Requirements:** the pipeline must have exactly one SourceCrawler stage with a Snowflake `queryConfig`; later stages are reported only if they have one. Every table must have `FILE_ID` and `ERROR`; the SourceCrawler's table also needs `FILE_PATH`, `FILE_NAME`, `FILE_URL`, `SOURCE_TYPE`, `KIND` and `STATUS`, for every source type. The query runs in a session set to the SourceCrawler table's database and schema, so a row access policy comparing `CURRENT_SCHEMA()` applies. A stage records a failure as a row with `ERROR` set, so the search tools above skip rows that have no content.
 
 ## Package Structure
 

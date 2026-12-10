@@ -26,6 +26,7 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/filestore"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gitclient"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/pathfilter"
@@ -37,6 +38,10 @@ type GitSource struct {
 	FileFormats []string
 	OutputDir   string
 	CommitSHA   string
+	RepoURL     string
+	RepoSlug    string
+	Revision    string
+	Provider    v1alpha1.GitProvider
 }
 
 func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.FileStore) ([]RawFileMetadata, error) {
@@ -62,15 +67,18 @@ func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.File
 			continue
 		}
 
-		filePath := path.Join(g.OutputDir, entry.Path)
-		sourceFileMap[filePath] = true
+		storagePath := path.Join(g.OutputDir, entry.Path)
+		sourceFileMap[storagePath] = true
 
 		file := RawFileMetadata{
-			FilePath: filePath,
-			UID:      entry.Hash,
+			FilePath:   path.Join(g.RepoSlug, entry.Path),
+			UID:        entry.Hash,
+			FileName:   path.Base(entry.Path),
+			FileURL:    g.fileURL(entry.Path),
+			SourceType: "git",
 		}
 
-		stored, err := g.storeFile(ctx, fs, &file, entry.Content)
+		stored, err := g.storeFile(ctx, fs, storagePath, &file, entry.Content)
 		if err != nil {
 			logger.Error(err, "failed to store git file", "path", entry.Path)
 			errorList[entry.Path] = err
@@ -112,14 +120,23 @@ func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.File
 	return storedFiles, nil
 }
 
+// fileURL links to a file on its host, or is empty for a host whose link
+// format is not known.
+func (g *GitSource) fileURL(filePath string) string {
+	if g.Provider != v1alpha1.GitProviderGitLab {
+		return ""
+	}
+	repoURL := strings.TrimSuffix(strings.TrimSuffix(g.RepoURL, "/"), ".git")
+	return fmt.Sprintf("%s/-/blob/%s/%s", repoURL, escapePath(g.Revision), escapePath(filePath))
+}
+
 func (*GitSource) storeFile(
-	ctx context.Context, fs *filestore.FileStore, file *RawFileMetadata, content []byte,
+	ctx context.Context, fs *filestore.FileStore, storagePath string, file *RawFileMetadata, content []byte,
 ) (bool, error) {
 	logger := log.FromContext(ctx)
-	filePath := file.FilePath
-	metadataPath := MetadataPath(filePath)
+	metadataPath := MetadataPath(storagePath)
 
-	fileExists, err := fs.Exists(ctx, filePath)
+	fileExists, err := fs.Exists(ctx, storagePath)
 	if err != nil {
 		return false, err
 	}
@@ -129,6 +146,7 @@ func (*GitSource) storeFile(
 		return false, err
 	}
 
+	contentChanged := true
 	if fileExists && metadataExists {
 		metadata, err := fs.Retrieve(ctx, metadataPath)
 		if err != nil {
@@ -138,23 +156,29 @@ func (*GitSource) storeFile(
 		if err := json.Unmarshal(metadata, &existingFile); err != nil {
 			return false, err
 		}
-		if existingFile.UID == file.UID {
-			logger.V(1).Info("git file unchanged, skipping", "file", filePath)
+		if existingFile == *file {
+			logger.V(1).Info("git file unchanged, skipping", "file", storagePath)
 			return false, nil
 		}
+		// Same content under another revision still needs its metadata
+		// refreshed, since the file URL names the revision.
+		contentChanged = existingFile.UID != file.UID
 	}
 
-	if err := fs.Store(ctx, filePath, content); err != nil {
-		return false, fmt.Errorf("failed to store file %s: %w", filePath, err)
+	if contentChanged {
+		if err := fs.Store(ctx, storagePath, content); err != nil {
+			return false, fmt.Errorf("failed to store file %s: %w", storagePath, err)
+		}
 	}
 
 	metadataData, err := json.Marshal(file)
 	if err != nil {
-		return false, fmt.Errorf("failed to marshal metadata for %s: %w", filePath, err)
+		return false, fmt.Errorf("failed to marshal metadata for %s: %w", storagePath, err)
 	}
 	if err := fs.Store(ctx, metadataPath, metadataData); err != nil {
-		return false, fmt.Errorf("failed to store metadata for %s: %w", filePath, err)
+		return false, fmt.Errorf("failed to store metadata for %s: %w", storagePath, err)
 	}
 
+	// A metadata-only rewrite still has to be synced downstream, so it counts as stored.
 	return true, nil
 }
