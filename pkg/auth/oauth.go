@@ -47,12 +47,25 @@ type OAuthConfig struct {
 	// TokenValidation selects how a Bearer token is checked. See the
 	// ValidationMode constants.
 	TokenValidation ValidationMode
-	// JWKSURL publishes the issuer's signing keys. Required by ValidationJWKS.
-	JWKSURL string
-	// Issuer is the exact "iss" every accepted token must carry. Required by
-	// ValidationJWKS, since a signature alone does not say who vouched for it.
-	Issuer string
+	// JWKSIssuers are the issuers whose tokens ValidationJWKS accepts, paired
+	// from SSO_ISSUER and SSO_JWKS_URL. More than one is refused in EnvironmentProd.
+	JWKSIssuers []JWKSIssuer
+	// Environment is the deployment tier the server runs in.
+	Environment Environment
 }
+
+// Environment is the deployment tier the server runs in.
+type Environment string
+
+// Every tier except EnvironmentProd allows tokens from more than one JWKS issuer.
+const (
+	EnvironmentSandbox Environment = "sandbox"
+	EnvironmentDev     Environment = "dev"
+	EnvironmentPreprod Environment = "preprod"
+	// EnvironmentProd is the default, so an unset MCP_ENVIRONMENT never widens
+	// whose tokens are trusted.
+	EnvironmentProd Environment = "prod"
+)
 
 // URL schemes, named because the package compares and builds them in several
 // places and a typo in a scheme comparison fails open.
@@ -87,8 +100,16 @@ func NewOAuthConfigFromEnv() (*OAuthConfig, error) {
 		CallbackURL:          os.Getenv("SSO_CALLBACK_URL"),
 		DisableIntrospection: boolFromEnv("SSO_DISABLE_INTROSPECTION"),
 		TokenValidation:      ValidationMode(strings.TrimSpace(os.Getenv("SSO_TOKEN_VALIDATION"))),
-		JWKSURL:              strings.TrimSpace(os.Getenv("SSO_JWKS_URL")),
-		Issuer:               strings.TrimSpace(os.Getenv("SSO_ISSUER")),
+		Environment:          Environment(strings.TrimSpace(os.Getenv("MCP_ENVIRONMENT"))),
+	}
+
+	switch cfg.Environment {
+	case "":
+		cfg.Environment = EnvironmentProd
+	case EnvironmentSandbox, EnvironmentDev, EnvironmentPreprod, EnvironmentProd:
+	default:
+		return nil, fmt.Errorf("MCP_ENVIRONMENT is %q, want one of %q, %q, %q or %q",
+			cfg.Environment, EnvironmentSandbox, EnvironmentDev, EnvironmentPreprod, EnvironmentProd)
 	}
 
 	switch cfg.TokenValidation {
@@ -103,15 +124,11 @@ func NewOAuthConfigFromEnv() (*OAuthConfig, error) {
 	// Fail at startup rather than on the first request. Without these two a
 	// JWKS verifier cannot tell a genuine token from one signed by anybody.
 	if cfg.TokenValidation == ValidationJWKS {
-		if cfg.JWKSURL == "" {
-			return nil, errors.New("SSO_TOKEN_VALIDATION=jwks requires SSO_JWKS_URL")
-		}
-		if cfg.Issuer == "" {
-			return nil, errors.New("SSO_TOKEN_VALIDATION=jwks requires SSO_ISSUER")
-		}
-		if err := requireSecureURL("SSO_JWKS_URL", cfg.JWKSURL); err != nil {
+		issuers, err := jwksIssuersFromEnv(cfg.Environment)
+		if err != nil {
 			return nil, err
 		}
+		cfg.JWKSIssuers = issuers
 		// Both flags are answers to the same problem, and the older one wins
 		// silently in validateToken, which would leave signatures unchecked
 		// while the startup log claims otherwise.
@@ -123,6 +140,65 @@ func NewOAuthConfigFromEnv() (*OAuthConfig, error) {
 	}
 
 	return cfg, nil
+}
+
+// jwksIssuersFromEnv pairs entry i of SSO_ISSUER with entry i of SSO_JWKS_URL.
+func jwksIssuersFromEnv(environment Environment) ([]JWKSIssuer, error) {
+	urls, err := listFromEnv("SSO_JWKS_URL")
+	if err != nil {
+		return nil, err
+	}
+	issuers, err := listFromEnv("SSO_ISSUER")
+	if err != nil {
+		return nil, err
+	}
+	if len(urls) == 0 {
+		return nil, errors.New("SSO_TOKEN_VALIDATION=jwks requires SSO_JWKS_URL")
+	}
+	if len(issuers) == 0 {
+		return nil, errors.New("SSO_TOKEN_VALIDATION=jwks requires SSO_ISSUER")
+	}
+	if len(urls) != len(issuers) {
+		return nil, fmt.Errorf("SSO_JWKS_URL has %d entries but SSO_ISSUER has %d: entry i of each is paired",
+			len(urls), len(issuers))
+	}
+	// A username is unique only within one issuer, so a second issuer can
+	// present any production user's name.
+	if len(issuers) > 1 && environment == EnvironmentProd {
+		return nil, fmt.Errorf("more than one SSO_ISSUER is not allowed with MCP_ENVIRONMENT=%s", EnvironmentProd)
+	}
+
+	pairs := make([]JWKSIssuer, len(issuers))
+	seen := make(map[string]bool, len(issuers))
+	for i := range issuers {
+		if seen[issuers[i]] {
+			return nil, fmt.Errorf("SSO_ISSUER lists %q more than once", issuers[i])
+		}
+		seen[issuers[i]] = true
+		if err := requireSecureURL(fmt.Sprintf("SSO_JWKS_URL entry %d", i+1), urls[i]); err != nil {
+			return nil, err
+		}
+		pairs[i] = JWKSIssuer{Issuer: issuers[i], JWKSURL: urls[i]}
+	}
+	return pairs, nil
+}
+
+// listFromEnv splits a comma-separated variable, returning nil when it is unset
+// and an error for an empty entry, which is always a typo that would shift
+// every later pairing.
+func listFromEnv(key string) ([]string, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil, nil
+	}
+	entries := strings.Split(raw, ",")
+	for i := range entries {
+		entries[i] = strings.TrimSpace(entries[i])
+		if entries[i] == "" {
+			return nil, fmt.Errorf("%s has an empty entry at position %d", key, i+1)
+		}
+	}
+	return entries, nil
 }
 
 // requireSecureURL rejects a plaintext key or token endpoint, because anyone on

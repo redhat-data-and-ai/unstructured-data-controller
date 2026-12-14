@@ -102,10 +102,19 @@ func main() {
 
 	var middlewareOpts []auth.MiddlewareOption
 	if oauthCfg.TokenValidation == auth.ValidationJWKS {
-		middlewareOpts = append(middlewareOpts, auth.WithJWKSVerifier(
-			auth.NewJWKSVerifier(oauthCfg.JWKSURL, oauthCfg.Issuer, nil)))
+		jwksVerifier, err := auth.NewJWKSVerifier(oauthCfg.JWKSIssuers, nil)
+		if err != nil {
+			slog.Error("failed to create JWKS verifier", "error", err)
+			os.Exit(1)
+		}
+		middlewareOpts = append(middlewareOpts, auth.WithJWKSVerifier(jwksVerifier))
+		issuers := make([]string, len(oauthCfg.JWKSIssuers))
+		for i, issuer := range oauthCfg.JWKSIssuers {
+			issuers[i] = issuer.Issuer
+		}
 		slog.Warn("validating tokens by signature, not introspection",
-			"issuer", oauthCfg.Issuer,
+			"issuers", issuers,
+			"environment", oauthCfg.Environment,
 			"note", "a token revoked before it expires stays accepted; use introspection in production")
 	}
 
