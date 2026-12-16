@@ -211,3 +211,34 @@ func TestMarkForResubmissionAtTheLimitGivesUp(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, jobGiveUp, action)
 }
+
+// A file is counted the first time it is given up on, even when an attempt whose
+// status patch failed already stored its record, and not again after.
+func TestGiveUpOnConversion(t *testing.T) {
+	tests := []struct {
+		name           string
+		alreadyFailing bool
+		written        bool
+		wantCount      int64
+	}{
+		{"first give-up with a freshly written record", false, true, 1},
+		{"first give-up after a failed patch, record already stored", false, false, 1},
+		{"given up on before, record unchanged", true, false, 0},
+		{"given up on before, record rewritten", true, true, 1},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			documentProcessorCR := &operatorv1alpha1.DocumentProcessor{}
+			documentProcessorCR.Status.Jobs = []operatorv1alpha1.Job{{FilePath: "a.pdf"}}
+			if test.alreadyFailing {
+				documentProcessorCR.AddPermanentlyFailingFile("a.pdf")
+			}
+
+			giveUpOnConversion(documentProcessorCR, "a.pdf", test.written)
+
+			assert.Equal(t, test.wantCount, documentProcessorCR.Status.FilesProcessed)
+			assert.True(t, documentProcessorCR.IsFilePermanentlyFailing("a.pdf"))
+			assert.Nil(t, documentProcessorCR.GetJobByFilePath("a.pdf"))
+		})
+	}
+}

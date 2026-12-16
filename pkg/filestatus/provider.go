@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 )
 
 // CheckStatusFilter returns an error unless status is empty or a value the
@@ -59,6 +61,12 @@ type StageMV struct {
 	Database     string
 	Schema       string
 	Table        string
+}
+
+// IsSourceCrawler reports whether the stage is a SourceCrawler, the only stage
+// whose table carries each item's path, name, URL, source type, status and kind.
+func (stage StageMV) IsSourceCrawler() bool {
+	return stage.Type == string(v1alpha1.StageTypeSourceCrawler)
 }
 
 type QueryConfig struct {

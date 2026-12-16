@@ -428,11 +428,7 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 				}))
 			}
 			if updateErr := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
-				documentProcessorCR.AddPermanentlyFailingFile(job.FilePath)
-				documentProcessorCR.DeleteJobByFilePath(job.FilePath)
-				if written {
-					documentProcessorCR.Status.FilesProcessed++
-				}
+				giveUpOnConversion(documentProcessorCR, job.FilePath, written)
 			}); updateErr != nil {
 				logger.Error(updateErr, "failed to delete job from status as it has failed or skipped", "filePath", job.FilePath)
 				return updateErr
@@ -654,11 +650,7 @@ func (r *DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFi
 			return false, err
 		}
 		if err := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
-			documentProcessorCR.AddPermanentlyFailingFile(rawFilePath)
-			documentProcessorCR.DeleteJobByFilePath(rawFilePath)
-			if written {
-				documentProcessorCR.Status.FilesProcessed++
-			}
+			giveUpOnConversion(documentProcessorCR, rawFilePath, written)
 		}); err != nil {
 			return false, fmt.Errorf("giving up on %s: %w", rawFilePath, err)
 		}
@@ -666,6 +658,18 @@ func (r *DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFi
 	default:
 		return false, fmt.Errorf("unknown job action %d for %s", action, rawFilePath)
 	}
+}
+
+// giveUpOnConversion marks a file permanently failing and drops its job. The
+// file is counted the first time it is given up on, not only when its record
+// was just written: a retry after a failed status patch finds the same record
+// already stored, and the count is what wakes downstream stages.
+func giveUpOnConversion(documentProcessorCR *operatorv1alpha1.DocumentProcessor, filePath string, written bool) {
+	if written || !documentProcessorCR.IsFilePermanentlyFailing(filePath) {
+		documentProcessorCR.Status.FilesProcessed++
+	}
+	documentProcessorCR.AddPermanentlyFailingFile(filePath)
+	documentProcessorCR.DeleteJobByFilePath(filePath)
 }
 
 // markForResubmission records a failed attempt: with no task id the file loop

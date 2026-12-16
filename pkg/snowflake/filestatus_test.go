@@ -74,7 +74,7 @@ func TestStageStatusesUsesTheSourceRecordsStatus(t *testing.T) {
 func TestBuildFileStatusQuery(t *testing.T) {
 	qc := filestatus.QueryConfig{
 		Stages: []filestatus.StageMV{
-			{Name: "crawl", Database: "db", Schema: "marts", Table: "crawl_mv"},
+			{Name: "crawl", Type: "SourceCrawler", Database: "db", Schema: "marts", Table: "crawl_mv"},
 			{Name: "convert", Database: "db", Schema: "marts", Table: "convert_mv"},
 		},
 	}
@@ -120,10 +120,27 @@ func TestBuildFileStatusQuery(t *testing.T) {
 	})
 }
 
+// Without a crawler the first stage's table has none of the crawler's columns,
+// so they come back empty and every listed item counts as a file.
+func TestBuildFileStatusQueryWithoutACrawler(t *testing.T) {
+	qc := filestatus.QueryConfig{
+		Stages: []filestatus.StageMV{
+			{Name: "convert", Type: "DocumentProcessor", Database: "db", Schema: "marts", Table: "convert_mv"},
+			{Name: "chunks", Type: "ChunksGenerator", Database: "db", Schema: "marts", Table: "chunks_mv"},
+		},
+	}
+
+	query, _ := buildFileStatusQuery(qc, filestatus.FileStatusParams{PageSize: 10}, 0)
+
+	assert.Contains(t, query, "(SELECT FILE_ID, NULL AS FILE_PATH, NULL AS FILE_NAME, NULL AS FILE_URL, "+
+		"NULL AS SOURCE_TYPE, NULL AS STATUS, 'file' AS ITEM_KIND, ERROR FROM DB.MARTS.CONVERT_MV "+oneRowPerFile+") s0")
+	assert.NotContains(t, query, "COALESCE(KIND")
+}
+
 func TestBuildFileStatusQuerySucceededFilter(t *testing.T) {
 	qc := filestatus.QueryConfig{
 		Stages: []filestatus.StageMV{
-			{Name: "crawl", Database: "db", Schema: "marts", Table: "crawl_mv"},
+			{Name: "crawl", Type: "SourceCrawler", Database: "db", Schema: "marts", Table: "crawl_mv"},
 			{Name: "convert", Database: "db", Schema: "marts", Table: "convert_mv"},
 		},
 	}

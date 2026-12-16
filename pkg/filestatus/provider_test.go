@@ -63,3 +63,9 @@ func TestQueryConfigProviderType(t *testing.T) {
 		})
 	}
 }
+
+func TestIsSourceCrawler(t *testing.T) {
+	assert.True(t, StageMV{Type: "SourceCrawler"}.IsSourceCrawler())
+	assert.False(t, StageMV{Type: "DocumentProcessor"}.IsSourceCrawler())
+	assert.False(t, StageMV{}.IsSourceCrawler())
+}

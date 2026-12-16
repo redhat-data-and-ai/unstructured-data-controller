@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
@@ -384,9 +385,12 @@ func (c *Client) GetFileStatusQueryConfig(
 }
 
 // fileStatusQueryConfig builds each stage's query config from the stage's own
-// queryConfig, in pipeline order, skipping stages that have none. Errors on a
-// type file status cannot query, on Snowflake stages in different accounts,
-// which one session cannot join, and when no stage has a query config.
+// queryConfig, in pipeline order, skipping stages that have none. The
+// SourceCrawler, whose table lists every file, comes first wherever the spec
+// lists it; without one, the first stage leads. Errors on a type file status
+// cannot query, on Snowflake stages in different accounts, which one session
+// cannot join, on more than one SourceCrawler, whose files would be joined to
+// the first's and never listed, and when no stage has a query config.
 func fileStatusQueryConfig(pipeline *operatorv1alpha1.UnstructuredDataPipeline) (*filestatus.QueryConfig, error) {
 	queryConfig := &filestatus.QueryConfig{}
 	var snowflakeAccount string
@@ -414,6 +418,21 @@ func fileStatusQueryConfig(pipeline *operatorv1alpha1.UnstructuredDataPipeline) 
 	}
 	if len(queryConfig.Stages) == 0 {
 		return nil, fmt.Errorf("pipeline %q has no stage with a query config", pipeline.Name)
+	}
+	crawler := -1
+	for i, stage := range queryConfig.Stages {
+		if !stage.IsSourceCrawler() {
+			continue
+		}
+		if crawler >= 0 {
+			return nil, fmt.Errorf("pipeline %q has more than one SourceCrawler stage with a query config, "+
+				"which file status does not support", pipeline.Name)
+		}
+		crawler = i
+	}
+	if crawler > 0 {
+		crawlerStage := queryConfig.Stages[crawler]
+		queryConfig.Stages = slices.Insert(slices.Delete(queryConfig.Stages, crawler, crawler+1), 0, crawlerStage)
 	}
 	return queryConfig, nil
 }

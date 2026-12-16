@@ -523,6 +523,40 @@ func TestFileStatusQueryConfig_StagesFileStatusCannotQuery(t *testing.T) {
 	}
 }
 
+// The crawler's table lists every file, so it leads even when the spec lists it
+// after another stage that records its files.
+func TestFileStatusQueryConfig_CrawlerLeads(t *testing.T) {
+	pipeline := pipelineWithStages(
+		snowflakeStage("convert", operatorv1alpha1.StageTypeDocumentProcessor, "CONVERTED_MV"),
+		snowflakeStage("crawl", operatorv1alpha1.StageTypeSourceCrawler, "CRAWLED_MV"),
+		snowflakeStage("chunks", operatorv1alpha1.StageTypeChunksGenerator, "CHUNKS_MV"),
+	)
+
+	queryConfig, err := fileStatusQueryConfig(pipeline)
+
+	require.NoError(t, err)
+	stageNames := make([]string, 0, len(queryConfig.Stages))
+	for _, stage := range queryConfig.Stages {
+		stageNames = append(stageNames, stage.Name)
+	}
+	assert.Equal(t, []string{"crawl", "convert", "chunks"}, stageNames)
+}
+
+// A second crawler's files would be joined to the first crawler's and never listed.
+func TestFileStatusQueryConfig_MoreThanOneCrawler(t *testing.T) {
+	pipeline := pipelineWithStages(
+		snowflakeStage("crawl-s3", operatorv1alpha1.StageTypeSourceCrawler, "S3_MV"),
+		snowflakeStage("crawl-git", operatorv1alpha1.StageTypeSourceCrawler, "GIT_MV"),
+	)
+	pipeline.Name = "two"
+
+	queryConfig, err := fileStatusQueryConfig(pipeline)
+
+	require.EqualError(t, err, `pipeline "two" has more than one SourceCrawler stage with a query config, `+
+		"which file status does not support")
+	assert.Nil(t, queryConfig)
+}
+
 // A missing pipeline is reported with the sentinel, so callers can answer 404
 // rather than treat it as a broken one.
 func TestGetFileStatusQueryConfig(t *testing.T) {

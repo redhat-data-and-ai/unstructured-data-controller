@@ -92,9 +92,14 @@ func buildFileStatusQuery(qc filestatus.QueryConfig, params filestatus.FileStatu
 	succeededCond := strings.Join(doneExprs, " AND ")
 
 	// FROM: s0 with all common fields, subsequent stages LEFT JOIN on FILE_ID for error only.
-	from := fmt.Sprintf(
-		"(SELECT FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE, STATUS, %s, ERROR FROM %s %s) s0",
-		itemKind, qualifiedTable(stages[0]), oneRowPerFile)
+	// Only a crawler's table has these columns; any other first stage lists its files without them.
+	sourceCols := "FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE, STATUS, " + itemKind
+	if !stages[0].IsSourceCrawler() {
+		sourceCols = "NULL AS FILE_PATH, NULL AS FILE_NAME, NULL AS FILE_URL, NULL AS SOURCE_TYPE, NULL AS STATUS, '" +
+			fileKind + "' AS ITEM_KIND"
+	}
+	from := fmt.Sprintf("(SELECT FILE_ID, %s, ERROR FROM %s %s) s0",
+		sourceCols, qualifiedTable(stages[0]), oneRowPerFile)
 	for i := 1; i < len(stages); i++ {
 		from += fmt.Sprintf(
 			"\nLEFT JOIN (SELECT FILE_ID, ERROR FROM %s %s) s%d ON s0.FILE_ID = s%d.FILE_ID",
