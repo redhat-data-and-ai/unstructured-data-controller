@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/awsclienthandler"
@@ -383,33 +382,17 @@ func (c *Client) GetFileStatusQueryConfig(
 	return fileStatusQueryConfig(pipeline)
 }
 
-// fileStatusQueryConfig splits the pipeline's stages that record their files in
-// Snowflake into the source, its one SourceCrawler wherever the spec lists it,
-// and the rest in pipeline order. Errors unless exactly one SourceCrawler
-// stage records its files, since every other stage is joined to its files.
+// fileStatusQueryConfig lists the pipeline's stages that record their files in
+// Snowflake, in pipeline order. Stages without one are skipped; errors if none has one.
 func fileStatusQueryConfig(pipeline *operatorv1alpha1.UnstructuredDataPipeline) (*filestatus.QueryConfig, error) {
-	isSource := func(stage operatorv1alpha1.PipelineStage) bool {
-		return stage.Type == operatorv1alpha1.StageTypeSourceCrawler && recordsFilesInSnowflake(stage)
-	}
-	sourceIndex := slices.IndexFunc(pipeline.Spec.Stages, isSource)
-	if sourceIndex < 0 {
-		return nil, fmt.Errorf("pipeline %q has no SourceCrawler stage with a Snowflake query config", pipeline.Name)
-	}
-	if slices.ContainsFunc(pipeline.Spec.Stages[sourceIndex+1:], isSource) {
-		return nil, fmt.Errorf("pipeline %q has more than one SourceCrawler stage with a Snowflake query config, "+
-			"which file status does not support", pipeline.Name)
-	}
-	source := pipeline.Spec.Stages[sourceIndex]
-
-	cfg := &filestatus.QueryConfig{
-		ProviderType: filestatus.StatusQuerierType(source.QueryConfig.Type),
-		Source:       snowflakeStageMV(source),
-	}
-	for i, stage := range pipeline.Spec.Stages {
-		if i == sourceIndex || !recordsFilesInSnowflake(stage) {
-			continue
+	cfg := &filestatus.QueryConfig{ProviderType: filestatus.StatusQuerierTypeSnowflake}
+	for _, stage := range pipeline.Spec.Stages {
+		if recordsFilesInSnowflake(stage) {
+			cfg.Stages = append(cfg.Stages, snowflakeStageMV(stage))
 		}
-		cfg.Stages = append(cfg.Stages, snowflakeStageMV(stage))
+	}
+	if len(cfg.Stages) == 0 {
+		return nil, fmt.Errorf("pipeline %q has no stage with a Snowflake query config", pipeline.Name)
 	}
 	return cfg, nil
 }

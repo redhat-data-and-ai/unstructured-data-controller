@@ -423,18 +423,17 @@ func snowflakeStage(name string, stageType operatorv1alpha1.StageType, table str
 	}
 }
 
-// The status query starts from the crawler's table, the only one listing every
-// file, so the crawler leads even when the spec lists it later. Two stages of
-// one type are both kept, and each keeps its own database and schema.
+// Like a pipeline whose crawler has no query config: every stage that records
+// its files is kept in pipeline order, each with its own database and schema.
 func TestFileStatusQueryConfig(t *testing.T) {
-	vlmStage := snowflakeStage("convert-vlm", operatorv1alpha1.StageTypeDocumentProcessor, "VLM_FILES")
-	vlmStage.QueryConfig.Snowflake.Database = "vlm-db"
-	vlmStage.QueryConfig.Snowflake.Schema = "staging"
+	chunksStage := snowflakeStage("chunks", operatorv1alpha1.StageTypeChunksGenerator, "CHUNKS_MV")
+	chunksStage.QueryConfig.Snowflake.Database = "chunks-db"
+	chunksStage.QueryConfig.Snowflake.Schema = "staging"
 	pipeline := pipelineWithStages(
-		snowflakeStage("convert-docling", operatorv1alpha1.StageTypeDocumentProcessor, "DOCLING_FILES"),
+		operatorv1alpha1.PipelineStage{Name: "crawl", Type: operatorv1alpha1.StageTypeSourceCrawler},
+		snowflakeStage("converted", operatorv1alpha1.StageTypeDocumentProcessor, "CONVERTED_MV"),
+		chunksStage,
 		operatorv1alpha1.PipelineStage{Name: "sync", Type: operatorv1alpha1.StageTypeDestinationSyncer},
-		snowflakeStage("crawl", operatorv1alpha1.StageTypeSourceCrawler, "CRAWLED_FILES"),
-		vlmStage,
 	)
 
 	cfg, err := fileStatusQueryConfig(pipeline)
@@ -442,54 +441,34 @@ func TestFileStatusQueryConfig(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, &filestatus.QueryConfig{
 		ProviderType: filestatus.StatusQuerierTypeSnowflake,
-		Source: filestatus.StageMV{
-			Name: "crawl", Type: "SourceCrawler",
-			Database: "docs-db", Schema: "public", Table: "CRAWLED_FILES",
-		},
 		Stages: []filestatus.StageMV{
 			{
-				Name: "convert-docling", Type: "DocumentProcessor",
-				Database: "docs-db", Schema: "public", Table: "DOCLING_FILES",
+				Name: "converted", Type: "DocumentProcessor",
+				Database: "docs-db", Schema: "public", Table: "CONVERTED_MV",
 			},
 			{
-				Name: "convert-vlm", Type: "DocumentProcessor",
-				Database: "vlm-db", Schema: "staging", Table: "VLM_FILES",
+				Name: "chunks", Type: "ChunksGenerator",
+				Database: "chunks-db", Schema: "staging", Table: "CHUNKS_MV",
 			},
 		},
 	}, cfg)
 }
 
-// A second crawler's files would be joined to the first crawler's and never listed.
-func TestFileStatusQueryConfig_MoreThanOneSource(t *testing.T) {
-	pipeline := pipelineWithStages(
-		snowflakeStage("crawl-s3", operatorv1alpha1.StageTypeSourceCrawler, "S3_FILES"),
-		snowflakeStage("crawl-git", operatorv1alpha1.StageTypeSourceCrawler, "GIT_FILES"),
-	)
-	pipeline.Name = "two"
-
-	cfg, err := fileStatusQueryConfig(pipeline)
-
-	require.EqualError(t, err, `pipeline "two" has more than one SourceCrawler stage with a Snowflake query config, `+
-		"which file status does not support")
-	assert.Nil(t, cfg)
-}
-
-func TestFileStatusQueryConfig_NoSourceToStartFrom(t *testing.T) {
+func TestFileStatusQueryConfig_NoStageRecordsItsFiles(t *testing.T) {
 	tests := []struct {
 		name     string
 		pipeline *operatorv1alpha1.UnstructuredDataPipeline
 	}{
 		{name: "no stages at all", pipeline: pipelineWithStages()},
 		{
-			// Starting from a later stage would drop every file that never reached it.
-			name: "only a later stage records its files",
+			name: "no stage has a query config",
 			pipeline: pipelineWithStages(
 				operatorv1alpha1.PipelineStage{Name: "crawl", Type: operatorv1alpha1.StageTypeSourceCrawler},
-				snowflakeStage("convert", operatorv1alpha1.StageTypeDocumentProcessor, "CONVERTED_FILES"),
+				operatorv1alpha1.PipelineStage{Name: "sync", Type: operatorv1alpha1.StageTypeDestinationSyncer},
 			),
 		},
 		{
-			name: "the crawler's query config has no snowflake block",
+			name: "the query config has no snowflake block",
 			pipeline: pipelineWithStages(operatorv1alpha1.PipelineStage{
 				Name:        "crawl",
 				Type:        operatorv1alpha1.StageTypeSourceCrawler,
@@ -504,7 +483,7 @@ func TestFileStatusQueryConfig_NoSourceToStartFrom(t *testing.T) {
 
 			cfg, err := fileStatusQueryConfig(tt.pipeline)
 
-			require.EqualError(t, err, `pipeline "docs" has no SourceCrawler stage with a Snowflake query config`)
+			require.EqualError(t, err, `pipeline "docs" has no stage with a Snowflake query config`)
 			assert.Nil(t, cfg)
 		})
 	}
@@ -522,7 +501,7 @@ func TestGetFileStatusQueryConfig(t *testing.T) {
 
 	cfg, err := k8sClient.GetFileStatusQueryConfig(context.Background(), "docs")
 	require.NoError(t, err)
-	assert.Equal(t, "CRAWLED_FILES", cfg.Source.Table)
+	assert.Equal(t, "CRAWLED_FILES", cfg.Stages[0].Table)
 
 	cfg, err = k8sClient.GetFileStatusQueryConfig(context.Background(), "missing")
 	require.ErrorIs(t, err, ErrPipelineNotFound)

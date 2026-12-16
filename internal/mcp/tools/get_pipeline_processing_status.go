@@ -95,7 +95,7 @@ func pipelineProcessingStatusHandler(
 		limit = min(limit, filestatus.MaxPageSize)
 
 		log.Info("querying file processing status",
-			"provider", qc.ProviderType, "source_stage", qc.Source.Name, "other_stages", len(qc.Stages),
+			"provider", qc.ProviderType, "stages", len(qc.Stages),
 			"file_id", args.FileID, "file_name", args.FileName, "status", args.Status, "limit", limit)
 
 		querier, err := newQuerier(qc.ProviderType)

@@ -120,7 +120,7 @@ func (h *FileStatusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log.Info("querying file processing status",
-		"provider", qc.ProviderType, "source_stage", qc.Source.Name, "other_stages", len(qc.Stages))
+		"provider", qc.ProviderType, "stages", len(qc.Stages))
 
 	result, err := querier.GetFileProcessingStatus(r.Context(), *qc,
 		filestatus.FileStatusParams{

@@ -46,30 +46,24 @@ func (*SnowflakeQuerier) GetFileProcessingStatus(
 	}
 	offset := (params.Page - 1) * params.PageSize
 
-	if qc.Source.Table == "" {
-		return nil, errors.New("no source stage configured")
+	if len(qc.Stages) == 0 {
+		return nil, errors.New("no stage configured")
 	}
-	stages := statusStages(qc)
 
 	query, args := buildFileStatusQuery(qc, params, offset)
 
 	scanner := func(rows *sql.Rows) (*filestatus.FileStatusResult, error) {
-		return scanFileStatusRows(rows, stages)
+		return scanFileStatusRows(rows, qc.Stages)
 	}
-	// Qualified with the source's database and schema, because a row access
-	// policy on the source table may compare CURRENT_SCHEMA().
-	return queryIn(ctx, oauthToken, snowflakeDatabase(qc.Source), strings.ToUpper(qc.Source.Schema),
+	// Qualified with the first stage's database and schema, because a row access
+	// policy on its table may compare CURRENT_SCHEMA().
+	return queryIn(ctx, oauthToken, snowflakeDatabase(qc.Stages[0]), strings.ToUpper(qc.Stages[0].Schema),
 		query, scanner, args...)
 }
 
-// statusStages lists the stages a file's status reports on, source first,
-// matching the s0..sN aliases of the status query.
-func statusStages(qc filestatus.QueryConfig) []filestatus.StageMV {
-	return append([]filestatus.StageMV{qc.Source}, qc.Stages...)
-}
-
+// buildFileStatusQuery joins every stage to the first, aliasing them s0..sN in order.
 func buildFileStatusQuery(qc filestatus.QueryConfig, params filestatus.FileStatusParams, offset int) (string, []any) {
-	stages := statusStages(qc)
+	stages := qc.Stages
 
 	// statuses columns: common fields from s0, then each stage's error, then each
 	// stage's FILE_ID as FOUND, which is NULL when that stage has no row for the file.
@@ -100,7 +94,7 @@ func buildFileStatusQuery(qc filestatus.QueryConfig, params filestatus.FileStatu
 	// FROM: s0 with all common fields, subsequent stages LEFT JOIN on FILE_ID for error only.
 	from := fmt.Sprintf(
 		"(SELECT FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE, STATUS, %s, ERROR FROM %s %s) s0",
-		itemKind, qualifiedTable(qc.Source), oneRowPerFile)
+		itemKind, qualifiedTable(stages[0]), oneRowPerFile)
 	for i := 1; i < len(stages); i++ {
 		from += fmt.Sprintf(
 			"\nLEFT JOIN (SELECT FILE_ID, ERROR FROM %s %s) s%d ON s0.FILE_ID = s%d.FILE_ID",

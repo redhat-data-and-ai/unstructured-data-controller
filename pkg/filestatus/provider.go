@@ -57,10 +57,8 @@ type StageMV struct {
 
 type QueryConfig struct {
 	ProviderType StatusQuerierType
-	// Source is the SourceCrawler stage, whose table lists every file in the
-	// pipeline. The other stages are reported against it.
-	Source StageMV
-	// Stages are the other stages that record file status, in pipeline order.
+	// Stages are the stages that record file status, in pipeline order. The
+	// files listed are the first stage's; the others are joined to it.
 	Stages []StageMV
 }
 

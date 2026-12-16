@@ -38,7 +38,7 @@ func (f fakeStatusConfig) GetFileStatusQueryConfig(_ context.Context, _ string) 
 		return nil, f.err
 	}
 	return &filestatus.QueryConfig{ProviderType: filestatus.StatusQuerierTypeSnowflake,
-		Source: filestatus.StageMV{Name: "crawl", Table: "CRAWL_MV"}}, nil
+		Stages: []filestatus.StageMV{{Name: "crawl", Table: "CRAWL_MV"}}}, nil
 }
 
 type fakeStatusQuerier struct {

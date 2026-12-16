@@ -537,7 +537,7 @@ The tool registers only when introspection is on, and logs the reason when it is
 
 ### `get_pipeline_processing_status`
 
-Reports how far each item the pipeline's SourceCrawler recorded got through every stage that records its files in Snowflake. The same result is served over REST by `GET /api/v1/pipelines/{pipeline_name}/files`.
+Reports how far each item got through every stage that records its files in Snowflake, listing the items the first such stage recorded. The same result is served over REST by `GET /api/v1/pipelines/{pipeline_name}/files`.
 
 **Request:**
 
@@ -584,7 +584,7 @@ A stage's `status` is `succeeded`, `failed`, or `not_reached` when the stage has
 
 **REST:** `GET /api/v1/pipelines/{pipeline_name}/files` takes a Bearer token and the same `file_id`, `file_name` and `status` as query parameters, paged with `page` (from 1) and `page_size` (default 100, at most 1000) instead of `limit`. It returns the response above as JSON, or `{"error": "..."}` with 400 for a bad parameter, 401 without a token, 404 for an unknown pipeline and 500 for a misconfigured pipeline or a failed query.
 
-**Requirements:** the pipeline must have exactly one SourceCrawler stage with a Snowflake `queryConfig`; later stages are reported only if they have one. Every table must have `FILE_ID` and `ERROR`; the SourceCrawler's table also needs `FILE_PATH`, `FILE_NAME`, `FILE_URL`, `SOURCE_TYPE`, `KIND` and `STATUS`, for every source type. The query runs in a session set to the SourceCrawler table's database and schema, so a row access policy comparing `CURRENT_SCHEMA()` applies. A stage records a failure as a row with `ERROR` set, so the search tools above skip rows that have no content.
+**Requirements:** at least one stage must have a Snowflake `queryConfig`; stages without one are not reported. The first such stage, in pipeline order, is the one the others are joined to. Every table must have `FILE_ID` and `ERROR`; the first stage's table also needs `FILE_PATH`, `FILE_NAME`, `FILE_URL`, `SOURCE_TYPE`, `KIND` and `STATUS`, for every source type. The query runs in a session set to the first stage table's database and schema, so a row access policy comparing `CURRENT_SCHEMA()` applies. A stage records a failure as a row with `ERROR` set, so the search tools above skip rows that have no content.
 
 ## Package Structure
 

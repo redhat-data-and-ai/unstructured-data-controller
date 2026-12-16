@@ -73,8 +73,10 @@ func TestStageStatusesUsesTheSourceRecordsStatus(t *testing.T) {
 
 func TestBuildFileStatusQuery(t *testing.T) {
 	qc := filestatus.QueryConfig{
-		Source: filestatus.StageMV{Name: "crawl", Database: "db", Schema: "marts", Table: "crawl_mv"},
-		Stages: []filestatus.StageMV{{Name: "convert", Database: "db", Schema: "marts", Table: "convert_mv"}},
+		Stages: []filestatus.StageMV{
+			{Name: "crawl", Database: "db", Schema: "marts", Table: "crawl_mv"},
+			{Name: "convert", Database: "db", Schema: "marts", Table: "convert_mv"},
+		},
 	}
 
 	t.Run("every crawled item is reported with its kind", func(t *testing.T) {
@@ -120,8 +122,10 @@ func TestBuildFileStatusQuery(t *testing.T) {
 
 func TestBuildFileStatusQuerySucceededFilter(t *testing.T) {
 	qc := filestatus.QueryConfig{
-		Source: filestatus.StageMV{Name: "crawl", Database: "db", Schema: "marts", Table: "crawl_mv"},
-		Stages: []filestatus.StageMV{{Name: "convert", Database: "db", Schema: "marts", Table: "convert_mv"}},
+		Stages: []filestatus.StageMV{
+			{Name: "crawl", Database: "db", Schema: "marts", Table: "crawl_mv"},
+			{Name: "convert", Database: "db", Schema: "marts", Table: "convert_mv"},
+		},
 	}
 
 	query, args := buildFileStatusQuery(qc, filestatus.FileStatusParams{PageSize: 10, Status: "succeeded"}, 0)
