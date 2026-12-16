@@ -423,57 +423,91 @@ func snowflakeStage(name string, stageType operatorv1alpha1.StageType, table str
 	}
 }
 
-// Like a pipeline whose crawler has no query config: every stage that records
-// its files is kept in pipeline order, each with its own database and schema.
+// Like a pipeline whose crawler has no query config: every stage that has one
+// is kept in pipeline order with its own type, database and schema. Accounts
+// match case-insensitively, and a stage with no account joins any.
 func TestFileStatusQueryConfig(t *testing.T) {
+	convertedStage := snowflakeStage("converted", operatorv1alpha1.StageTypeDocumentProcessor, "CONVERTED_MV")
+	convertedStage.QueryConfig.Snowflake.Account = "GDADCLC-TEST"
 	chunksStage := snowflakeStage("chunks", operatorv1alpha1.StageTypeChunksGenerator, "CHUNKS_MV")
+	chunksStage.QueryConfig.Snowflake.Account = "gdadclc-test"
 	chunksStage.QueryConfig.Snowflake.Database = "chunks-db"
 	chunksStage.QueryConfig.Snowflake.Schema = "staging"
 	pipeline := pipelineWithStages(
 		operatorv1alpha1.PipelineStage{Name: "crawl", Type: operatorv1alpha1.StageTypeSourceCrawler},
-		snowflakeStage("converted", operatorv1alpha1.StageTypeDocumentProcessor, "CONVERTED_MV"),
+		convertedStage,
 		chunksStage,
+		snowflakeStage("embeddings", operatorv1alpha1.StageTypeVectorEmbeddingsGenerator, "EMBEDDINGS_MV"),
 		operatorv1alpha1.PipelineStage{Name: "sync", Type: operatorv1alpha1.StageTypeDestinationSyncer},
 	)
 
-	cfg, err := fileStatusQueryConfig(pipeline)
+	queryConfig, err := fileStatusQueryConfig(pipeline)
 
 	require.NoError(t, err)
 	assert.Equal(t, &filestatus.QueryConfig{
-		ProviderType: filestatus.StatusQuerierTypeSnowflake,
 		Stages: []filestatus.StageMV{
 			{
-				Name: "converted", Type: "DocumentProcessor",
+				Name: "converted", Type: "DocumentProcessor", ProviderType: filestatus.StatusQuerierTypeSnowflake,
 				Database: "docs-db", Schema: "public", Table: "CONVERTED_MV",
 			},
 			{
-				Name: "chunks", Type: "ChunksGenerator",
+				Name: "chunks", Type: "ChunksGenerator", ProviderType: filestatus.StatusQuerierTypeSnowflake,
 				Database: "chunks-db", Schema: "staging", Table: "CHUNKS_MV",
 			},
+			{
+				Name: "embeddings", Type: "VectorEmbeddingsGenerator", ProviderType: filestatus.StatusQuerierTypeSnowflake,
+				Database: "docs-db", Schema: "public", Table: "EMBEDDINGS_MV",
+			},
 		},
-	}, cfg)
+	}, queryConfig)
 }
 
-func TestFileStatusQueryConfig_NoStageRecordsItsFiles(t *testing.T) {
+func TestFileStatusQueryConfig_StagesFileStatusCannotQuery(t *testing.T) {
+	// The enum allows only snowflake through the API server, so another type is set directly.
+	otherTypeStage := snowflakeStage("embeddings", operatorv1alpha1.StageTypeVectorEmbeddingsGenerator, "EMBEDDINGS")
+	otherTypeStage.QueryConfig.Type = "postgres"
+	accountAStage := snowflakeStage("converted", operatorv1alpha1.StageTypeDocumentProcessor, "CONVERTED_MV")
+	accountAStage.QueryConfig.Snowflake.Account = "ACCOUNT-A"
+	accountBStage := snowflakeStage("chunks", operatorv1alpha1.StageTypeChunksGenerator, "CHUNKS_MV")
+	accountBStage.QueryConfig.Snowflake.Account = "ACCOUNT-B"
+
 	tests := []struct {
 		name     string
 		pipeline *operatorv1alpha1.UnstructuredDataPipeline
+		wantErr  string
 	}{
-		{name: "no stages at all", pipeline: pipelineWithStages()},
+		{name: "no stages at all", pipeline: pipelineWithStages(),
+			wantErr: `pipeline "docs" has no stage with a query config`},
 		{
 			name: "no stage has a query config",
 			pipeline: pipelineWithStages(
 				operatorv1alpha1.PipelineStage{Name: "crawl", Type: operatorv1alpha1.StageTypeSourceCrawler},
 				operatorv1alpha1.PipelineStage{Name: "sync", Type: operatorv1alpha1.StageTypeDestinationSyncer},
 			),
+			wantErr: `pipeline "docs" has no stage with a query config`,
 		},
 		{
-			name: "the query config has no snowflake block",
+			name: "a snowflake query config with no snowflake block",
 			pipeline: pipelineWithStages(operatorv1alpha1.PipelineStage{
 				Name:        "crawl",
 				Type:        operatorv1alpha1.StageTypeSourceCrawler,
 				QueryConfig: &operatorv1alpha1.QueryConfig{Type: operatorv1alpha1.QueryEndpointTypeSnowflake},
 			}),
+			wantErr: `pipeline "docs" stage "crawl" has no snowflake query config`,
+		},
+		{
+			name: "a query config type file status does not support",
+			pipeline: pipelineWithStages(
+				snowflakeStage("converted", operatorv1alpha1.StageTypeDocumentProcessor, "CONVERTED_MV"),
+				otherTypeStage,
+			),
+			wantErr: `pipeline "docs" stage "embeddings" has query config type "postgres", which file status does not support`,
+		},
+		{
+			name:     "stages in different Snowflake accounts",
+			pipeline: pipelineWithStages(accountAStage, accountBStage),
+			wantErr: `pipeline "docs" has stages in Snowflake accounts "ACCOUNT-A" and "ACCOUNT-B", ` +
+				"which file status cannot join",
 		},
 	}
 
@@ -481,10 +515,10 @@ func TestFileStatusQueryConfig_NoStageRecordsItsFiles(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.pipeline.Name = "docs"
 
-			cfg, err := fileStatusQueryConfig(tt.pipeline)
+			queryConfig, err := fileStatusQueryConfig(tt.pipeline)
 
-			require.EqualError(t, err, `pipeline "docs" has no stage with a Snowflake query config`)
-			assert.Nil(t, cfg)
+			require.EqualError(t, err, tt.wantErr)
+			assert.Nil(t, queryConfig)
 		})
 	}
 }

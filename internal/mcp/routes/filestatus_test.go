@@ -33,13 +33,21 @@ import (
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/k8sclient"
 )
 
-type fakeResolver struct{ err error }
+// fakeResolver returns stages, or one Snowflake stage when stages is nil.
+type fakeResolver struct {
+	err    error
+	stages []filestatus.StageMV
+}
 
 func (f fakeResolver) GetFileStatusQueryConfig(_ context.Context, _ string) (*filestatus.QueryConfig, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
-	return &filestatus.QueryConfig{ProviderType: filestatus.StatusQuerierTypeSnowflake}, nil
+	stages := f.stages
+	if stages == nil {
+		stages = []filestatus.StageMV{{Name: "crawl", ProviderType: filestatus.StatusQuerierTypeSnowflake}}
+	}
+	return &filestatus.QueryConfig{Stages: stages}, nil
 }
 
 type fakeQuerier struct {
@@ -81,6 +89,12 @@ func TestFileStatusHandler(t *testing.T) {
 			resolver:   fakeResolver{err: fmt.Errorf("%w: %q", k8sclient.ErrPipelineNotFound, "docs")},
 			wantStatus: http.StatusNotFound, wantBody: `{"error":"pipeline \"docs\" not found"}`},
 		{name: "an unreadable pipeline is 500", pipeline: "docs", resolver: fakeResolver{err: internalErr},
+			wantStatus: http.StatusInternalServerError, wantBody: `{"error":"pipeline \"docs\" is misconfigured"}`},
+		{name: "stages of different query config types are 500", pipeline: "docs",
+			resolver: fakeResolver{stages: []filestatus.StageMV{
+				{Name: "crawl", ProviderType: filestatus.StatusQuerierTypeSnowflake},
+				{Name: "embed", ProviderType: "postgres"},
+			}},
 			wantStatus: http.StatusInternalServerError, wantBody: `{"error":"pipeline \"docs\" is misconfigured"}`},
 		{name: "a non-numeric page is refused", pipeline: "docs", query: "page=x",
 			wantStatus: http.StatusBadRequest, wantBody: `{"error":"invalid page parameter"}`},

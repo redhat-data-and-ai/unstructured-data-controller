@@ -47,11 +47,8 @@ type DataSource interface {
 }
 
 type S3BucketSource struct {
-	S3Client *s3.Client
-	Bucket   string
-	Region   string
-	// Endpoint is the S3 endpoint the client is configured with, if not AWS.
-	Endpoint  string
+	S3Client  *s3.Client
+	Bucket    string
 	Prefix    string
 	OutputDir string
 }
@@ -83,7 +80,7 @@ func (s *S3BucketSource) SyncFilesToFilestore(ctx context.Context, fs *filestore
 			FilePath:   s.filestorePath(*object.Key),
 			UID:        *object.ETag,
 			FileName:   path.Base(*object.Key),
-			FileURL:    s.objectURL(*object.Key),
+			FileURL:    s.objectURL(ctx, *object.Key),
 			SourceType: "s3",
 		}
 		logger.Info("storing file", "file", file.FilePath)
@@ -223,17 +220,25 @@ func (s *S3BucketSource) storeFile(ctx context.Context, fs *filestore.FileStore,
 	return true, nil
 }
 
-// objectURL links to an object at the configured endpoint, path-style as the
-// client addresses it, or else at AWS. Empty when neither can be built.
-func (s *S3BucketSource) objectURL(key string) string {
-	switch {
-	case s.Endpoint != "":
-		return fmt.Sprintf("%s/%s/%s", strings.TrimSuffix(s.Endpoint, "/"), s.Bucket, escapePath(key))
-	case s.Region != "":
-		return fmt.Sprintf("https://%s.s3.%s.amazonaws.com/%s", s.Bucket, s.Region, escapePath(key))
-	default:
+// objectURL links to an object the way the S3 client addresses it, using the
+// SDK's own endpoint rules. Empty when no endpoint can be resolved.
+func (s *S3BucketSource) objectURL(ctx context.Context, key string) string {
+	options := s.S3Client.Options()
+	params := s3.EndpointParameters{
+		Bucket:         &s.Bucket,
+		Endpoint:       options.BaseEndpoint,
+		ForcePathStyle: &options.UsePathStyle,
+	}
+	// Left unset when empty, which would otherwise resolve to "s3..amazonaws.com".
+	if options.Region != "" {
+		params.Region = &options.Region
+	}
+	endpoint, err := options.EndpointResolverV2.ResolveEndpoint(ctx, params)
+	if err != nil {
 		return ""
 	}
+	// Not url.JoinPath, which would clean a key holding "//" or "..".
+	return strings.TrimSuffix(endpoint.URI.String(), "/") + "/" + escapePath(key)
 }
 
 func (s *S3BucketSource) outputPrefix() string {

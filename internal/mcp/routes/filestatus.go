@@ -74,7 +74,7 @@ func (h *FileStatusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	qc, err := h.k8sClient.GetFileStatusQueryConfig(r.Context(), pipelineName)
+	queryConfig, err := h.k8sClient.GetFileStatusQueryConfig(r.Context(), pipelineName)
 	if errors.Is(err, k8sclient.ErrPipelineNotFound) {
 		log.Warn("pipeline not found", "error", err)
 		writeJSONError(w, log, fmt.Sprintf("pipeline %q not found", pipelineName), http.StatusNotFound)
@@ -111,18 +111,24 @@ func (h *FileStatusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	querier, err := h.newQuerier(qc.ProviderType)
+	providerType, err := queryConfig.ProviderType()
 	if err != nil {
-		log.Error("unsupported status provider", "provider", qc.ProviderType, "error", err)
+		log.Error("pipeline stages cannot be queried together", "error", err)
+		writeJSONError(w, log, fmt.Sprintf("pipeline %q is misconfigured", pipelineName), http.StatusInternalServerError)
+		return
+	}
+	querier, err := h.newQuerier(providerType)
+	if err != nil {
+		log.Error("unsupported status provider", "provider", providerType, "error", err)
 		writeJSONError(w, log, fmt.Sprintf("pipeline %q has an unsupported status provider", pipelineName),
 			http.StatusInternalServerError)
 		return
 	}
 
 	log.Info("querying file processing status",
-		"provider", qc.ProviderType, "stages", len(qc.Stages))
+		"provider", providerType, "stages", len(queryConfig.Stages))
 
-	result, err := querier.GetFileProcessingStatus(r.Context(), *qc,
+	result, err := querier.GetFileProcessingStatus(r.Context(), *queryConfig,
 		filestatus.FileStatusParams{
 			FileID:   q.Get("file_id"),
 			FileName: q.Get("file_name"),

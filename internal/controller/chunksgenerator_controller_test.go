@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -206,4 +207,34 @@ func TestChunkingOptionsFrom_DefaultedConfig(t *testing.T) {
 		IncludeRawText:    true,
 		UseMarkdownTables: true,
 	}, chunkingOptionsFrom(config.HybridChunkerConfig))
+}
+
+// The task has ended either way, so its job never survives to be collected
+// again and release a second permit. Only a recorded file is given up on.
+func TestGiveUpOnChunkJob(t *testing.T) {
+	tests := []struct {
+		name              string
+		recorded, written bool
+		wantGivenUp       bool
+		wantProcessed     int64
+	}{
+		{name: "an unstored record leaves the file to be chunked again"},
+		{name: "a newly stored record gives up on the file and counts it",
+			recorded: true, written: true, wantGivenUp: true, wantProcessed: 1},
+		{name: "a record already stored gives up without counting again",
+			recorded: true, wantGivenUp: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			chunksGeneratorCR := &operatorv1alpha1.ChunksGenerator{}
+			chunksGeneratorCR.AddOrUpdateJob(operatorv1alpha1.ChunkJob{FilePath: "a.json", TaskID: "ended"})
+
+			giveUpOnChunkJob(chunksGeneratorCR, "a.json", test.recorded, test.written)
+
+			assert.Empty(t, chunksGeneratorCR.Status.Jobs)
+			assert.Equal(t, test.wantGivenUp, slices.Contains(chunksGeneratorCR.Status.PermanentlyFailingFiles, "a.json"))
+			assert.Equal(t, test.wantProcessed, chunksGeneratorCR.Status.FilesProcessed)
+		})
+	}
 }

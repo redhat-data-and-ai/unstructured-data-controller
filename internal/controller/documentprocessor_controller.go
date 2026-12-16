@@ -421,7 +421,11 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 			written, err := writeFailedConversionResult(ctx, job.FilePath, rawMeta, maxConversionAttemptsReason,
 				documentProcessorCR.Spec.DocumentProcessorConfig.DoclingConfig, inputPath, outputPath, fs)
 			if err != nil {
-				return err
+				// The task has ended and released its slot, so it must not be polled again:
+				// with no task id, jobGiveUp retries the record on the next pass.
+				return errors.Join(err, controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+					markForResubmission(documentProcessorCR, job)
+				}))
 			}
 			if updateErr := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
 				documentProcessorCR.AddPermanentlyFailingFile(job.FilePath)
@@ -485,7 +489,6 @@ func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFi
 			logger.Info("semaphore full, will try again later", "filePath", rawFilePath)
 			return nil
 		}
-		logger.Error(err, "failed to convert file")
 		written, storeErr := writeFailedConversionResult(ctx, rawFilePath, rawMeta, conversionRequestFailureReason(err),
 			documentProcessorCR.Spec.DocumentProcessorConfig.DoclingConfig, inputPath, outputPath, fs)
 		if storeErr != nil {
@@ -498,7 +501,7 @@ func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFi
 				return errors.Join(err, patchErr)
 			}
 		}
-		return err
+		return fmt.Errorf("converting %s: %w", rawFilePath, err)
 	}
 
 	logger.Info("docling task has been accepted, adding job to status", "taskID", response.TaskID, "filePath", rawFilePath)

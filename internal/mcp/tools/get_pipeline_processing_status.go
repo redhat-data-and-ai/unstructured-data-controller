@@ -83,7 +83,7 @@ func pipelineProcessingStatusHandler(
 			return toolError(log, "oauth token not found in context", nil, errOAuthTokenNotFound), nil, nil
 		}
 
-		qc, err := k8sClient.GetFileStatusQueryConfig(ctx, args.PipelineName)
+		queryConfig, err := k8sClient.GetFileStatusQueryConfig(ctx, args.PipelineName)
 		if err != nil {
 			return pipelineConfigError(log, args.PipelineName, err), nil, nil
 		}
@@ -95,16 +95,20 @@ func pipelineProcessingStatusHandler(
 		limit = min(limit, filestatus.MaxPageSize)
 
 		log.Info("querying file processing status",
-			"provider", qc.ProviderType, "stages", len(qc.Stages),
+			"stages", len(queryConfig.Stages),
 			"file_id", args.FileID, "file_name", args.FileName, "status", args.Status, "limit", limit)
 
-		querier, err := newQuerier(qc.ProviderType)
+		providerType, err := queryConfig.ProviderType()
+		if err != nil {
+			return pipelineConfigError(log, args.PipelineName, err), nil, nil
+		}
+		querier, err := newQuerier(providerType)
 		if err != nil {
 			return toolError(log, "unsupported status provider", err,
 				fmt.Sprintf("Error: pipeline %q has an unsupported status provider.", args.PipelineName)), nil, nil
 		}
 
-		result, err := querier.GetFileProcessingStatus(ctx, *qc,
+		result, err := querier.GetFileProcessingStatus(ctx, *queryConfig,
 			filestatus.FileStatusParams{
 				FileID:   args.FileID,
 				FileName: args.FileName,

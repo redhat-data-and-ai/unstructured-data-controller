@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/awsclienthandler"
@@ -382,23 +383,39 @@ func (c *Client) GetFileStatusQueryConfig(
 	return fileStatusQueryConfig(pipeline)
 }
 
-// fileStatusQueryConfig lists the pipeline's stages that record their files in
-// Snowflake, in pipeline order. Stages without one are skipped; errors if none has one.
+// fileStatusQueryConfig builds each stage's query config from the stage's own
+// queryConfig, in pipeline order, skipping stages that have none. Errors on a
+// type file status cannot query, on Snowflake stages in different accounts,
+// which one session cannot join, and when no stage has a query config.
 func fileStatusQueryConfig(pipeline *operatorv1alpha1.UnstructuredDataPipeline) (*filestatus.QueryConfig, error) {
-	cfg := &filestatus.QueryConfig{ProviderType: filestatus.StatusQuerierTypeSnowflake}
+	queryConfig := &filestatus.QueryConfig{}
+	var snowflakeAccount string
 	for _, stage := range pipeline.Spec.Stages {
-		if recordsFilesInSnowflake(stage) {
-			cfg.Stages = append(cfg.Stages, snowflakeStageMV(stage))
+		if stage.QueryConfig == nil {
+			continue
+		}
+		switch stage.QueryConfig.Type {
+		case operatorv1alpha1.QueryEndpointTypeSnowflake:
+			if stage.QueryConfig.Snowflake == nil {
+				return nil, fmt.Errorf("pipeline %q stage %q has no snowflake query config", pipeline.Name, stage.Name)
+			}
+			if account := stage.QueryConfig.Snowflake.Account; account != "" {
+				if snowflakeAccount != "" && !strings.EqualFold(account, snowflakeAccount) {
+					return nil, fmt.Errorf("pipeline %q has stages in Snowflake accounts %q and %q, which file status cannot join",
+						pipeline.Name, snowflakeAccount, account)
+				}
+				snowflakeAccount = account
+			}
+			queryConfig.Stages = append(queryConfig.Stages, snowflakeStageMV(stage))
+		default:
+			return nil, fmt.Errorf("pipeline %q stage %q has query config type %q, which file status does not support",
+				pipeline.Name, stage.Name, stage.QueryConfig.Type)
 		}
 	}
-	if len(cfg.Stages) == 0 {
-		return nil, fmt.Errorf("pipeline %q has no stage with a Snowflake query config", pipeline.Name)
+	if len(queryConfig.Stages) == 0 {
+		return nil, fmt.Errorf("pipeline %q has no stage with a query config", pipeline.Name)
 	}
-	return cfg, nil
-}
-
-func recordsFilesInSnowflake(stage operatorv1alpha1.PipelineStage) bool {
-	return stage.QueryConfig != nil && stage.QueryConfig.Snowflake != nil
+	return queryConfig, nil
 }
 
 // snowflakeStageMV locates a stage's records by its own database and schema,
@@ -406,10 +423,11 @@ func recordsFilesInSnowflake(stage operatorv1alpha1.PipelineStage) bool {
 func snowflakeStageMV(stage operatorv1alpha1.PipelineStage) filestatus.StageMV {
 	snowflakeQuery := stage.QueryConfig.Snowflake
 	return filestatus.StageMV{
-		Name:     stage.Name,
-		Type:     string(stage.Type),
-		Database: snowflakeQuery.Database,
-		Schema:   snowflakeQuery.Schema,
-		Table:    snowflakeQuery.Table,
+		Name:         stage.Name,
+		Type:         string(stage.Type),
+		ProviderType: filestatus.StatusQuerierTypeSnowflake,
+		Database:     snowflakeQuery.Database,
+		Schema:       snowflakeQuery.Schema,
+		Table:        snowflakeQuery.Table,
 	}
 }

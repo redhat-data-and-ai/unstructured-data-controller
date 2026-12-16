@@ -153,7 +153,7 @@ func TestSettleFinishedLostJob(t *testing.T) {
 // shown to pipeline readers, never carries docling's own messages.
 func TestPartialConversionError(t *testing.T) {
 	rateLimited := docling.DoclingError{ModuleName: "VlmPipeline",
-		ErrorMessage: "VLM inference failed: HTTP 429 at http://vlm.internal:8000"}
+		ErrorMessage: "VLM inference failed: HTTP 429 at http://vlm.example.com:8000"}
 	tests := []struct {
 		name     string
 		response docling.DoclingResponse
@@ -192,4 +192,22 @@ func TestMarkForResubmission(t *testing.T) {
 	action, err := existingJobDecision(retried, &unstructured.ConvertedFileMetadata{RawFilePath: "a.pdf"})
 	require.NoError(t, err)
 	assert.Equal(t, jobResubmit, action)
+}
+
+// A job whose record could not be stored at the attempt limit is never polled
+// again, and the next pass gives up on it, which retries the record.
+func TestMarkForResubmissionAtTheLimitGivesUp(t *testing.T) {
+	job := operatorv1alpha1.Job{FilePath: "a.pdf", TaskID: "task-1",
+		Status: string(docling.TaskStatusFailure), Attempts: maxDoclingConversionAttempts}
+	documentProcessorCR := &operatorv1alpha1.DocumentProcessor{}
+	documentProcessorCR.Status.Jobs = []operatorv1alpha1.Job{job}
+
+	markForResubmission(documentProcessorCR, job)
+
+	retried := documentProcessorCR.GetJobByFilePath("a.pdf")
+	require.NotNil(t, retried)
+	assert.Empty(t, retried.TaskID)
+	action, err := existingJobDecision(retried, &unstructured.ConvertedFileMetadata{RawFilePath: "a.pdf"})
+	require.NoError(t, err)
+	assert.Equal(t, jobGiveUp, action)
 }

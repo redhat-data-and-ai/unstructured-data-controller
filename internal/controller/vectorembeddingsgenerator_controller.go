@@ -189,7 +189,7 @@ func embedFiles(ctx context.Context, filePaths []string, process func(string) (b
 // storeEmbeddingFailure records reason in the embeddings output so file status can report it,
 // and reports whether it wrote. reason is shown to every reader of the pipeline, so it must not
 // carry a raw error. A failure record has no embeddings, so needsEmbedding retries the file.
-func storeEmbeddingFailure(ctx context.Context, fs *filestore.FileStore, vectorEmbeddingsGeneratorCR *operatorv1alpha1.VectorEmbeddingsGenerator, chunksFilePath, inputPath, outputPath, reason string) (bool, error) {
+func storeEmbeddingFailure(ctx context.Context, fs outputStore, vectorEmbeddingsGeneratorCR *operatorv1alpha1.VectorEmbeddingsGenerator, chunksFilePath, inputPath, outputPath, reason string) (bool, error) {
 	vegConfig := vectorEmbeddingsGeneratorCR.Spec.VectorEmbeddingsGeneratorConfig
 	failedPath := unstructured.RemapToOutputDir(chunksFilePath, inputPath, outputPath)
 	raw, err := fs.Retrieve(ctx, chunksFilePath)
@@ -199,7 +199,10 @@ func storeEmbeddingFailure(ctx context.Context, fs *filestore.FileStore, vectorE
 	var convertedFileMetadata *unstructured.ConvertedFileMetadata
 	var chunkFileMetadata *unstructured.ChunksFileMetadata
 	var chunksFile unstructured.ChunksFile
-	if json.Unmarshal(raw, &chunksFile) == nil && chunksFile.ChunksDocument != nil {
+	if err := json.Unmarshal(raw, &chunksFile); err != nil {
+		return false, fmt.Errorf("decoding %s to record an embedding failure: %w", chunksFilePath, err)
+	}
+	if chunksFile.ChunksDocument != nil {
 		chunkFileMetadata = chunksFile.ChunksDocument.Metadata
 		if chunkFileMetadata != nil {
 			convertedFileMetadata = chunkFileMetadata.ConvertedFileMetadata

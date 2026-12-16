@@ -119,11 +119,11 @@ func TestStoreFailureRecord(t *testing.T) {
 
 // The reason is shown to pipeline readers, so it never carries the error text.
 func TestConversionRequestFailureReason(t *testing.T) {
-	refused := errors.New(`Post "http://docling.internal:5001/v1/convert": dial tcp 10.0.0.7:5001: connect: connection refused`)
+	refused := errors.New(`Post "http://docling.example.com:5001/v1/convert": dial tcp 10.0.0.7:5001: connect: connection refused`)
 	assert.Equal(t, "conversion request failed: docling unavailable", conversionRequestFailureReason(refused))
 	assert.Equal(t, "conversion request rejected: docling returned HTTP 422",
 		conversionRequestFailureReason(fmt.Errorf("submitting: %w",
-			&docling.DoclingHTTPError{StatusCode: 422, Endpoint: "http://docling.internal:5001"})))
+			&docling.DoclingHTTPError{StatusCode: 422, Endpoint: "http://docling.example.com:5001"})))
 }
 
 // A failure record is labelled with the tool the strategy uses, and must not
@@ -158,4 +158,42 @@ func TestChunksAlreadyWrittenIgnoresFailureRecords(t *testing.T) {
 			assert.Equal(t, test.want, written)
 		})
 	}
+}
+
+// A chunks file that cannot be decoded is an error, not a failure record
+// stored without the file's metadata.
+func TestStoreEmbeddingFailure(t *testing.T) {
+	vectorEmbeddingsGeneratorCR := &operatorv1alpha1.VectorEmbeddingsGenerator{}
+	recordPath := unstructured.RemapToOutputDir("chunks/a.json", "chunks", "embeddings")
+
+	t.Run("a malformed chunks file is an error", func(t *testing.T) {
+		outputs := fakeOutputs{files: map[string]string{"chunks/a.json": "{not json"}}
+
+		written, err := storeEmbeddingFailure(context.Background(), outputs, vectorEmbeddingsGeneratorCR,
+			"chunks/a.json", "chunks", "embeddings", "embedding failed")
+
+		require.ErrorContains(t, err, "decoding chunks/a.json to record an embedding failure")
+		assert.False(t, written)
+		assert.NotContains(t, outputs.files, recordPath)
+	})
+
+	t.Run("a valid chunks file is recorded with its metadata", func(t *testing.T) {
+		chunks, err := json.Marshal(unstructured.ChunksFile{ChunksDocument: &unstructured.ChunksDocument{
+			Metadata: &unstructured.ChunksFileMetadata{
+				ConvertedFileMetadata: &unstructured.ConvertedFileMetadata{FileName: "a.pdf"},
+			},
+		}})
+		require.NoError(t, err)
+		outputs := fakeOutputs{files: map[string]string{"chunks/a.json": string(chunks)}}
+
+		written, err := storeEmbeddingFailure(context.Background(), outputs, vectorEmbeddingsGeneratorCR,
+			"chunks/a.json", "chunks", "embeddings", "embedding failed")
+
+		require.NoError(t, err)
+		assert.True(t, written)
+		var record unstructured.EmbeddingsFile
+		require.NoError(t, json.Unmarshal([]byte(outputs.files[recordPath]), &record))
+		assert.Equal(t, "embedding failed", record.EmbeddingDocument.Metadata.Error)
+		assert.Equal(t, "a.pdf", record.EmbeddingDocument.Metadata.ConvertedFileMetadata.FileName)
+	})
 }

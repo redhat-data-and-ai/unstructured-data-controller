@@ -32,3 +32,34 @@ func TestCheckStatusFilter(t *testing.T) {
 			`invalid status "`+status+`": use succeeded, failed, inaccessible, deleted or skipped`)
 	}
 }
+
+func TestQueryConfigProviderType(t *testing.T) {
+	snowflakeStage := func(name string) StageMV { return StageMV{Name: name, ProviderType: StatusQuerierTypeSnowflake} }
+
+	tests := []struct {
+		name    string
+		stages  []StageMV
+		want    StatusQuerierType
+		wantErr string
+	}{
+		{name: "stages sharing a type are queried with it",
+			stages: []StageMV{snowflakeStage("crawl"), snowflakeStage("convert")}, want: StatusQuerierTypeSnowflake},
+		{name: "stages of different types cannot be combined",
+			stages: []StageMV{snowflakeStage("crawl"), {Name: "embed", ProviderType: "postgres"}},
+			wantErr: `stages "crawl" and "embed" use query config types "snowflake" and "postgres", ` +
+				"which file status cannot combine"},
+		{name: "no stages", wantErr: "no stage records file status"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := QueryConfig{Stages: test.stages}.ProviderType()
+			if test.wantErr != "" {
+				assert.EqualError(t, err, test.wantErr)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, test.want, got)
+		})
+	}
+}

@@ -155,7 +155,7 @@ func main() {
 
 	// REST API endpoints (OAuth-protected)
 	fileStatusHandler := mcproutes.NewFileStatusHandler(k8sClient, newStatusQuerier, slog.Default())
-	mux.Handle("/api/v1/pipelines/{pipeline_name}/files", oauthMiddleware.Authenticate(fileStatusHandler))
+	mux.Handle("GET /api/v1/pipelines/{pipeline_name}/files", oauthMiddleware.Authenticate(fileStatusHandler))
 
 	mux.HandleFunc("/healthz", healthHandler)
 	mux.HandleFunc("/readyz", healthHandler)

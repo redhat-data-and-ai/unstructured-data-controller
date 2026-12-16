@@ -19,30 +19,42 @@ package unstructured
 import (
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 )
 
 func TestS3ObjectURL(t *testing.T) {
+	minio := "http://minio:9000/"
 	tests := []struct {
-		name   string
-		source S3BucketSource
-		key    string
-		want   string
+		name    string
+		options s3.Options
+		bucket  string
+		key     string
+		want    string
 	}{
-		{"AWS, virtual-hosted", S3BucketSource{Bucket: "docs", Region: "us-east-1"}, "a/b.pdf",
-			"https://docs.s3.us-east-1.amazonaws.com/a/b.pdf"},
-		{"a configured endpoint wins, path-style",
-			S3BucketSource{Bucket: "docs", Region: "us-east-1", Endpoint: "http://minio:9000/"}, "a/b.pdf",
-			"http://minio:9000/docs/a/b.pdf"},
-		{"each key segment is escaped", S3BucketSource{Bucket: "docs", Region: "us-east-1"}, "reports/Q1 #2.pdf",
-			"https://docs.s3.us-east-1.amazonaws.com/reports/Q1%20%232.pdf"},
-		{"no region and no endpoint gives no link", S3BucketSource{Bucket: "docs"}, "a/b.pdf", ""},
+		{"AWS, path-style as the source client is configured", s3.Options{Region: "us-east-1", UsePathStyle: true},
+			"docs", "a/b.pdf", "https://s3.us-east-1.amazonaws.com/docs/a/b.pdf"},
+		{"AWS, virtual-hosted", s3.Options{Region: "us-east-1"},
+			"docs", "a/b.pdf", "https://docs.s3.us-east-1.amazonaws.com/a/b.pdf"},
+		{"a bucket with dots stays path-style over HTTPS", s3.Options{Region: "us-east-1"},
+			"my.docs", "a/b.pdf", "https://s3.us-east-1.amazonaws.com/my.docs/a/b.pdf"},
+		{"the China partition", s3.Options{Region: "cn-north-1", UsePathStyle: true},
+			"docs", "a/b.pdf", "https://s3.cn-north-1.amazonaws.com.cn/docs/a/b.pdf"},
+		{"a configured endpoint", s3.Options{Region: "us-east-1", BaseEndpoint: &minio, UsePathStyle: true},
+			"docs", "a/b.pdf", "http://minio:9000/docs/a/b.pdf"},
+		{"each key segment is escaped", s3.Options{Region: "us-east-1", UsePathStyle: true},
+			"docs", "reports/Q1 #2.pdf", "https://s3.us-east-1.amazonaws.com/docs/reports/Q1%20%232.pdf"},
+		// The client resolves its own requests the same way, so it can't list objects without a region either.
+		{"no region gives no link, even with an endpoint", s3.Options{BaseEndpoint: &minio, UsePathStyle: true},
+			"docs", "a/b.pdf", ""},
+		{"no region and no endpoint gives no link", s3.Options{UsePathStyle: true}, "docs", "a/b.pdf", ""},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.want, test.source.objectURL(test.key))
+			source := S3BucketSource{S3Client: s3.New(test.options), Bucket: test.bucket}
+			assert.Equal(t, test.want, source.objectURL(t.Context(), test.key))
 		})
 	}
 }
@@ -58,6 +70,14 @@ func TestGitFileURL(t *testing.T) {
 			"https://gitlab.com/org/proj/-/blob/main/docs/Q1%20%232.md"},
 		{"no provider gives no link, since the route is GitLab's",
 			GitSource{RepoURL: "https://github.com/org/proj.git", Revision: "main"}, ""},
+		{"credentials in the repo URL are left out",
+			GitSource{Provider: v1alpha1.GitProviderGitLab,
+				RepoURL: "https://user:secret@gitlab.com/org/proj.git", Revision: "main"},
+			"https://gitlab.com/org/proj/-/blob/main/docs/Q1%20%232.md"},
+		{"an SSH repo gives no link",
+			GitSource{Provider: v1alpha1.GitProviderGitLab, RepoURL: "ssh://git@gitlab.com/org/proj.git", Revision: "main"}, ""},
+		{"an scp-style repo gives no link",
+			GitSource{Provider: v1alpha1.GitProviderGitLab, RepoURL: "git@gitlab.com:org/proj.git", Revision: "main"}, ""},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

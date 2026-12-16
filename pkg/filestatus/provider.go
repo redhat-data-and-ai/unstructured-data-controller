@@ -18,6 +18,7 @@ package filestatus
 
 import (
 	"context"
+	"errors"
 	"fmt"
 )
 
@@ -33,7 +34,9 @@ func CheckStatusFilter(status string) error {
 }
 
 const (
+	// DefaultPageSize is the REST page size, kept small since REST callers page through results.
 	DefaultPageSize = 100
+	// MCPDefaultLimit is larger because the MCP tool does not page, so one call returns more.
 	MCPDefaultLimit = 300
 	// MaxPageSize bounds the memory a single request can use.
 	MaxPageSize = 1000
@@ -45,21 +48,40 @@ const (
 	StatusQuerierTypeSnowflake StatusQuerierType = "snowflake"
 )
 
-// StageMV locates one stage's per-file records. Names are as the pipeline
-// declares them; each querier applies its own identifier rules.
+// StageMV locates one stage's per-file records, as that stage's own query
+// config declares them. Names are as declared; each querier applies its own
+// identifier rules.
 type StageMV struct {
-	Name     string
-	Type     string
-	Database string
-	Schema   string
-	Table    string
+	Name string
+	Type string
+	// ProviderType is the stage's query config type, which decides how it is queried.
+	ProviderType StatusQuerierType
+	Database     string
+	Schema       string
+	Table        string
 }
 
 type QueryConfig struct {
-	ProviderType StatusQuerierType
 	// Stages are the stages that record file status, in pipeline order. The
 	// files listed are the first stage's; the others are joined to it.
 	Stages []StageMV
+}
+
+// ProviderType returns the provider every stage is queried with. Errors when
+// there are no stages, or when stages use different providers, since one
+// querier joins them all.
+func (config QueryConfig) ProviderType() (StatusQuerierType, error) {
+	if len(config.Stages) == 0 {
+		return "", errors.New("no stage records file status")
+	}
+	first := config.Stages[0]
+	for _, stage := range config.Stages[1:] {
+		if stage.ProviderType != first.ProviderType {
+			return "", fmt.Errorf("stages %q and %q use query config types %q and %q, which file status cannot combine",
+				first.Name, stage.Name, first.ProviderType, stage.ProviderType)
+		}
+	}
+	return first.ProviderType, nil
 }
 
 // StageState is how far a file got in one stage.

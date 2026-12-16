@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"path"
 	"strings"
 
@@ -126,8 +127,14 @@ func (g *GitSource) fileURL(filePath string) string {
 	if g.Provider != v1alpha1.GitProviderGitLab {
 		return ""
 	}
-	repoURL := strings.TrimSuffix(strings.TrimSuffix(g.RepoURL, "/"), ".git")
-	return fmt.Sprintf("%s/-/blob/%s/%s", repoURL, escapePath(g.Revision), escapePath(filePath))
+	repoURL, err := url.Parse(g.RepoURL)
+	if err != nil || (repoURL.Scheme != "http" && repoURL.Scheme != "https") {
+		return ""
+	}
+	// Credentials in the repo URL must not reach file metadata, which pipeline readers see.
+	repoURL.User = nil
+	repoPath := strings.TrimSuffix(strings.TrimSuffix(repoURL.String(), "/"), ".git")
+	return fmt.Sprintf("%s/-/blob/%s/%s", repoPath, escapePath(g.Revision), escapePath(filePath))
 }
 
 func (*GitSource) storeFile(

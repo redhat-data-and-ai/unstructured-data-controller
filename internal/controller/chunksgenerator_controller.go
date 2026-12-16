@@ -703,20 +703,14 @@ func (r *ChunksGeneratorReconciler) failChunkJob(ctx context.Context, job operat
 		// other file from being written.
 		logger.Error(cause, "giving up on chunking file, attempt limit reached",
 			"file", job.FilePath, "attempts", job.Attempts)
-		// Not given up on until the record is stored, or status would show the
-		// file as never reached. The next pass collects the ended task again.
-		written, err := storeChunkingFailure(ctx, fs, chunksGeneratorCR, job.FilePath, inputPath, outputPath,
+		written, storeErr := storeChunkingFailure(ctx, fs, chunksGeneratorCR, job.FilePath, inputPath, outputPath,
 			fmt.Sprintf("chunking failed: max attempts (%d) reached", maxDoclingChunkingAttempts))
-		if err != nil {
-			return err
+		if err := controllerutils.StatusPatch(ctx, r.Client, chunksGeneratorCR, func() {
+			giveUpOnChunkJob(chunksGeneratorCR, job.FilePath, storeErr == nil, written)
+		}); err != nil {
+			return errors.Join(storeErr, err)
 		}
-		return controllerutils.StatusPatch(ctx, r.Client, chunksGeneratorCR, func() {
-			chunksGeneratorCR.AddPermanentlyFailingFile(job.FilePath)
-			chunksGeneratorCR.DeleteJobByFilePath(job.FilePath)
-			if written {
-				chunksGeneratorCR.Status.FilesProcessed++
-			}
-		})
+		return storeErr
 	}
 
 	retry := job
@@ -730,6 +724,21 @@ func (r *ChunksGeneratorReconciler) failChunkJob(ctx context.Context, job operat
 
 	return fmt.Errorf("chunking %s failed on attempt %d of %d: %w",
 		job.FilePath, job.Attempts, maxDoclingChunkingAttempts, cause)
+}
+
+// giveUpOnChunkJob removes the job of a task that has ended, even if its failure
+// record was not stored, since collecting the task again would release a second
+// permit. Only a recorded file is marked permanently failing; otherwise a later
+// pass chunks it afresh and stores the record then.
+func giveUpOnChunkJob(chunksGeneratorCR *operatorv1alpha1.ChunksGenerator, filePath string, recorded, written bool) {
+	chunksGeneratorCR.DeleteJobByFilePath(filePath)
+	if !recorded {
+		return
+	}
+	chunksGeneratorCR.AddPermanentlyFailingFile(filePath)
+	if written {
+		chunksGeneratorCR.Status.FilesProcessed++
+	}
 }
 
 func needsChunking(ctx context.Context, convertedFilePath string, chunksGeneratorCR *operatorv1alpha1.ChunksGenerator, inputPath, outputPath string, fs *filestore.FileStore) (bool, error) {

@@ -31,14 +31,21 @@ import (
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/k8sclient"
 )
 
-type fakeStatusConfig struct{ err error }
+// fakeStatusConfig returns stages, or one Snowflake stage when stages is nil.
+type fakeStatusConfig struct {
+	err    error
+	stages []filestatus.StageMV
+}
 
 func (f fakeStatusConfig) GetFileStatusQueryConfig(_ context.Context, _ string) (*filestatus.QueryConfig, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
-	return &filestatus.QueryConfig{ProviderType: filestatus.StatusQuerierTypeSnowflake,
-		Stages: []filestatus.StageMV{{Name: "crawl", Table: "CRAWL_MV"}}}, nil
+	stages := f.stages
+	if stages == nil {
+		stages = []filestatus.StageMV{{Name: "crawl", ProviderType: filestatus.StatusQuerierTypeSnowflake, Table: "CRAWL_MV"}}
+	}
+	return &filestatus.QueryConfig{Stages: stages}, nil
 }
 
 type fakeStatusQuerier struct {
@@ -88,6 +95,13 @@ func TestPipelineProcessingStatusHandler(t *testing.T) {
 			wantError: `Error: there is no pipeline named "docs". Please verify the pipeline name is correct.`},
 		{name: "an unreadable pipeline is not reported as missing", ctx: withToken,
 			args: getPipelineProcessingStatusArgs{PipelineName: "docs"}, config: fakeStatusConfig{err: internalErr},
+			wantError: `Error: pipeline "docs" has no readable file status configuration.`},
+		{name: "stages of different query config types are reported as misconfigured", ctx: withToken,
+			args: getPipelineProcessingStatusArgs{PipelineName: "docs"},
+			config: fakeStatusConfig{stages: []filestatus.StageMV{
+				{Name: "crawl", ProviderType: filestatus.StatusQuerierTypeSnowflake},
+				{Name: "embed", ProviderType: "postgres"},
+			}},
 			wantError: `Error: pipeline "docs" has no readable file status configuration.`},
 		{name: "a failed query does not pass its cause on", ctx: withToken,
 			args: getPipelineProcessingStatusArgs{PipelineName: "docs"}, querier: &fakeStatusQuerier{err: internalErr},
