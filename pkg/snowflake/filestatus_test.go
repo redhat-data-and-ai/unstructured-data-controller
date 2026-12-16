@@ -41,10 +41,6 @@ func TestBuildStageRecordsQuery(t *testing.T) {
 			wantQuery: "SELECT FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE, ERROR FROM DOCS_DB.MARTS.CONVERT_MV " +
 				"WHERE FILE_ID = ? " + oneRowPerFile,
 			wantArgs: []any{"a"}},
-		{name: "a file name matches itself, in any case", filter: filestatus.RecordFilter{FileName: `q1_100%\x`},
-			wantQuery: "SELECT FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE, ERROR FROM DOCS_DB.MARTS.CONVERT_MV " +
-				`WHERE FILE_NAME ILIKE ? ESCAPE '\\' ` + oneRowPerFile,
-			wantArgs: []any{`%q1\_100\%\\x%`}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

@@ -48,7 +48,7 @@ func Status(
 	if len(stages) == 0 {
 		return nil, errors.New("no stage records file status")
 	}
-	filter := RecordFilter{FileID: params.FileID, FileName: params.FileName}
+	filter := RecordFilter{FileID: params.FileID}
 	records := make([][]StageRecord, len(stages))
 	failures := make([]error, len(stages))
 	var wg sync.WaitGroup
@@ -71,6 +71,7 @@ func Status(
 	}
 
 	files, sourceType := mergeRecords(stages, records, failures)
+	files = matchingName(files, params.FileName)
 	result.TotalFiles, result.SourceType = len(files), sourceType
 	matching := make([]FileStatus, 0, len(files))
 	for _, file := range files {
@@ -81,6 +82,7 @@ func Status(
 			matching = append(matching, file)
 		}
 	}
+	result.MatchingFiles = len(matching)
 	result.Files = page(matching, params.Page, params.PageSize)
 	return result, nil
 }
@@ -139,6 +141,18 @@ func mergeRecords(stages []StageMV, records [][]StageRecord, failures []error) (
 	}
 	slices.SortFunc(files, func(a, b FileStatus) int { return strings.Compare(a.FileID, b.FileID) })
 	return files, sourceType
+}
+
+// matchingName keeps the files whose name contains name, ignoring case. The
+// name is the merged one, from the first stage that recorded it.
+func matchingName(files []FileStatus, name string) []FileStatus {
+	if name == "" {
+		return files
+	}
+	name = strings.ToLower(name)
+	return slices.DeleteFunc(files, func(file FileStatus) bool {
+		return !strings.Contains(strings.ToLower(file.FileName), name)
+	})
 }
 
 func setIfEmpty(field *string, value string) {

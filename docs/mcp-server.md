@@ -556,6 +556,7 @@ Reports how far each file got through every stage that has a `queryConfig`. Each
 | `pipeline_name`        | string  | The pipeline queried.                                                                                   |
 | `total_files`          | integer | Files any stage recorded that match `file_id` / `file_name`. Drive folders and shortcuts are counted as files until the stage tables record each item's kind. |
 | `failed_files`         | integer | Of those, files with an error in any stage. Deleted and skipped files are not failures; inaccessible files are. |
+| `matching_files`       | integer | Of those, files the `status` filter selects, across all pages. More than the files returned means the list was cut off at `limit` (or the page size). |
 | `source_type`          | string  | The source the files come from, `s3`, `git` or `googleDrive`, as the first stage that records it reports. |
 | `files[].file_id`      | string  | File identifier.                                                                                        |
 | `files[].file_path`, `files[].file_name`, `files[].file_url` | string | Where the file lives, from the first stage, in pipeline order, that has a value. `file_url` is empty when no link can be built. |
@@ -569,10 +570,11 @@ A stage's `status` is `succeeded`, `failed`, `not_reached` when the stage has no
   "pipeline_name": "product-docs",
   "total_files": 2,
   "failed_files": 1,
+  "matching_files": 2,
   "source_type": "s3",
   "files": [
     {
-      "file_id": "guide.pdf", "file_path": "docs/guide.pdf", "file_name": "guide.pdf", "file_url": "https://...",
+      "file_id": "guide", "file_path": "docs/guide.pdf", "file_name": "guide.pdf", "file_url": "https://...",
       "stages": [
         { "name": "crawl", "type": "SourceCrawler", "status": "succeeded", "error": "" },
         { "name": "convert", "type": "DocumentProcessor", "status": "failed", "error": "conversion failed: max attempts (3) reached" }
@@ -582,9 +584,9 @@ A stage's `status` is `succeeded`, `failed`, `not_reached` when the stage has no
 }
 ```
 
-**REST:** `GET /api/v1/pipelines/{pipeline_name}/files` takes a Bearer token and the same `file_id`, `file_name` and `status` as query parameters, paged with `page` (from 1) and `page_size` (default 100, at most 1000) instead of `limit`. It returns the response above as JSON, or `{"error": "..."}` with 400 for a bad parameter, 401 without a token, 404 for an unknown pipeline and 500 for a misconfigured pipeline or a failed query.
+**REST:** `GET /api/v1/pipelines/{pipeline_name}/files` takes a Bearer token and the same `file_id`, `file_name` (mutually exclusive) and `status` as query parameters, paged with `page` (from 1) and `page_size` (default 100, at most 1000) instead of `limit`. It returns the response above as JSON, or `{"error": "..."}` with 400 for a bad parameter, 401 without a token, 404 for an unknown pipeline and 500 for a misconfigured pipeline or a failed query.
 
-**Requirements:** at least one stage must have a `queryConfig`; stages without one are not reported, and a stage whose type file status cannot query is reported in `stage_errors`. Every stage's table must have `FILE_ID`, `FILE_PATH`, `FILE_NAME`, `FILE_URL`, `SOURCE_TYPE` and `ERROR`, the same `FILE_ID` for a file in every stage. Each stage is queried in a session set to its own table's database and schema, so a row access policy comparing `CURRENT_SCHEMA()` applies, and with the caller's token, so every stage must be readable in the caller's Snowflake account. A stage records a failure as a row with `ERROR` set, so the search tools above skip rows that have no content.
+**Requirements:** at least one stage must have a `queryConfig`; stages without one are not reported, and a stage whose type file status cannot query is reported in `stage_errors`. Every stage's table must have `FILE_ID`, `FILE_PATH`, `FILE_NAME`, `FILE_URL`, `SOURCE_TYPE` and `ERROR`, the same `FILE_ID` for a file in every stage. A file whose name has no extension is not listed, because the stage tables only pick up record files named `<name>.<extension>.json`; for S3 and Google Drive, `FILE_ID` is the file name up to its first dot, so files sharing that stem share an ID. Each stage is queried in a session set to its own table's database and schema, so a row access policy comparing `CURRENT_SCHEMA()` applies, and with the caller's token, so every stage must be readable in the caller's Snowflake account. A stage records a failure as a row with `ERROR` set, so the search tools above skip rows that have no content.
 
 ## Package Structure
 

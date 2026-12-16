@@ -50,21 +50,11 @@ func (*SnowflakeQuerier) StageRecords(
 // buildStageRecordsQuery selects the columns every stage's table has, one row
 // per file.
 func buildStageRecordsQuery(stage filestatus.StageMV, filter filestatus.RecordFilter) (string, []any) {
-	var conditions []string
+	where := ""
 	var args []any
 	if filter.FileID != "" {
-		conditions = append(conditions, "FILE_ID = ?")
+		where = " WHERE FILE_ID = ?"
 		args = append(args, filter.FileID)
-	}
-	if filter.FileName != "" {
-		// Escaped so "_" and "%" in a name match themselves.
-		escapedName := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(filter.FileName)
-		conditions = append(conditions, `FILE_NAME ILIKE ? ESCAPE '\\'`)
-		args = append(args, "%"+escapedName+"%")
-	}
-	where := ""
-	if len(conditions) > 0 {
-		where = " WHERE " + strings.Join(conditions, " AND ")
 	}
 	return fmt.Sprintf("SELECT FILE_ID, FILE_PATH, FILE_NAME, FILE_URL, SOURCE_TYPE, ERROR FROM %s%s %s",
 		qualifiedTable(stage), where, oneRowPerFile), args

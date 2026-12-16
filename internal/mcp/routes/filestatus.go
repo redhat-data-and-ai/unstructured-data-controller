@@ -111,6 +111,12 @@ func (h *FileStatusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if q.Get("file_id") != "" && q.Get("file_name") != "" {
+		log.Warn("file_id and file_name both given")
+		writeJSONError(w, log, "file_id and file_name are mutually exclusive", http.StatusBadRequest)
+		return
+	}
+
 	log.Info("querying file processing status", "stages", len(queryConfig.Stages))
 
 	result, err := filestatus.Status(r.Context(), queryConfig.Stages, h.newQuerier,

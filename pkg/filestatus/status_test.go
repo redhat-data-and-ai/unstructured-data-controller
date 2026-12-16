@@ -205,15 +205,16 @@ func TestStatusFiltersAndPages(t *testing.T) {
 	}
 
 	tests := []struct {
-		name   string
-		params FileStatusParams
-		want   []string
+		name         string
+		params       FileStatusParams
+		want         []string
+		wantMatching int
 	}{
-		{"failed", FileStatusParams{Status: "failed"}, []string{"b", "d"}},
-		{"succeeded needs every stage", FileStatusParams{Status: "succeeded"}, []string{"a", "c"}},
-		{"a source state", FileStatusParams{Status: "inaccessible"}, []string{"d"}},
-		{"the second page", FileStatusParams{Page: 2, PageSize: 3}, []string{"d"}},
-		{"a page past the end", FileStatusParams{Page: 9, PageSize: 3}, []string{}},
+		{"failed", FileStatusParams{Status: "failed"}, []string{"b", "d"}, 2},
+		{"succeeded needs every stage", FileStatusParams{Status: "succeeded"}, []string{"a", "c"}, 2},
+		{"a source state", FileStatusParams{Status: "inaccessible"}, []string{"d"}, 1},
+		{"the second page", FileStatusParams{Page: 2, PageSize: 3}, []string{"d"}, 4},
+		{"a page past the end", FileStatusParams{Page: 9, PageSize: 3}, []string{}, 4},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -221,13 +222,34 @@ func TestStatusFiltersAndPages(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, test.want, ids(result.Files))
+			assert.Equal(t, test.wantMatching, result.MatchingFiles)
 			assert.Equal(t, 4, result.TotalFiles)
 			assert.Equal(t, 2, result.FailedFiles)
 		})
 	}
 
-	_, err := Status(context.Background(), stages, newQuerier, FileStatusParams{FileName: "report"})
+	_, err := Status(context.Background(), stages, newQuerier, FileStatusParams{FileID: "a"})
 	require.NoError(t, err)
-	assert.Equal(t, RecordFilter{FileName: "report"}, fake.filters["crawl"])
-	assert.Equal(t, RecordFilter{FileName: "report"}, fake.filters["convert"])
+	assert.Equal(t, RecordFilter{FileID: "a"}, fake.filters["crawl"])
+	assert.Equal(t, RecordFilter{FileID: "a"}, fake.filters["convert"])
+}
+
+// A name search matches the merged name, so a stage whose older records carry
+// no name still reports its status, and the counts cover only matching files.
+func TestStatusMatchesTheMergedName(t *testing.T) {
+	fake, newQuerier := newFake(map[string][]StageRecord{
+		"crawl":   {{FileID: "a", FileName: "Q3 Report.pdf"}, {FileID: "b", FileName: "notes.txt"}},
+		"convert": {{FileID: "a"}, {FileID: "b", Error: "conversion failed"}},
+	}, nil)
+
+	result, err := Status(context.Background(), []StageMV{crawlStage, convertStage}, newQuerier,
+		FileStatusParams{FileName: "report"})
+
+	require.NoError(t, err)
+	assert.Equal(t, RecordFilter{}, fake.filters["convert"])
+	require.Len(t, result.Files, 1)
+	assert.Equal(t, "a", result.Files[0].FileID)
+	assert.Equal(t, []StageState{StageSucceeded, StageSucceeded}, states(result.Files[0]))
+	assert.Equal(t, 1, result.TotalFiles)
+	assert.Equal(t, 0, result.FailedFiles)
 }

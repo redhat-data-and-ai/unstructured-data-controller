@@ -110,11 +110,14 @@ type StageError struct {
 }
 
 type FileStatusResult struct {
-	PipelineName string       `json:"pipeline_name"`
-	TotalFiles   int          `json:"total_files"`
-	FailedFiles  int          `json:"failed_files"`
-	SourceType   string       `json:"source_type"`
-	Files        []FileStatus `json:"files"`
+	PipelineName string `json:"pipeline_name"`
+	TotalFiles   int    `json:"total_files"`
+	FailedFiles  int    `json:"failed_files"`
+	// MatchingFiles counts the files the status filter selects, across every
+	// page, so a caller can tell whether the list it got is all of them.
+	MatchingFiles int          `json:"matching_files"`
+	SourceType    string       `json:"source_type"`
+	Files         []FileStatus `json:"files"`
 	// StageErrors lists the stages that could not be queried. When it is set,
 	// the status is incomplete: those stages are unknown for every file, and
 	// files only they recorded are missing.
@@ -140,11 +143,11 @@ type StageRecord struct {
 	Error string
 }
 
-// RecordFilter narrows the records a stage returns.
+// RecordFilter narrows the records a stage returns. There is no name filter:
+// records written before a stage recorded file names have none, so names are
+// matched after the stages are merged.
 type RecordFilter struct {
 	FileID string
-	// FileName matches a case-insensitive substring of the file name.
-	FileName string
 }
 
 // StageQuerier reads one stage's records, one per file.

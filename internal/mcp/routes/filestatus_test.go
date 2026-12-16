@@ -84,6 +84,8 @@ func TestFileStatusHandler(t *testing.T) {
 			wantStatus: http.StatusNotFound, wantBody: `{"error":"pipeline \"docs\" not found"}`},
 		{name: "an unreadable pipeline is 500", pipeline: "docs", resolver: fakeResolver{err: internalErr},
 			wantStatus: http.StatusInternalServerError, wantBody: `{"error":"pipeline \"docs\" is misconfigured"}`},
+		{name: "file_id and file_name together are refused", pipeline: "docs", query: "file_id=a&file_name=b",
+			wantStatus: http.StatusBadRequest, wantBody: `{"error":"file_id and file_name are mutually exclusive"}`},
 		{name: "a non-numeric page is refused", pipeline: "docs", query: "page=x",
 			wantStatus: http.StatusBadRequest, wantBody: `{"error":"invalid page parameter"}`},
 		{name: "a page size above the maximum is refused", pipeline: "docs", query: "page_size=1001",
@@ -98,7 +100,7 @@ func TestFileStatusHandler(t *testing.T) {
 		{name: "the status is returned for the page asked for", pipeline: "docs", query: "page=2&page_size=1",
 			querier:    &fakeQuerier{records: []filestatus.StageRecord{{FileID: "a"}, {FileID: "b"}}},
 			wantStatus: http.StatusOK,
-			wantBody: `{"pipeline_name":"docs","total_files":2,"failed_files":0,"source_type":"","files":[` +
+			wantBody: `{"pipeline_name":"docs","total_files":2,"failed_files":0,"matching_files":2,"source_type":"","files":[` +
 				`{"file_id":"b","file_path":"","file_name":"","file_url":"",` +
 				`"stages":[{"name":"crawl","type":"","status":"succeeded","error":""}]}]}`},
 		{name: "a stage that cannot be queried is reported, not an error", pipeline: "docs",
@@ -108,7 +110,7 @@ func TestFileStatusHandler(t *testing.T) {
 			}},
 			querier:    &fakeQuerier{records: []filestatus.StageRecord{{FileID: "a"}}},
 			wantStatus: http.StatusOK,
-			wantBody: `{"pipeline_name":"docs","total_files":1,"failed_files":0,"source_type":"","files":[` +
+			wantBody: `{"pipeline_name":"docs","total_files":1,"failed_files":0,"matching_files":1,"source_type":"","files":[` +
 				`{"file_id":"a","file_path":"","file_name":"","file_url":"","stages":[` +
 				`{"name":"crawl","type":"","status":"succeeded","error":""},` +
 				`{"name":"embed","type":"","status":"unknown","error":""}]}],` +

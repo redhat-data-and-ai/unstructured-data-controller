@@ -35,7 +35,7 @@ type getPipelineProcessingStatusArgs struct {
 	PipelineName string `json:"pipeline_name" jsonschema:"Name of the UnstructuredDataPipeline. If not known, call list_unstructured_data_pipelines_for_user first."`
 	FileID       string `json:"file_id,omitempty" jsonschema:"Optional file ID to look up. Mutually exclusive with file_name."`
 	FileName     string `json:"file_name,omitempty" jsonschema:"Optional case-insensitive substring of the file name. Mutually exclusive with file_id."`
-	Status       string `json:"status,omitempty" jsonschema:"Optional filter: 'succeeded' for files every stage processed without error, 'failed' for files with at least one stage error, or 'inaccessible', 'deleted' or 'skipped' for files the source reported that way. total_files and failed_files still count every matching file, ignoring this filter."`
+	Status       string `json:"status,omitempty" jsonschema:"Optional filter: 'succeeded' for files every stage processed without error, 'failed' for files with a stage that failed or is inaccessible, or 'inaccessible', 'deleted' or 'skipped' for files the source reported that way. total_files and failed_files still count every matching file, ignoring this filter."`
 	Limit        int    `json:"limit,omitempty" jsonschema:"Max number of files to return. Defaults to 300 if not specified."`
 }
 
@@ -47,7 +47,7 @@ type fileStatusConfigResolver interface {
 func RegisterGetPipelineProcessingStatus(s *mcp.Server, k8sClient fileStatusConfigResolver, newQuerier func(filestatus.StatusQuerierType) (filestatus.StageQuerier, error)) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "get_pipeline_processing_status",
-		Description: `Get file processing status across all configured pipeline stages for a given pipeline. Each stage that records its files is queried on its own, and the results are merged by file: for every file any stage recorded, returns every stage's name, type, status and error, along with total and failed file counts. Status is succeeded, failed, or not_reached when the stage has no record of the file: it has not got that far yet, or an earlier stage failed. A crawl record can also report inaccessible (not shared with the crawler), deleted (removed from the source) or skipped; inaccessible files count as failed. If stage_errors is present, those stages could not be queried: they show as unknown for every file, the status is incomplete, and you must tell the user so.`,
+		Description: `Get file processing status across all configured pipeline stages for a given pipeline. Each stage that records its files is queried on its own, and the results are merged by file: for every file any stage recorded, returns every stage's name, type, status and error, along with total and failed file counts. Status is succeeded, failed, or not_reached when the stage has no record of the file: it has not got that far yet, or an earlier stage failed. A crawl record can also report inaccessible (not shared with the crawler), deleted (removed from the source) or skipped; inaccessible files count as failed. At most limit files are listed; matching_files says how many match in all, so when it exceeds the files returned, narrow the search with file_id, file_name or status. If stage_errors is present, those stages could not be queried: they show as unknown for every file, the status is incomplete, and you must tell the user so.`,
 	}, pipelineProcessingStatusHandler(k8sClient, newQuerier))
 }
 
