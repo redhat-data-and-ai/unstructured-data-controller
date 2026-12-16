@@ -11,10 +11,9 @@ exclude:
 
 Read "5. Security and untrusted input" in REVIEW.md at the repository root. It
 explains what matters here and why. Its questions are starting points, not a
-complete list: use your own judgment about what else could go wrong.
-
-Look at every path where errors, credentials or user content can escape, and
-every place where outside input reaches a query, path, URL or resource bound.
+complete list: use your own judgment about what else could go wrong. Look at
+every path where errors, credentials or user content can escape, and every place
+where outside input reaches a query, path, URL or resource bound.
 
 Fail when you find a Blocking or Should fix problem of this kind (see "Say how
 much it matters" in REVIEW.md) that this pull request introduces or makes worse,

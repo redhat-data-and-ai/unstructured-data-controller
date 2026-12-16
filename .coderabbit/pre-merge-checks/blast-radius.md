@@ -11,10 +11,9 @@ exclude:
 
 Read "4. Blast radius" in REVIEW.md at the repository root. It explains what
 matters here and why. Its questions are starting points, not a complete list:
-use your own judgment about what else could go wrong.
-
-Follow any new or changed data, field, default or behaviour to its readers in
-this repository, and to the contracts the change relies on outside it.
+use your own judgment about what else could go wrong. Follow any new or changed
+data, field, default or behaviour to its readers in this repository, and to the
+contracts the change relies on outside it.
 
 Fail when you find a Blocking or Should fix problem of this kind (see "Say how
 much it matters" in REVIEW.md) that this pull request introduces or makes worse,

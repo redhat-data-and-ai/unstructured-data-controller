@@ -9,14 +9,16 @@ exclude:
   - "go.sum"
 ---
 
-Read "8. Architecture and design", "9. Code structure and placement" and "11.
-Reuse and consistency" in REVIEW.md at the repository root. They explain what
-matters here and why. Their questions are starting points, not a complete list:
-use your own judgment about what else could go wrong.
+Read "8. Architecture and design", "9. Code structure and placement", "11. Reuse
+and consistency" and "12. Proven libraries over custom code" in REVIEW.md at the
+repository root. They explain what matters here and why. Their questions are
+starting points, not a complete list: use your own judgment about what else
+could go wrong.
 
 Judge whether the change keeps stages loosely coupled and grows by extension
 rather than special cases, whether each piece lives where it belongs, and
-whether it duplicates something that already exists.
+whether it duplicates something that already exists in this repository or in a
+well-maintained library.
 
 Fail when you find a Blocking or Should fix problem of this kind (see "Say how
 much it matters" in REVIEW.md) that this pull request introduces or makes worse,

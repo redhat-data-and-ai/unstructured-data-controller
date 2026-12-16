@@ -271,7 +271,8 @@ asked most often in review here is "why is this needed?".
 Parallel copies drift, and the next fix then has to be applied by hand in several
 places.
 
-- Does the codebase, or a maintained upstream library, already do this?
+- Does the codebase already do this? (For libraries outside it, see the next
+  angle.)
 - Is the same computation now in two places with slightly different details, so
   the two can disagree?
 - Are values that must match elsewhere (status strings, source types, secret keys)
@@ -279,7 +280,27 @@ places.
 - Does a new source or stage go through the shared flow and interface, and follow
   the patterns `main` uses today rather than ones it has since replaced?
 
-## 12. Readability, flow and comments
+## 12. Proven libraries over custom code
+
+Every line we write is a line we maintain, test and secure. When a well-maintained
+library that the community already relies on solves the problem, using it is
+usually safer than writing our own: it has met the edge cases we have not. Being
+vendored already is not a requirement; see "Principles" in `.claude/CLAUDE.md`.
+
+- Does the Go standard library, a Kubernetes library already in use, or the
+  vendor's SDK already do this? Common examples: backoff and retry
+  (`k8s.io/apimachinery/pkg/util/wait`, `k8s.io/client-go/util/retry`), sets and
+  pointers (`k8s.io/apimachinery/pkg/util/sets`, `k8s.io/utils/ptr`), `slices` and
+  `maps`, and SDK paginators, retryers and endpoint resolution.
+- Is the change hand-rolling a parser, client, protocol, cache, rate limiter or file
+  format that a recognised library implements to the specification?
+- If a new dependency is proposed, is it actively maintained, widely used, licensed
+  compatibly with Apache 2.0 and free of known vulnerabilities? Is it added with
+  `go mod tidy && go mod vendor` and verified against `go.sum`?
+- Conversely, is a dependency pulled in for a few trivial lines, or one that is
+  abandoned, obscure or far larger than the need?
+
+## 13. Readability, flow and comments
 
 Code is read far more often than it is written, usually by someone debugging it
 under pressure. It should read top to bottom as an explanation of what happens.
@@ -301,7 +322,7 @@ under pressure. It should read top to bottom as an explanation of what happens.
 - Would someone new to this code understand the function without first reading
   three others?
 
-## 13. Naming
+## 14. Naming
 
 Names are the first documentation a reader sees. They should say exactly what a
 thing is or does, in as few words as that takes. The conventions are in
@@ -315,7 +336,7 @@ thing is or does, in as few words as that takes. The conventions are in
 - Do config and secret keys say which component and purpose they serve?
 - After a rename, do comments, files, samples and docs still match?
 
-## 14. Efficiency
+## 15. Efficiency
 
 Reconcilers and MCP tools run constantly against external services, so waste
 compounds into cost, latency and rate limits.
@@ -328,7 +349,7 @@ compounds into cost, latency and rate limits.
 - For MCP tools, is the response sized for a model's context? A larger default is
   a cost every existing caller pays.
 
-## 15. Tests
+## 16. Tests
 
 Tests are how this project keeps critical data paths from regressing. A test earns
 its place only if it would catch a real break in logic that matters; a test that
@@ -373,7 +394,7 @@ and check the tests cover those ways, not just the example that motivated it:
 Tests should also be stable: no sleeps, no shared ports, nothing commented out,
 and no drop in coverage when code moves.
 
-## 16. Docs, samples and model-facing text
+## 17. Docs, samples and model-facing text
 
 Docs, samples and tool descriptions are read by people and by models that repeat
 them to users. They must match what the code does.
@@ -386,7 +407,7 @@ them to users. They must match what the code does.
   an error message steer a model to a sensible next step rather than a dead end?
 - Are upgrade effects that operators need to know about called out?
 
-## 17. Operability and portability
+## 18. Operability and portability
 
 This is an open source operator that others deploy in environments we cannot see.
 A change has to ship what it needs to run, configure itself explicitly, and be
