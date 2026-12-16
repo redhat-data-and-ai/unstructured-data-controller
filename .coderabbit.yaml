@@ -4,16 +4,17 @@
 language: en-US
 
 # Global tone for all review comments
-# Max 250 chars. Style/formatting is handled by golangci-lint - skip those.
+# Max 250 chars. Formatting and lint findings are enforced by CI - skip those.
 tone_instructions: >
-  Concise, direct. Focus on correctness, security, and K8s operator patterns.
-  Challenge bad patterns. Flag scope creep. Skip style - linter handles it.
+  Concise, direct. Follow REVIEW.md. Weigh scope, design, code placement, naming,
+  readability and comments as much as correctness and security. Skip formatting
+  and lint findings - CI enforces them.
 
 # Opt into beta features as they become available
 early_access: true
 
 reviews:
-  # Balanced review - focuses on bugs/security/logic, skips style nitpicks
+  # Balanced review: fewer nitpicks than assertive
   profile: chill
   # Add a summary comment at the top of each PR
   high_level_summary: true
@@ -42,7 +43,7 @@ reviews:
     title:
       mode: "off"
     description:
-      mode: warning
+      mode: "off"
     issue_assessment:
       mode: warning
 

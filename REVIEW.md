@@ -11,18 +11,27 @@ restating them. It says what to pay attention to when judging a change, and why.
 
 ## How to use this file
 
-The angles below are ordered by how much damage a miss tends to cause. Each one
-says what we care about and why, then lists questions that have surfaced real
-problems in this codebase before. They are starting points, not a checklist.
-Follow the evidence wherever it leads, skip what does not apply, and report a
-problem even if no angle mentions it.
+The first angles are where a miss does the most damage to data and users. The ones
+after them are not lower priority: scope, design, structure, readability and
+naming decide whether the code stays easy to change, and they weigh as much here
+as correctness. Each angle says what we care about and why, then lists questions
+that have surfaced real problems in this codebase before. They are starting
+points, not a checklist. Follow the evidence wherever it leads, skip what does not
+apply, and report a problem even if no angle mentions it.
 
 A few habits make a review useful:
 
+- **Spend attention where it matters.** Do not bikeshed. A matter of taste that
+  the conventions do not settle is not worth a thread, and a review that argues
+  over one while missing a design problem has failed. Naming, readability,
+  comments and where code lives are not matters of taste here; review them.
 - **Show the failure.** Trace a concrete scenario through the actual code path:
   the input, the branch it takes, and the wrong result. Cite `file:line`. Back the
   claim with a test, a reproduction or a link to the authoritative doc or sibling
-  code when you can, and say plainly what you could not verify.
+  code when you can, and say plainly what you could not verify. For scope,
+  design, structure and readability findings, show the concrete cost instead: the
+  name that misleads, the change that belongs elsewhere, the next stage that would
+  need a special case.
 - **Separate what the change introduces from what it inherits.** A bug the change
   adds or makes worse belongs in this review. A pre-existing one belongs in its own
   issue or pull request, unless the change cannot be correct without fixing it.
@@ -33,8 +42,9 @@ A few habits make a review useful:
     request.
   - *Minor*: worth doing, harmless to defer.
 
-  In Claude Code's `/code-review` terms, Blocking and Should fix defects are
-  *Important* and convention breaks are *Nit*. In CodeRabbit's terms, Critical and
+  In Claude Code's `/code-review` terms, Blocking and Should fix findings,
+  including design, scope, structure and readability problems, are *Important*,
+  and Minor findings are *Nit*. In CodeRabbit's terms, Critical and
   Major are Blocking, Minor is Should fix, and Trivial and Info are Minor.
 - **Propose the fix.** One line on what is wrong, then what you would change.
   Suggested code should be complete and pass `make lint` and `make test`.
@@ -98,7 +108,23 @@ where something goes wrong. Trace each failure branch to its end state.
 - Can a failure marker be mistaken downstream for real output, or overwrite good
   output?
 
-## 3. Blast radius
+## 3. Error handling
+
+Every error must be handled. Errors are how the system tells callers and operators
+what went wrong, so they must be checked, carry context, stay matchable and be
+classified by what they actually say. The conventions are in `.claude/CLAUDE.md`
+under "Error Handling" and "Go Style".
+
+- Is any error dropped, discarded or hidden inside an `if err == nil` branch? If
+  so, does the same pattern appear elsewhere in the change?
+- Is the classification right: retryable or not, the caller's fault or ours, this
+  item or the whole request? Do HTTP status codes say who is at fault?
+- Do fallbacks and retries trigger only for the error they exist for, and keep the
+  original cause?
+- Are resources released on every exit path, nested optional pointers checked, and
+  typed errors kept rather than flattened to strings?
+
+## 4. Blast radius
 
 A change can be correct on its own and still break a downstream reader, a sibling
 feature or an existing deployment. These findings are rarer than most, but they
@@ -115,7 +141,7 @@ are usually the ones that block a merge.
   or a backfill, and does an "unchanged, skip" fast path leave old data behind?
 - Does a changed default alter cost or behaviour for users who did nothing?
 
-## 4. Security and untrusted input
+## 5. Security and untrusted input
 
 The project handles sensitive data and runs in environments we do not control.
 Look for every path where internals, credentials or user content can escape, and
@@ -140,7 +166,7 @@ every place where outside input can steer behaviour or exhaust resources.
 - Do `Dockerfile*` and `.github/workflows/**` changes keep secrets out of build
   args and logs, pin actions, and use the narrowest permissions?
 
-## 5. Controllers and Kubernetes conventions
+## 6. Controllers and Kubernetes conventions
 
 Reconcilers must be level-triggered, idempotent and convergent. The details are
 in [.claude/rules/controllers.md](.claude/rules/controllers.md); the questions
@@ -158,7 +184,7 @@ below are where changes most often go wrong.
 - Are status writes conflict-safe patches with the error recorded on the CR, and
   is skip logic kept out of `Reconcile()`?
 
-## 6. API design
+## 7. API design
 
 CRDs are a published contract that people write by hand and that is hard to change
 later. Fields should be minimal and able to grow, and invalid specs should be
@@ -179,32 +205,60 @@ refused at admission rather than failing at reconcile. See
   `make manifests generate`.
 - Do names, enums, print columns and samples follow the other CRDs?
 
-## 7. Architecture and placement
+## 8. Architecture and design
 
-Code that lives in the layer that owns its context stays testable and keeps
-package boundaries meaningful. The layout is described under "Architecture" in
-`.claude/CLAUDE.md`.
+Design decisions are the most expensive to undo. The pipeline is built from
+loosely coupled stages: each stage consumes the previous stage's output and knows
+nothing else about it, so the pipeline spec can add, remove and reorder stages.
+Changes should keep it that way and grow by extension rather than by special
+cases. The layout is described under "Architecture" in `.claude/CLAUDE.md`.
 
-- Is the logic in the package that owns the context, or does it have to re-infer
-  state it lost on the way?
-- Has a generic package learned about one use case, product or vendor?
+- Do stages stay loosely coupled, or does one stage now depend on another's
+  internals, type or position in the pipeline?
+- When the next source, stage, provider or destination arrives, will it plug in
+  through an interface, or will someone add another `if` or `switch` case to code
+  that should not care? Is a type switch or a boolean flag standing in for an
+  interface?
+- Is behaviour derived from the spec and the data, rather than from assumptions
+  about which stages exist or in what order?
+- Does the design hold at ten times the pipelines, stages or files? What grows on
+  every reconcile?
+- Will a shortcut taken now force a redesign later? If the trade-off is deliberate,
+  does the pull request say so?
+- Does a change that departs from the documented layout explain why?
+
+## 9. Code structure and placement
+
+One level below architecture: how the change is organised into packages, files,
+types and functions. Good structure puts things where a reader expects them and
+lets each piece be understood on its own.
+
+- Does each piece live in the package that owns its concept: constants beside the
+  type or package they describe, types in the package that gives them behaviour,
+  shared helpers in `internal/controller/controllerutils` or `pkg/` rather than in
+  one controller?
+- Is the logic in the layer that owns its context, or does it re-infer state it
+  lost on the way? Has a generic package learned about one use case or vendor?
+- Is the code base growing more than the problem needs: a new file for a few
+  lines, a package for one function, wrappers that only forward, types that mirror
+  existing ones?
+- Does each function do one thing at one level of abstraction, take only what it
+  needs, and follow the same contract as its siblings?
 - Are shared clients created once with a clear lifecycle, rather than rebuilt on
   every reconcile or cached with no owner?
-- Will the next variant plug in through an existing interface, or does this add a
-  branch that grows with every variant?
-- Does a change that does not fit this structure say so and explain why?
 
-## 8. Scope and necessity
+## 10. Scope: one problem at a time
 
-The question asked most often in review here is "why is this needed?". A pull
-request should do one thing with the least code, and every speculative field,
-helper or file is something more to maintain.
+A pull request should solve the one problem it set out to solve, with the least
+code that solves it well. A change that boils the ocean is hard to review, hard to
+revert, and hides its real risk among everything else it touches. The question
+asked most often in review here is "why is this needed?".
 
 - Does each new type, field, file, flag or CI job earn its place now, or is it for
   a feature that has not landed?
 - Is it rebuilding something the platform already gives us: owner references
-  instead of a finalizer, the work queue's backoff instead of a retry loop, admission
-  validation instead of controller checks?
+  instead of a finalizer, the work queue's backoff instead of a retry loop,
+  admission validation instead of controller checks?
 - Is anything unrelated to the stated purpose riding along (refactors, a rework of
   a neighbouring subsystem, large generated diffs) that should be its own pull
   request?
@@ -212,7 +266,7 @@ helper or file is something more to maintain.
   requests before reviewing in depth.
 - Is anything left unused: dead branches, stale TODOs, leftover debugging?
 
-## 9. Reuse and consistency
+## 11. Reuse and consistency
 
 Parallel copies drift, and the next fix then has to be applied by hand in several
 places.
@@ -225,7 +279,43 @@ places.
 - Does a new source or stage go through the shared flow and interface, and follow
   the patterns `main` uses today rather than ones it has since replaced?
 
-## 10. Efficiency
+## 12. Readability, flow and comments
+
+Code is read far more often than it is written, usually by someone debugging it
+under pressure. It should read top to bottom as an explanation of what happens.
+
+- Can a reader follow the main path without jumping around: the happy path at the
+  lowest indentation, early returns for errors and edge cases, steps in the order
+  they happen?
+- Is anything more clever or abstract than it needs to be: indirection that
+  neither shortens nor abstracts anything, generics or reflection where plain code
+  works, deeply nested conditions?
+- Does the code use the construct that fits locally: a table of cases rather than
+  a long `if`/`else` chain, a small helper rather than a repeated block?
+- Do comments guide the reader where the code cannot, such as why a branch exists,
+  what a non-obvious value means, or what state the code relies on at that point?
+  Is a non-obvious step, branch or invariant left without the line a reader needs?
+  Are comments concise yet complete, describing the code as it is now rather than
+  its history or the debate behind it, and is there none that only restates the
+  code? See "Comments" in `.claude/CLAUDE.md`.
+- Would someone new to this code understand the function without first reading
+  three others?
+
+## 13. Naming
+
+Names are the first documentation a reader sees. They should say exactly what a
+thing is or does, in as few words as that takes. The conventions are in
+`.claude/CLAUDE.md` under "Naming".
+
+- Does the name describe what the thing does now? A getter that creates, or a type
+  whose scope has outgrown its name, should be renamed.
+- Is it as short as it can be while staying unambiguous where it is used? A name
+  that repeats its package or type is noise; one that hides its meaning (`d`,
+  `tmp`, `data`) is worse.
+- Do config and secret keys say which component and purpose they serve?
+- After a rename, do comments, files, samples and docs still match?
+
+## 14. Efficiency
 
 Reconcilers and MCP tools run constantly against external services, so waste
 compounds into cost, latency and rate limits.
@@ -238,35 +328,7 @@ compounds into cost, latency and rate limits.
 - For MCP tools, is the response sized for a model's context? A larger default is
   a cost every existing caller pays.
 
-## 11. Go and error handling
-
-Errors are how the system tells callers and operators what went wrong, so they
-must be checked, carry context, stay matchable and be classified by what they
-actually say. The conventions are in `.claude/CLAUDE.md` under "Error Handling"
-and "Go Style".
-
-- Is any error dropped, discarded or hidden inside an `if err == nil` branch? If
-  so, does the same pattern appear elsewhere in the change?
-- Is the classification right: retryable or not, the caller's fault or ours, this
-  item or the whole request? Do HTTP status codes say who is at fault?
-- Do fallbacks and retries trigger only for the error they exist for, and keep the
-  original cause?
-- Are resources released on every exit path, nested optional pointers checked, and
-  typed errors kept rather than flattened to strings?
-- Is the code plain to step through, without indirection that neither shortens nor
-  abstracts anything?
-
-## 12. Naming
-
-Names are the first documentation a reader sees. The conventions are in
-`.claude/CLAUDE.md` under "Naming".
-
-- Does the name describe what the thing does now? A getter that creates, or a type
-  whose scope has outgrown its name, should be renamed.
-- Do config and secret keys say which component and purpose they serve?
-- After a rename, do comments, files, samples and docs still match?
-
-## 13. Tests
+## 15. Tests
 
 Tests are how this project keeps critical data paths from regressing. A test
 counts only if it covers the logic that matters and would fail if that logic
@@ -285,10 +347,10 @@ broke. See [.claude/rules/tests.md](.claude/rules/tests.md).
 - Are tests stable: no sleeps, no shared ports, nothing commented out, and no drop
   in coverage when code moves?
 
-## 14. Docs, samples and model-facing text
+## 16. Docs, samples and model-facing text
 
-Docs, samples, tool descriptions and comments are read by people and by models
-that repeat them to users. They must match what the code does.
+Docs, samples and tool descriptions are read by people and by models that repeat
+them to users. They must match what the code does.
 
 - Do docs and samples reflect the new behaviour with realistic, complete usage? Are
   statements this change makes wrong corrected?
@@ -297,10 +359,8 @@ that repeat them to users. They must match what the code does.
 - Does a tool's description or summary match its payload, in the same units? Does
   an error message steer a model to a sensible next step rather than a dead end?
 - Are upgrade effects that operators need to know about called out?
-- Is there a short comment wherever the reason for the code is not obvious, and
-  none where the code already says it?
 
-## 15. Operability and portability
+## 17. Operability and portability
 
 This is an open source operator that others deploy in environments we cannot see.
 A change has to ship what it needs to run, configure itself explicitly, and be

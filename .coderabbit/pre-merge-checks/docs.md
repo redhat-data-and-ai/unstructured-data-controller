@@ -9,12 +9,12 @@ exclude:
   - "go.sum"
 ---
 
-Read "14. Docs, samples and model-facing text" in REVIEW.md at the repository
+Read "16. Docs, samples and model-facing text" in REVIEW.md at the repository
 root. It explains what matters here and why. Its questions are starting points,
 not a complete list: use your own judgment about what else could go wrong.
 
-Judge whether docs, samples, comments and MCP tool descriptions match what the
-code now does.
+Judge whether docs, samples and MCP tool descriptions match what the code now
+does.
 
 Fail when you find a Blocking or Should fix problem of this kind (see "Say how
 much it matters" in REVIEW.md) that this pull request introduces or makes worse,

@@ -107,10 +107,11 @@ CodeRabbit's [check document reference](https://docs.coderabbit.ai/configuration
   the next pull request that its `CodeRabbit / ...` check run appears.
 - A check's identity comes from its `id` and the directory it lives in. Changing
   either creates a new check.
-- Built-in and custom checks share a per-review allowance, and it is full: two
-  built-in checks (description and linked issue) plus the eight custom ones. The
-  `title` check is off to make room. To add a check, merge or remove one. Sections
-  10, 11, 12 and 15 of `REVIEW.md` are covered by inline review only.
+- Built-in and custom checks share a per-review allowance, and it is full: the
+  built-in linked issue assessment plus the nine custom checks. The built-in
+  `title` and `description` checks are off to make room. To add a check, merge or
+  remove one. Sections 14 (Efficiency) and 17 (Operability) of `REVIEW.md` are
+  covered by inline review only.
 - Pull requests from forks use the target branch's `.coderabbit/` directory, so a
   fork cannot change the check definitions. The `REVIEW.md` text those checks read
   may still come from the pull request, so treat check results on a pull request
@@ -123,7 +124,11 @@ CodeRabbit's [check document reference](https://docs.coderabbit.ai/configuration
 2. Test it on a pull request whose files match its `paths`, one whose files do
    not, and one that CodeRabbit skips under `.coderabbit.yaml` (a draft, a title
    with `wip`, or a change to filtered files only). A skipped review posts no check
-   run, so a required check would wait forever on such a pull request.
+   run, so a required check would wait forever on such a pull request. Drafts and
+   `wip` titles get the check once the pull request is ready and reviewed, or after
+   a maintainer comments `@coderabbitai review`. A change to filtered files only
+   never gets it, so either keep that check optional or give maintainers a ruleset
+   bypass for those pull requests.
 3. Set `mode: error`. A failure then shows as *failure* rather than *neutral*.
 4. Add the check as a required status check on the protected branches, copying
    the exact name GitHub shows after a run. The CodeRabbit GitHub App needs the

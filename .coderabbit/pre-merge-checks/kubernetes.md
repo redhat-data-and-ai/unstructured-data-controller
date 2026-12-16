@@ -14,7 +14,7 @@ exclude:
   - "go.sum"
 ---
 
-Read "5. Controllers and Kubernetes conventions" and "6. API design" in
+Read "6. Controllers and Kubernetes conventions" and "7. API design" in
 REVIEW.md at the repository root. They explain what matters here and why. Their
 questions are starting points, not a complete list: use your own judgment about
 what else could go wrong.
