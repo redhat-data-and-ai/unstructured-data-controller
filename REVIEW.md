@@ -330,22 +330,48 @@ compounds into cost, latency and rate limits.
 
 ## 15. Tests
 
-Tests are how this project keeps critical data paths from regressing. A test
-counts only if it covers the logic that matters and would fail if that logic
-broke. See [.claude/rules/tests.md](.claude/rules/tests.md).
+Tests are how this project keeps critical data paths from regressing. A test earns
+its place only if it would catch a real break in logic that matters; a test that
+exists for coverage or ceremony is maintenance with no protection. Ask three
+things of every change: is it tested at the right level, does each test add value,
+and are the angles that matter covered? The conventions are in
+[.claude/rules/tests.md](.claude/rules/tests.md).
 
-- Is the core logic tested directly (query builders, handlers, tools, branching
-  helpers), not only the trivial pure functions around it?
-- Does each fixed bug come with a test that fails without the fix? Does each error
-  path assert the specific error or status?
+**The right level.** Unit tests (with envtest where Kubernetes is involved) suit
+logic that can be exercised in isolation. Some behaviour only shows up end to end,
+in `test/e2e/` on a Kind cluster.
+
+- Does this change need an end-to-end test, and if so, is it there? Typical signs:
+  data has to flow across stages or controllers; a watch, predicate, manifest, RBAC
+  rule or deployment change decides whether anything happens at all; access is
+  granted or revoked; admission validation must refuse a bad CR; or the behaviour
+  depends on a real external service.
+- If unit tests are enough, is that because the logic truly stands alone, or
+  because the end-to-end path was skipped? If an end-to-end test is missing, name
+  the scenario it should cover.
+
+**Value, not volume.**
+
 - Would the test fail if the code were wrong? Watch for assertions on objects the
-  code never touched, fixtures too uniform to catch an offset, and negative-only
-  checks.
-- Does behaviour that grants access or changes an external system have end-to-end
-  coverage for both sides: allowed access works, denied access is denied, removal
-  revokes?
-- Are tests stable: no sleeps, no shared ports, nothing commented out, and no drop
-  in coverage when code moves?
+  code never touched, mocks that only check the mock, fixtures too uniform to catch
+  an offset, and tests that restate the implementation line by line.
+- Is the core logic tested directly (query builders, handlers, tools, branching
+  helpers), rather than only the trivial getters and pure helpers around it?
+- Does each fixed bug come with a test that fails without the fix?
+
+**The angles that matter.** Think about how this code can be wrong in production
+and check the tests cover those ways, not just the example that motivated it:
+
+- the error paths, each asserting the specific error, status or condition;
+- edge inputs: empty, missing, very large, paginated, unusual characters, values
+  the API accepts but the author did not try;
+- reconcile run twice, after a restart, with dependencies arriving late, and with
+  objects written by an older version;
+- the negative side of anything that grants access or changes external state:
+  denied access is denied, removal revokes, invalid input is refused.
+
+Tests should also be stable: no sleeps, no shared ports, nothing commented out,
+and no drop in coverage when code moves.
 
 ## 16. Docs, samples and model-facing text
 
