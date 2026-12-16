@@ -9,7 +9,7 @@ exclude:
   - "go.sum"
 ---
 
-Read "13. Readability, flow and comments" and "14. Naming" in REVIEW.md at the
+Read "14. Readability, flow and comments" and "15. Naming" in REVIEW.md at the
 repository root. They explain what matters here and why. Their questions are
 starting points, not a complete list: use your own judgment about what else
 could go wrong.

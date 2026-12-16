@@ -9,7 +9,7 @@ exclude:
   - "go.sum"
 ---
 
-Read "10. Scope: one problem at a time" in REVIEW.md at the repository root. It
+Read "11. Scope: one problem at a time" in REVIEW.md at the repository root. It
 explains what matters here and why. Its questions are starting points, not a
 complete list: use your own judgment about what else could go wrong.
 

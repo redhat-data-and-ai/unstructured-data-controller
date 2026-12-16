@@ -110,7 +110,7 @@ CodeRabbit's [check document reference](https://docs.coderabbit.ai/configuration
 - Built-in and custom checks share a per-review allowance, and it is full: the
   built-in linked issue assessment plus the nine custom checks. The built-in
   `title` and `description` checks are off to make room. To add a check, merge or
-  remove one. Sections 15 (Efficiency) and 18 (Operability) of `REVIEW.md` are
+  remove one. Sections 16 (Efficiency) and 19 (Operability) of `REVIEW.md` are
   covered by inline review only.
 - Pull requests from forks use the target branch's `.coderabbit/` directory, so a
   fork cannot change the check definitions. The `REVIEW.md` text those checks read

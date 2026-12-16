@@ -9,7 +9,7 @@ exclude:
   - "go.sum"
 ---
 
-Read "5. Security and untrusted input" in REVIEW.md at the repository root. It
+Read "6. Security and untrusted input" in REVIEW.md at the repository root. It
 explains what matters here and why. Its questions are starting points, not a
 complete list: use your own judgment about what else could go wrong. Look at
 every path where errors, credentials or user content can escape, and every place

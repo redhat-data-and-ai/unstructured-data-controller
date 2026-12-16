@@ -141,7 +141,28 @@ are usually the ones that block a merge.
   or a backfill, and does an "unchanged, skip" fast path leave old data behind?
 - Does a changed default alter cost or behaviour for users who did nothing?
 
-## 5. Security and untrusted input
+## 5. Fit with the rest of the system
+
+A pull request is usually written with one feature in mind, and a narrow focus can
+ship that feature at the expense of the rest of the system. Judge the change from
+the whole codebase's point of view, not only the feature's: it should fit the way
+the rest of the code works and the direction it is heading, and leave every other
+feature working as it did. Design consistency is covered by sections 9 and 12;
+this angle is about what the change does to everything else.
+
+- Has the change been considered beyond the files it touches? Who else calls the
+  shared function, helper, type, predicate or setting it changes, and do those
+  paths still behave correctly?
+- Does it bend shared code to suit one feature, such as a special-case parameter,
+  a flag or an early return for one stage, in a way that alters behaviour for
+  every other caller?
+- Was anything weakened to get the feature out: a check removed, a test skipped or
+  loosened, a validation relaxed, an error swallowed, a limit or timeout raised?
+- Does the pull request say what else it affects and how the author checked it?
+  A change to shared code with no word about its other users is a signal to look
+  harder.
+
+## 6. Security and untrusted input
 
 The project handles sensitive data and runs in environments we do not control.
 Look for every path where internals, credentials or user content can escape, and
@@ -166,7 +187,7 @@ every place where outside input can steer behaviour or exhaust resources.
 - Do `Dockerfile*` and `.github/workflows/**` changes keep secrets out of build
   args and logs, pin actions, and use the narrowest permissions?
 
-## 6. Controllers and Kubernetes conventions
+## 7. Controllers and Kubernetes conventions
 
 Reconcilers must be level-triggered, idempotent and convergent. The details are
 in [.claude/rules/controllers.md](.claude/rules/controllers.md); the questions
@@ -184,7 +205,7 @@ below are where changes most often go wrong.
 - Are status writes conflict-safe patches with the error recorded on the CR, and
   is skip logic kept out of `Reconcile()`?
 
-## 7. API design
+## 8. API design
 
 CRDs are a published contract that people write by hand and that is hard to change
 later. Fields should be minimal and able to grow, and invalid specs should be
@@ -205,7 +226,7 @@ refused at admission rather than failing at reconcile. See
   `make manifests generate`.
 - Do names, enums, print columns and samples follow the other CRDs?
 
-## 8. Architecture and design
+## 9. Architecture and design
 
 Design decisions are the most expensive to undo. The pipeline is built from
 loosely coupled stages: each stage consumes the previous stage's output and knows
@@ -227,7 +248,7 @@ cases. The layout is described under "Architecture" in `.claude/CLAUDE.md`.
   does the pull request say so?
 - Does a change that departs from the documented layout explain why?
 
-## 9. Code structure and placement
+## 10. Code structure and placement
 
 One level below architecture: how the change is organised into packages, files,
 types and functions. Good structure puts things where a reader expects them and
@@ -247,7 +268,7 @@ lets each piece be understood on its own.
 - Are shared clients created once with a clear lifecycle, rather than rebuilt on
   every reconcile or cached with no owner?
 
-## 10. Scope: one problem at a time
+## 11. Scope: one problem at a time
 
 A pull request should solve the one problem it set out to solve, with the least
 code that solves it well. A change that boils the ocean is hard to review, hard to
@@ -266,7 +287,7 @@ asked most often in review here is "why is this needed?".
   requests before reviewing in depth.
 - Is anything left unused: dead branches, stale TODOs, leftover debugging?
 
-## 11. Reuse and consistency
+## 12. Reuse and consistency
 
 Parallel copies drift, and the next fix then has to be applied by hand in several
 places.
@@ -278,9 +299,10 @@ places.
 - Are values that must match elsewhere (status strings, source types, secret keys)
   built from shared constants, with a test pinning them where they cross packages?
 - Does a new source or stage go through the shared flow and interface, and follow
-  the patterns `main` uses today rather than ones it has since replaced?
+  the patterns `main` uses today rather than ones it has since replaced? Or does it
+  build an island that the next contributor has to learn separately?
 
-## 12. Proven libraries over custom code
+## 13. Proven libraries over custom code
 
 Every line we write is a line we maintain, test and secure. When a well-maintained
 library that the community already relies on solves the problem, using it is
@@ -300,7 +322,7 @@ vendored already is not a requirement; see "Principles" in `.claude/CLAUDE.md`.
 - Conversely, is a dependency pulled in for a few trivial lines, or one that is
   abandoned, obscure or far larger than the need?
 
-## 13. Readability, flow and comments
+## 14. Readability, flow and comments
 
 Code is read far more often than it is written, usually by someone debugging it
 under pressure. It should read top to bottom as an explanation of what happens.
@@ -322,7 +344,7 @@ under pressure. It should read top to bottom as an explanation of what happens.
 - Would someone new to this code understand the function without first reading
   three others?
 
-## 14. Naming
+## 15. Naming
 
 Names are the first documentation a reader sees. They should say exactly what a
 thing is or does, in as few words as that takes. The conventions are in
@@ -336,7 +358,7 @@ thing is or does, in as few words as that takes. The conventions are in
 - Do config and secret keys say which component and purpose they serve?
 - After a rename, do comments, files, samples and docs still match?
 
-## 15. Efficiency
+## 16. Efficiency
 
 Reconcilers and MCP tools run constantly against external services, so waste
 compounds into cost, latency and rate limits.
@@ -349,7 +371,7 @@ compounds into cost, latency and rate limits.
 - For MCP tools, is the response sized for a model's context? A larger default is
   a cost every existing caller pays.
 
-## 16. Tests
+## 17. Tests
 
 Tests are how this project keeps critical data paths from regressing. A test earns
 its place only if it would catch a real break in logic that matters; a test that
@@ -389,12 +411,14 @@ and check the tests cover those ways, not just the example that motivated it:
 - reconcile run twice, after a restart, with dependencies arriving late, and with
   objects written by an older version;
 - the negative side of anything that grants access or changes external state:
-  denied access is denied, removal revokes, invalid input is refused.
+  denied access is denied, removal revokes, invalid input is refused;
+- other features that run through the changed code, so a regression there would
+  fail a test.
 
 Tests should also be stable: no sleeps, no shared ports, nothing commented out,
 and no drop in coverage when code moves.
 
-## 17. Docs, samples and model-facing text
+## 18. Docs, samples and model-facing text
 
 Docs, samples and tool descriptions are read by people and by models that repeat
 them to users. They must match what the code does.
@@ -407,7 +431,7 @@ them to users. They must match what the code does.
   an error message steer a model to a sensible next step rather than a dead end?
 - Are upgrade effects that operators need to know about called out?
 
-## 18. Operability and portability
+## 19. Operability and portability
 
 This is an open source operator that others deploy in environments we cannot see.
 A change has to ship what it needs to run, configure itself explicitly, and be

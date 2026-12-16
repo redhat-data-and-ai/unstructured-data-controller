@@ -9,7 +9,7 @@ exclude:
   - "go.sum"
 ---
 
-Read "16. Tests" in REVIEW.md at the repository root. It explains what matters
+Read "17. Tests" in REVIEW.md at the repository root. It explains what matters
 here and why. Its questions are starting points, not a complete list: use your
 own judgment about what else could go wrong.
 

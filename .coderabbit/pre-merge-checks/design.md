@@ -9,10 +9,10 @@ exclude:
   - "go.sum"
 ---
 
-Read "8. Architecture and design", "9. Code structure and placement", "11. Reuse
-and consistency" and "12. Proven libraries over custom code" in REVIEW.md at the
-repository root. They explain what matters here and why. Their questions are
-starting points, not a complete list: use your own judgment about what else
+Read "9. Architecture and design", "10. Code structure and placement", "12.
+Reuse and consistency" and "13. Proven libraries over custom code" in REVIEW.md
+at the repository root. They explain what matters here and why. Their questions
+are starting points, not a complete list: use your own judgment about what else
 could go wrong.
 
 Judge whether the change keeps stages loosely coupled and grows by extension
