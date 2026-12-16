@@ -21,8 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
-	"strings"
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/awsclienthandler"
@@ -384,69 +382,36 @@ func (c *Client) GetFileStatusQueryConfig(
 	return fileStatusQueryConfig(pipeline)
 }
 
-// fileStatusQueryConfig builds each stage's query config from the stage's own
-// queryConfig, in pipeline order, skipping stages that have none. The
-// SourceCrawler, whose table lists every file, comes first wherever the spec
-// lists it; without one, the first stage leads. Errors on a type file status
-// cannot query, on Snowflake stages in different accounts, which one session
-// cannot join, on more than one SourceCrawler, whose files would be joined to
-// the first's and never listed, and when no stage has a query config.
+// fileStatusQueryConfig lists the pipeline's stages that have a query config,
+// in pipeline order, each located by its own config. Stages without one record
+// nothing to query and are skipped; errors only when no stage has one. A stage
+// of a type file status cannot query is still listed, so its status can be
+// reported as unknown rather than silently left out.
 func fileStatusQueryConfig(pipeline *operatorv1alpha1.UnstructuredDataPipeline) (*filestatus.QueryConfig, error) {
 	queryConfig := &filestatus.QueryConfig{}
-	var snowflakeAccount string
 	for _, stage := range pipeline.Spec.Stages {
-		if stage.QueryConfig == nil {
-			continue
-		}
-		switch stage.QueryConfig.Type {
-		case operatorv1alpha1.QueryEndpointTypeSnowflake:
-			if stage.QueryConfig.Snowflake == nil {
-				return nil, fmt.Errorf("pipeline %q stage %q has no snowflake query config", pipeline.Name, stage.Name)
-			}
-			if account := stage.QueryConfig.Snowflake.Account; account != "" {
-				if snowflakeAccount != "" && !strings.EqualFold(account, snowflakeAccount) {
-					return nil, fmt.Errorf("pipeline %q has stages in Snowflake accounts %q and %q, which file status cannot join",
-						pipeline.Name, snowflakeAccount, account)
-				}
-				snowflakeAccount = account
-			}
-			queryConfig.Stages = append(queryConfig.Stages, snowflakeStageMV(stage))
-		default:
-			return nil, fmt.Errorf("pipeline %q stage %q has query config type %q, which file status does not support",
-				pipeline.Name, stage.Name, stage.QueryConfig.Type)
+		if stage.QueryConfig != nil {
+			queryConfig.Stages = append(queryConfig.Stages, fileStatusStage(stage))
 		}
 	}
 	if len(queryConfig.Stages) == 0 {
 		return nil, fmt.Errorf("pipeline %q has no stage with a query config", pipeline.Name)
 	}
-	crawler := -1
-	for i, stage := range queryConfig.Stages {
-		if !stage.IsSourceCrawler() {
-			continue
-		}
-		if crawler >= 0 {
-			return nil, fmt.Errorf("pipeline %q has more than one SourceCrawler stage with a query config, "+
-				"which file status does not support", pipeline.Name)
-		}
-		crawler = i
-	}
-	if crawler > 0 {
-		crawlerStage := queryConfig.Stages[crawler]
-		queryConfig.Stages = slices.Insert(slices.Delete(queryConfig.Stages, crawler, crawler+1), 0, crawlerStage)
-	}
 	return queryConfig, nil
 }
 
-// snowflakeStageMV locates a stage's records by its own database and schema,
-// which need not match any other stage's. The stage must have a Snowflake query config.
-func snowflakeStageMV(stage operatorv1alpha1.PipelineStage) filestatus.StageMV {
-	snowflakeQuery := stage.QueryConfig.Snowflake
-	return filestatus.StageMV{
+// fileStatusStage locates a stage's records by its own query config, which
+// need not share a type, database or schema with any other stage's.
+func fileStatusStage(stage operatorv1alpha1.PipelineStage) filestatus.StageMV {
+	statusStage := filestatus.StageMV{
 		Name:         stage.Name,
 		Type:         string(stage.Type),
-		ProviderType: filestatus.StatusQuerierTypeSnowflake,
-		Database:     snowflakeQuery.Database,
-		Schema:       snowflakeQuery.Schema,
-		Table:        snowflakeQuery.Table,
+		ProviderType: filestatus.StatusQuerierType(stage.QueryConfig.Type),
 	}
+	if snowflakeQuery := stage.QueryConfig.Snowflake; snowflakeQuery != nil {
+		statusStage.Database = snowflakeQuery.Database
+		statusStage.Schema = snowflakeQuery.Schema
+		statusStage.Table = snowflakeQuery.Table
+	}
+	return statusStage
 }

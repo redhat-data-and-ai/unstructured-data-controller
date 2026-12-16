@@ -18,6 +18,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -48,17 +49,16 @@ func (f fakeStatusConfig) GetFileStatusQueryConfig(_ context.Context, _ string) 
 	return &filestatus.QueryConfig{Stages: stages}, nil
 }
 
+// fakeStatusQuerier returns records for every stage, or fails every stage with err.
 type fakeStatusQuerier struct {
-	result *filestatus.FileStatusResult
-	err    error
-	params filestatus.FileStatusParams
+	records []filestatus.StageRecord
+	err     error
 }
 
-func (f *fakeStatusQuerier) GetFileProcessingStatus(
-	_ context.Context, _ filestatus.QueryConfig, params filestatus.FileStatusParams,
-) (*filestatus.FileStatusResult, error) {
-	f.params = params
-	return f.result, f.err
+func (f *fakeStatusQuerier) StageRecords(
+	_ context.Context, _ filestatus.StageMV, _ filestatus.RecordFilter,
+) ([]filestatus.StageRecord, error) {
+	return f.records, f.err
 }
 
 func TestPipelineProcessingStatusHandler(t *testing.T) {
@@ -66,14 +66,15 @@ func TestPipelineProcessingStatusHandler(t *testing.T) {
 	internalErr := errors.New("dial tcp 10.0.0.7:443: connection refused")
 
 	tests := []struct {
-		name      string
-		ctx       context.Context
-		args      getPipelineProcessingStatusArgs
-		config    fakeStatusConfig
-		querier   *fakeStatusQuerier
-		wantError string
-		wantText  string
-		wantLimit int
+		name            string
+		ctx             context.Context
+		args            getPipelineProcessingStatusArgs
+		config          fakeStatusConfig
+		querier         *fakeStatusQuerier
+		wantError       string
+		wantFiles       int
+		wantTotal       int
+		wantStageErrors []string
 	}{
 		{name: "pipeline_name is required", ctx: withToken,
 			wantError: "Error: pipeline_name is required. Call list_unstructured_data_pipelines_for_user first to get the pipeline name."},
@@ -96,26 +97,25 @@ func TestPipelineProcessingStatusHandler(t *testing.T) {
 		{name: "an unreadable pipeline is not reported as missing", ctx: withToken,
 			args: getPipelineProcessingStatusArgs{PipelineName: "docs"}, config: fakeStatusConfig{err: internalErr},
 			wantError: `Error: pipeline "docs" has no readable file status configuration.`},
-		{name: "stages of different query config types are reported as misconfigured", ctx: withToken,
-			args: getPipelineProcessingStatusArgs{PipelineName: "docs"},
-			config: fakeStatusConfig{stages: []filestatus.StageMV{
-				{Name: "crawl", ProviderType: filestatus.StatusQuerierTypeSnowflake},
-				{Name: "embed", ProviderType: "postgres"},
-			}},
-			wantError: `Error: pipeline "docs" has no readable file status configuration.`},
 		{name: "a failed query does not pass its cause on", ctx: withToken,
 			args: getPipelineProcessingStatusArgs{PipelineName: "docs"}, querier: &fakeStatusQuerier{err: internalErr},
 			wantError: `Error: unable to retrieve file processing status for pipeline "docs". Please try again later.`},
 		{name: "the default limit is used when none is given", ctx: withToken,
 			args:      getPipelineProcessingStatusArgs{PipelineName: "docs"},
-			querier:   &fakeStatusQuerier{result: &filestatus.FileStatusResult{TotalFiles: 1, Files: []filestatus.FileStatus{}}},
-			wantText:  `{"pipeline_name":"docs","total_files":1,"failed_files":0,"source_type":"","files":[]}`,
-			wantLimit: filestatus.MCPDefaultLimit},
+			querier:   &fakeStatusQuerier{records: manyRecords(filestatus.MCPDefaultLimit + 1)},
+			wantFiles: filestatus.MCPDefaultLimit, wantTotal: filestatus.MCPDefaultLimit + 1},
 		{name: "a limit above the maximum is clamped", ctx: withToken,
 			args:      getPipelineProcessingStatusArgs{PipelineName: "docs", Limit: 5000},
-			querier:   &fakeStatusQuerier{result: &filestatus.FileStatusResult{Files: []filestatus.FileStatus{}}},
-			wantText:  `{"pipeline_name":"docs","total_files":0,"failed_files":0,"source_type":"","files":[]}`,
-			wantLimit: filestatus.MaxPageSize},
+			querier:   &fakeStatusQuerier{records: manyRecords(filestatus.MaxPageSize + 1)},
+			wantFiles: filestatus.MaxPageSize, wantTotal: filestatus.MaxPageSize + 1},
+		{name: "a stage that cannot be queried is reported, not an error", ctx: withToken,
+			args: getPipelineProcessingStatusArgs{PipelineName: "docs"},
+			config: fakeStatusConfig{stages: []filestatus.StageMV{
+				{Name: "crawl", ProviderType: filestatus.StatusQuerierTypeSnowflake},
+				{Name: "embed", ProviderType: "postgres"},
+			}},
+			querier:   &fakeStatusQuerier{records: []filestatus.StageRecord{{FileID: "a"}}},
+			wantFiles: 1, wantTotal: 1, wantStageErrors: []string{"embed"}},
 	}
 
 	for _, test := range tests {
@@ -125,7 +125,12 @@ func TestPipelineProcessingStatusHandler(t *testing.T) {
 				querier = &fakeStatusQuerier{}
 			}
 			handler := pipelineProcessingStatusHandler(test.config,
-				func(filestatus.StatusQuerierType) (filestatus.StatusQuerier, error) { return querier, nil })
+				func(providerType filestatus.StatusQuerierType) (filestatus.StageQuerier, error) {
+					if providerType != filestatus.StatusQuerierTypeSnowflake {
+						return nil, errors.New("unsupported")
+					}
+					return querier, nil
+				})
 
 			result, _, err := handler(test.ctx, nil, test.args)
 
@@ -139,8 +144,25 @@ func TestPipelineProcessingStatusHandler(t *testing.T) {
 				return
 			}
 			assert.False(t, result.IsError)
-			assert.JSONEq(t, test.wantText, text.Text)
-			assert.Equal(t, test.wantLimit, querier.params.PageSize)
+			var status filestatus.FileStatusResult
+			require.NoError(t, json.Unmarshal([]byte(text.Text), &status))
+			assert.Equal(t, "docs", status.PipelineName)
+			assert.Len(t, status.Files, test.wantFiles)
+			assert.Equal(t, test.wantTotal, status.TotalFiles)
+			var stageErrors []string
+			for _, stageErr := range status.StageErrors {
+				stageErrors = append(stageErrors, stageErr.Stage)
+			}
+			assert.Equal(t, test.wantStageErrors, stageErrors)
 		})
 	}
+}
+
+// manyRecords returns count records with distinct, sortable file IDs.
+func manyRecords(count int) []filestatus.StageRecord {
+	records := make([]filestatus.StageRecord, count)
+	for i := range records {
+		records[i] = filestatus.StageRecord{FileID: fmt.Sprintf("f%05d", i)}
+	}
+	return records
 }

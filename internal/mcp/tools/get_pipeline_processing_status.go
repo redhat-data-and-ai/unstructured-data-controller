@@ -44,15 +44,15 @@ type fileStatusConfigResolver interface {
 	GetFileStatusQueryConfig(ctx context.Context, name string) (*filestatus.QueryConfig, error)
 }
 
-func RegisterGetPipelineProcessingStatus(s *mcp.Server, k8sClient fileStatusConfigResolver, newQuerier func(filestatus.StatusQuerierType) (filestatus.StatusQuerier, error)) {
+func RegisterGetPipelineProcessingStatus(s *mcp.Server, k8sClient fileStatusConfigResolver, newQuerier func(filestatus.StatusQuerierType) (filestatus.StageQuerier, error)) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "get_pipeline_processing_status",
-		Description: `Get file processing status across all configured pipeline stages for a given pipeline. For each item the source crawled, returns its kind (file, folder or shortcut) and every stage's name, type, status and error, along with total and failed file counts, which cover files only. Status is succeeded, failed, or not_reached when the stage has no record of the file: it has not got that far yet, or an earlier stage failed. The source stage can also report inaccessible (not shared with the crawler), deleted (removed from the source) or skipped; inaccessible files count as failed. Later stages are not_applicable for folders and shortcuts.`,
+		Description: `Get file processing status across all configured pipeline stages for a given pipeline. Each stage that records its files is queried on its own, and the results are merged by file: for every file any stage recorded, returns every stage's name, type, status and error, along with total and failed file counts. Status is succeeded, failed, or not_reached when the stage has no record of the file: it has not got that far yet, or an earlier stage failed. A crawl record can also report inaccessible (not shared with the crawler), deleted (removed from the source) or skipped; inaccessible files count as failed. If stage_errors is present, those stages could not be queried: they show as unknown for every file, the status is incomplete, and you must tell the user so.`,
 	}, pipelineProcessingStatusHandler(k8sClient, newQuerier))
 }
 
 func pipelineProcessingStatusHandler(
-	k8sClient fileStatusConfigResolver, newQuerier func(filestatus.StatusQuerierType) (filestatus.StatusQuerier, error),
+	k8sClient fileStatusConfigResolver, newQuerier func(filestatus.StatusQuerierType) (filestatus.StageQuerier, error),
 ) mcp.ToolHandlerFor[getPipelineProcessingStatusArgs, any] {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, args getPipelineProcessingStatusArgs) (*mcp.CallToolResult, any, error) {
 		username := ""
@@ -98,17 +98,7 @@ func pipelineProcessingStatusHandler(
 			"stages", len(queryConfig.Stages),
 			"file_id", args.FileID, "file_name", args.FileName, "status", args.Status, "limit", limit)
 
-		providerType, err := queryConfig.ProviderType()
-		if err != nil {
-			return pipelineConfigError(log, args.PipelineName, err), nil, nil
-		}
-		querier, err := newQuerier(providerType)
-		if err != nil {
-			return toolError(log, "unsupported status provider", err,
-				fmt.Sprintf("Error: pipeline %q has an unsupported status provider.", args.PipelineName)), nil, nil
-		}
-
-		result, err := querier.GetFileProcessingStatus(ctx, *queryConfig,
+		result, err := filestatus.Status(ctx, queryConfig.Stages, newQuerier,
 			filestatus.FileStatusParams{
 				FileID:   args.FileID,
 				FileName: args.FileName,
@@ -121,6 +111,9 @@ func pipelineProcessingStatusHandler(
 				fmt.Sprintf("Error: unable to retrieve file processing status for pipeline %q. Please try again later.", args.PipelineName)), nil, nil
 		}
 
+		for _, stageErr := range result.StageErrors {
+			log.Error("stage could not be queried, returning a partial status", "stage", stageErr.Stage, "error", stageErr.Cause)
+		}
 		result.PipelineName = args.PipelineName
 
 		jsonBytes, err := json.Marshal(result)

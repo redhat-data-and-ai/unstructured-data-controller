@@ -300,7 +300,7 @@ func resolveRerankerPoolDepth(raw string) (int, error) {
 	return poolDepth, nil
 }
 
-func newStatusQuerier(t filestatus.StatusQuerierType) (filestatus.StatusQuerier, error) {
+func newStatusQuerier(t filestatus.StatusQuerierType) (filestatus.StageQuerier, error) {
 	switch t {
 	case filestatus.StatusQuerierTypeSnowflake:
 		return &snowflake.SnowflakeQuerier{}, nil

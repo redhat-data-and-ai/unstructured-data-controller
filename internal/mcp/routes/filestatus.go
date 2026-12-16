@@ -40,7 +40,7 @@ type queryConfigResolver interface {
 
 type FileStatusHandler struct {
 	k8sClient  queryConfigResolver
-	newQuerier func(filestatus.StatusQuerierType) (filestatus.StatusQuerier, error)
+	newQuerier func(filestatus.StatusQuerierType) (filestatus.StageQuerier, error)
 	logger     *slog.Logger
 }
 
@@ -48,7 +48,7 @@ type FileStatusHandler struct {
 // status. logger must not be nil.
 func NewFileStatusHandler(
 	k8sClient queryConfigResolver,
-	newQuerier func(filestatus.StatusQuerierType) (filestatus.StatusQuerier, error),
+	newQuerier func(filestatus.StatusQuerierType) (filestatus.StageQuerier, error),
 	logger *slog.Logger,
 ) *FileStatusHandler {
 	return &FileStatusHandler{k8sClient: k8sClient, newQuerier: newQuerier, logger: logger}
@@ -111,24 +111,9 @@ func (h *FileStatusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	providerType, err := queryConfig.ProviderType()
-	if err != nil {
-		log.Error("pipeline stages cannot be queried together", "error", err)
-		writeJSONError(w, log, fmt.Sprintf("pipeline %q is misconfigured", pipelineName), http.StatusInternalServerError)
-		return
-	}
-	querier, err := h.newQuerier(providerType)
-	if err != nil {
-		log.Error("unsupported status provider", "provider", providerType, "error", err)
-		writeJSONError(w, log, fmt.Sprintf("pipeline %q has an unsupported status provider", pipelineName),
-			http.StatusInternalServerError)
-		return
-	}
+	log.Info("querying file processing status", "stages", len(queryConfig.Stages))
 
-	log.Info("querying file processing status",
-		"provider", providerType, "stages", len(queryConfig.Stages))
-
-	result, err := querier.GetFileProcessingStatus(r.Context(), *queryConfig,
+	result, err := filestatus.Status(r.Context(), queryConfig.Stages, h.newQuerier,
 		filestatus.FileStatusParams{
 			FileID:   q.Get("file_id"),
 			FileName: q.Get("file_name"),
@@ -143,6 +128,9 @@ func (h *FileStatusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	for _, stageErr := range result.StageErrors {
+		log.Error("stage could not be queried, returning a partial status", "stage", stageErr.Stage, "error", stageErr.Cause)
+	}
 	result.PipelineName = pipelineName
 
 	w.Header().Set("Content-Type", "application/json")

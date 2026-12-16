@@ -50,36 +50,30 @@ func (f fakeResolver) GetFileStatusQueryConfig(_ context.Context, _ string) (*fi
 	return &filestatus.QueryConfig{Stages: stages}, nil
 }
 
+// fakeQuerier returns records for every stage, or fails every stage with err.
 type fakeQuerier struct {
-	err    error
-	params filestatus.FileStatusParams
+	err     error
+	records []filestatus.StageRecord
 }
 
-func (f *fakeQuerier) GetFileProcessingStatus(
-	_ context.Context, _ filestatus.QueryConfig, params filestatus.FileStatusParams,
-) (*filestatus.FileStatusResult, error) {
-	f.params = params
-	if f.err != nil {
-		return nil, f.err
-	}
-	return &filestatus.FileStatusResult{TotalFiles: 2, Files: []filestatus.FileStatus{}}, nil
+func (f *fakeQuerier) StageRecords(
+	_ context.Context, _ filestatus.StageMV, _ filestatus.RecordFilter,
+) ([]filestatus.StageRecord, error) {
+	return f.records, f.err
 }
 
 func TestFileStatusHandler(t *testing.T) {
 	internalErr := errors.New("dial tcp 10.0.0.7:443: connection refused")
 
 	tests := []struct {
-		name        string
-		pipeline    string
-		query       string
-		noToken     bool
-		resolver    fakeResolver
-		querier     *fakeQuerier
-		querierErr  error
-		wantStatus  int
-		wantBody    string
-		wantPage    int
-		wantPerPage int
+		name       string
+		pipeline   string
+		query      string
+		noToken    bool
+		resolver   fakeResolver
+		querier    *fakeQuerier
+		wantStatus int
+		wantBody   string
 	}{
 		{name: "pipeline_name is required", wantStatus: http.StatusBadRequest,
 			wantBody: `{"error":"pipeline_name is required"}`},
@@ -90,12 +84,6 @@ func TestFileStatusHandler(t *testing.T) {
 			wantStatus: http.StatusNotFound, wantBody: `{"error":"pipeline \"docs\" not found"}`},
 		{name: "an unreadable pipeline is 500", pipeline: "docs", resolver: fakeResolver{err: internalErr},
 			wantStatus: http.StatusInternalServerError, wantBody: `{"error":"pipeline \"docs\" is misconfigured"}`},
-		{name: "stages of different query config types are 500", pipeline: "docs",
-			resolver: fakeResolver{stages: []filestatus.StageMV{
-				{Name: "crawl", ProviderType: filestatus.StatusQuerierTypeSnowflake},
-				{Name: "embed", ProviderType: "postgres"},
-			}},
-			wantStatus: http.StatusInternalServerError, wantBody: `{"error":"pipeline \"docs\" is misconfigured"}`},
 		{name: "a non-numeric page is refused", pipeline: "docs", query: "page=x",
 			wantStatus: http.StatusBadRequest, wantBody: `{"error":"invalid page parameter"}`},
 		{name: "a page size above the maximum is refused", pipeline: "docs", query: "page_size=1001",
@@ -104,16 +92,27 @@ func TestFileStatusHandler(t *testing.T) {
 		{name: "an unknown status is refused", pipeline: "docs", query: "status=bogus",
 			wantStatus: http.StatusBadRequest,
 			wantBody:   `{"error":"invalid status \"bogus\": use succeeded, failed, inaccessible, deleted or skipped"}`},
-		{name: "an unsupported provider is 500", pipeline: "docs", querierErr: internalErr,
-			wantStatus: http.StatusInternalServerError,
-			wantBody:   `{"error":"pipeline \"docs\" has an unsupported status provider"}`},
 		{name: "a failed query does not pass its cause on", pipeline: "docs", querier: &fakeQuerier{err: internalErr},
 			wantStatus: http.StatusInternalServerError,
 			wantBody:   `{"error":"unable to retrieve file processing status, please try again later"}`},
-		{name: "the status is returned for the page asked for", pipeline: "docs", query: "page=2&page_size=10",
+		{name: "the status is returned for the page asked for", pipeline: "docs", query: "page=2&page_size=1",
+			querier:    &fakeQuerier{records: []filestatus.StageRecord{{FileID: "a"}, {FileID: "b"}}},
 			wantStatus: http.StatusOK,
-			wantBody:   `{"pipeline_name":"docs","total_files":2,"failed_files":0,"source_type":"","files":[]}`,
-			wantPage:   2, wantPerPage: 10},
+			wantBody: `{"pipeline_name":"docs","total_files":2,"failed_files":0,"source_type":"","files":[` +
+				`{"file_id":"b","file_path":"","file_name":"","file_url":"",` +
+				`"stages":[{"name":"crawl","type":"","status":"succeeded","error":""}]}]}`},
+		{name: "a stage that cannot be queried is reported, not an error", pipeline: "docs",
+			resolver: fakeResolver{stages: []filestatus.StageMV{
+				{Name: "crawl", ProviderType: filestatus.StatusQuerierTypeSnowflake},
+				{Name: "embed", ProviderType: "postgres"},
+			}},
+			querier:    &fakeQuerier{records: []filestatus.StageRecord{{FileID: "a"}}},
+			wantStatus: http.StatusOK,
+			wantBody: `{"pipeline_name":"docs","total_files":1,"failed_files":0,"source_type":"","files":[` +
+				`{"file_id":"a","file_path":"","file_name":"","file_url":"","stages":[` +
+				`{"name":"crawl","type":"","status":"succeeded","error":""},` +
+				`{"name":"embed","type":"","status":"unknown","error":""}]}],` +
+				`"stage_errors":[{"stage":"embed","error":"could not be queried"}]}`},
 	}
 
 	for _, test := range tests {
@@ -123,7 +122,12 @@ func TestFileStatusHandler(t *testing.T) {
 				querier = &fakeQuerier{}
 			}
 			handler := NewFileStatusHandler(test.resolver,
-				func(filestatus.StatusQuerierType) (filestatus.StatusQuerier, error) { return querier, test.querierErr },
+				func(providerType filestatus.StatusQuerierType) (filestatus.StageQuerier, error) {
+					if providerType != filestatus.StatusQuerierTypeSnowflake {
+						return nil, errors.New("unsupported")
+					}
+					return querier, nil
+				},
 				slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 			request := httptest.NewRequest(http.MethodGet, "/api/v1/pipelines/x/files?"+test.query, nil)
@@ -137,8 +141,6 @@ func TestFileStatusHandler(t *testing.T) {
 
 			assert.Equal(t, test.wantStatus, recorder.Code)
 			assert.JSONEq(t, test.wantBody, recorder.Body.String())
-			assert.Equal(t, test.wantPage, querier.params.Page)
-			assert.Equal(t, test.wantPerPage, querier.params.PageSize)
 		})
 	}
 }

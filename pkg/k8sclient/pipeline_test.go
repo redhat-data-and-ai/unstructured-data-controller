@@ -462,99 +462,39 @@ func TestFileStatusQueryConfig(t *testing.T) {
 	}, queryConfig)
 }
 
-func TestFileStatusQueryConfig_StagesFileStatusCannotQuery(t *testing.T) {
-	// The enum allows only snowflake through the API server, so another type is set directly.
-	otherTypeStage := snowflakeStage("embeddings", operatorv1alpha1.StageTypeVectorEmbeddingsGenerator, "EMBEDDINGS")
-	otherTypeStage.QueryConfig.Type = "postgres"
-	accountAStage := snowflakeStage("converted", operatorv1alpha1.StageTypeDocumentProcessor, "CONVERTED_MV")
-	accountAStage.QueryConfig.Snowflake.Account = "ACCOUNT-A"
-	accountBStage := snowflakeStage("chunks", operatorv1alpha1.StageTypeChunksGenerator, "CHUNKS_MV")
-	accountBStage.QueryConfig.Snowflake.Account = "ACCOUNT-B"
-
-	tests := []struct {
-		name     string
-		pipeline *operatorv1alpha1.UnstructuredDataPipeline
-		wantErr  string
-	}{
-		{name: "no stages at all", pipeline: pipelineWithStages(),
-			wantErr: `pipeline "docs" has no stage with a query config`},
-		{
-			name: "no stage has a query config",
-			pipeline: pipelineWithStages(
-				operatorv1alpha1.PipelineStage{Name: "crawl", Type: operatorv1alpha1.StageTypeSourceCrawler},
-				operatorv1alpha1.PipelineStage{Name: "sync", Type: operatorv1alpha1.StageTypeDestinationSyncer},
-			),
-			wantErr: `pipeline "docs" has no stage with a query config`,
-		},
-		{
-			name: "a snowflake query config with no snowflake block",
-			pipeline: pipelineWithStages(operatorv1alpha1.PipelineStage{
-				Name:        "crawl",
-				Type:        operatorv1alpha1.StageTypeSourceCrawler,
-				QueryConfig: &operatorv1alpha1.QueryConfig{Type: operatorv1alpha1.QueryEndpointTypeSnowflake},
-			}),
-			wantErr: `pipeline "docs" stage "crawl" has no snowflake query config`,
-		},
-		{
-			name: "a query config type file status does not support",
-			pipeline: pipelineWithStages(
-				snowflakeStage("converted", operatorv1alpha1.StageTypeDocumentProcessor, "CONVERTED_MV"),
-				otherTypeStage,
-			),
-			wantErr: `pipeline "docs" stage "embeddings" has query config type "postgres", which file status does not support`,
-		},
-		{
-			name:     "stages in different Snowflake accounts",
-			pipeline: pipelineWithStages(accountAStage, accountBStage),
-			wantErr: `pipeline "docs" has stages in Snowflake accounts "ACCOUNT-A" and "ACCOUNT-B", ` +
-				"which file status cannot join",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			tt.pipeline.Name = "docs"
-
-			queryConfig, err := fileStatusQueryConfig(tt.pipeline)
-
-			require.EqualError(t, err, tt.wantErr)
-			assert.Nil(t, queryConfig)
-		})
-	}
-}
-
-// The crawler's table lists every file, so it leads even when the spec lists it
-// after another stage that records its files.
-func TestFileStatusQueryConfig_CrawlerLeads(t *testing.T) {
+// Every stage with a query config is listed in spec order, whatever its type,
+// how many of them there are, or which account it names. A stage file status
+// cannot query is still listed, so its status is reported as unknown rather
+// than left out.
+func TestFileStatusQueryConfig_ListsEveryStageWithAQueryConfig(t *testing.T) {
+	otherType := snowflakeStage("embeddings", operatorv1alpha1.StageTypeVectorEmbeddingsGenerator, "EMBEDDINGS")
+	otherType.QueryConfig.Type = "postgres" // the enum only applies through the API server
+	otherType.QueryConfig.Snowflake = nil
+	noBlock := snowflakeStage("chunks", operatorv1alpha1.StageTypeChunksGenerator, "CHUNKS")
+	noBlock.QueryConfig.Snowflake = nil
+	otherAccount := snowflakeStage("crawl-git", operatorv1alpha1.StageTypeSourceCrawler, "GIT_MV")
+	otherAccount.QueryConfig.Snowflake.Account = "ACCOUNT-B"
 	pipeline := pipelineWithStages(
 		snowflakeStage("convert", operatorv1alpha1.StageTypeDocumentProcessor, "CONVERTED_MV"),
-		snowflakeStage("crawl", operatorv1alpha1.StageTypeSourceCrawler, "CRAWLED_MV"),
-		snowflakeStage("chunks", operatorv1alpha1.StageTypeChunksGenerator, "CHUNKS_MV"),
+		snowflakeStage("crawl-s3", operatorv1alpha1.StageTypeSourceCrawler, "S3_MV"),
+		otherAccount,
+		noBlock,
+		otherType,
 	)
 
 	queryConfig, err := fileStatusQueryConfig(pipeline)
 
 	require.NoError(t, err)
-	stageNames := make([]string, 0, len(queryConfig.Stages))
-	for _, stage := range queryConfig.Stages {
-		stageNames = append(stageNames, stage.Name)
-	}
-	assert.Equal(t, []string{"crawl", "convert", "chunks"}, stageNames)
-}
-
-// A second crawler's files would be joined to the first crawler's and never listed.
-func TestFileStatusQueryConfig_MoreThanOneCrawler(t *testing.T) {
-	pipeline := pipelineWithStages(
-		snowflakeStage("crawl-s3", operatorv1alpha1.StageTypeSourceCrawler, "S3_MV"),
-		snowflakeStage("crawl-git", operatorv1alpha1.StageTypeSourceCrawler, "GIT_MV"),
-	)
-	pipeline.Name = "two"
-
-	queryConfig, err := fileStatusQueryConfig(pipeline)
-
-	require.EqualError(t, err, `pipeline "two" has more than one SourceCrawler stage with a query config, `+
-		"which file status does not support")
-	assert.Nil(t, queryConfig)
+	assert.Equal(t, []filestatus.StageMV{
+		{Name: "convert", Type: "DocumentProcessor", ProviderType: filestatus.StatusQuerierTypeSnowflake,
+			Database: "docs-db", Schema: "public", Table: "CONVERTED_MV"},
+		{Name: "crawl-s3", Type: "SourceCrawler", ProviderType: filestatus.StatusQuerierTypeSnowflake,
+			Database: "docs-db", Schema: "public", Table: "S3_MV"},
+		{Name: "crawl-git", Type: "SourceCrawler", ProviderType: filestatus.StatusQuerierTypeSnowflake,
+			Database: "docs-db", Schema: "public", Table: "GIT_MV"},
+		{Name: "chunks", Type: "ChunksGenerator", ProviderType: filestatus.StatusQuerierTypeSnowflake},
+		{Name: "embeddings", Type: "VectorEmbeddingsGenerator", ProviderType: "postgres"},
+	}, queryConfig.Stages)
 }
 
 // A missing pipeline is reported with the sentinel, so callers can answer 404

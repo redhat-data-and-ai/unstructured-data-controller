@@ -18,10 +18,7 @@ package filestatus
 
 import (
 	"context"
-	"errors"
 	"fmt"
-
-	"github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 )
 
 // CheckStatusFilter returns an error unless status is empty or a value the
@@ -63,33 +60,10 @@ type StageMV struct {
 	Table        string
 }
 
-// IsSourceCrawler reports whether the stage is a SourceCrawler, the only stage
-// whose table carries each item's path, name, URL, source type, status and kind.
-func (stage StageMV) IsSourceCrawler() bool {
-	return stage.Type == string(v1alpha1.StageTypeSourceCrawler)
-}
-
 type QueryConfig struct {
-	// Stages are the stages that record file status, in pipeline order. The
-	// files listed are the first stage's; the others are joined to it.
+	// Stages are the stages that record file status, in pipeline order. Each is
+	// queried on its own, by the querier its ProviderType selects.
 	Stages []StageMV
-}
-
-// ProviderType returns the provider every stage is queried with. Errors when
-// there are no stages, or when stages use different providers, since one
-// querier joins them all.
-func (config QueryConfig) ProviderType() (StatusQuerierType, error) {
-	if len(config.Stages) == 0 {
-		return "", errors.New("no stage records file status")
-	}
-	first := config.Stages[0]
-	for _, stage := range config.Stages[1:] {
-		if stage.ProviderType != first.ProviderType {
-			return "", fmt.Errorf("stages %q and %q use query config types %q and %q, which file status cannot combine",
-				first.Name, stage.Name, first.ProviderType, stage.ProviderType)
-		}
-	}
-	return first.ProviderType, nil
 }
 
 // StageState is how far a file got in one stage.
@@ -101,11 +75,12 @@ const (
 	// StageNotReached means the stage has no record of the file, because the
 	// file has not got that far or never will.
 	StageNotReached StageState = "not_reached"
-	// StageNotApplicable is a later stage for a folder or shortcut, which
-	// only the source stage records.
-	StageNotApplicable StageState = "not_applicable"
-	// StageInaccessible, StageDeleted and StageSkipped come from a source
-	// record's own status. Only inaccessible counts as failed.
+	// StageUnknown is a stage that could not be queried, so whether it has the
+	// file is not known.
+	StageUnknown StageState = "unknown"
+	// StageInaccessible, StageDeleted and StageSkipped come from a record whose
+	// error starts with that status, as the Drive crawler writes them. Only
+	// inaccessible counts as failed.
 	StageInaccessible StageState = "inaccessible"
 	StageDeleted      StageState = "deleted"
 	StageSkipped      StageState = "skipped"
@@ -119,13 +94,19 @@ type StageStatus struct {
 }
 
 type FileStatus struct {
-	FileID   string `json:"file_id"`
-	FilePath string `json:"file_path"`
-	FileName string `json:"file_name"`
-	FileURL  string `json:"file_url"`
-	// Kind is file, folder or shortcut.
-	Kind   string        `json:"kind"`
-	Stages []StageStatus `json:"stages"`
+	FileID   string        `json:"file_id"`
+	FilePath string        `json:"file_path"`
+	FileName string        `json:"file_name"`
+	FileURL  string        `json:"file_url"`
+	Stages   []StageStatus `json:"stages"`
+}
+
+// StageError names a stage that could not be queried.
+type StageError struct {
+	Stage string `json:"stage"`
+	Error string `json:"error"`
+	// Cause is the underlying error, for the server log only.
+	Cause error `json:"-"`
 }
 
 type FileStatusResult struct {
@@ -134,6 +115,10 @@ type FileStatusResult struct {
 	FailedFiles  int          `json:"failed_files"`
 	SourceType   string       `json:"source_type"`
 	Files        []FileStatus `json:"files"`
+	// StageErrors lists the stages that could not be queried. When it is set,
+	// the status is incomplete: those stages are unknown for every file, and
+	// files only they recorded are missing.
+	StageErrors []StageError `json:"stage_errors,omitempty"`
 }
 
 type FileStatusParams struct {
@@ -144,6 +129,25 @@ type FileStatusParams struct {
 	PageSize int
 }
 
-type StatusQuerier interface {
-	GetFileProcessingStatus(ctx context.Context, qc QueryConfig, params FileStatusParams) (*FileStatusResult, error)
+// StageRecord is one file as a single stage recorded it.
+type StageRecord struct {
+	FileID     string
+	FilePath   string
+	FileName   string
+	FileURL    string
+	SourceType string
+	// Error is empty when the stage processed the file without error.
+	Error string
+}
+
+// RecordFilter narrows the records a stage returns.
+type RecordFilter struct {
+	FileID string
+	// FileName matches a case-insensitive substring of the file name.
+	FileName string
+}
+
+// StageQuerier reads one stage's records, one per file.
+type StageQuerier interface {
+	StageRecords(ctx context.Context, stage StageMV, filter RecordFilter) ([]StageRecord, error)
 }
