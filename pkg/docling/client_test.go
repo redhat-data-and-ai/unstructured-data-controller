@@ -290,3 +290,18 @@ func TestDoclingConfigOmitsVLMEngineWhenUnset(t *testing.T) {
 	// still report success.
 	assert.NotContains(t, string(payload), "vlm_pipeline_model_api")
 }
+
+// A partial conversion lists its errors as objects. Decoding them as strings
+// failed the whole result, so the converted document was never stored.
+func TestDoclingResponseDecodesErrorObjects(t *testing.T) {
+	body := `{"document":{"filename":"a.pdf","md_content":"# a"},"status":"partial_success",` +
+		`"errors":[{"component_type":"pipeline","module_name":"StandardPdfPipeline","error_message":"page 3 failed"}]}`
+
+	var resp DoclingResponse
+	require.NoError(t, json.Unmarshal([]byte(body), &resp))
+
+	assert.Equal(t, "# a", resp.Document.MDContent)
+	assert.Equal(t, []DoclingError{{
+		ComponentType: "pipeline", ModuleName: "StandardPdfPipeline", ErrorMessage: "page 3 failed",
+	}}, resp.Errors)
+}

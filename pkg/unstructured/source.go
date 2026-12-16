@@ -77,8 +77,11 @@ func (s *S3BucketSource) SyncFilesToFilestore(ctx context.Context, fs *filestore
 			continue
 		}
 		file := RawFileMetadata{
-			FilePath: s.filestorePath(*object.Key),
-			UID:      *object.ETag,
+			FilePath:   s.filestorePath(*object.Key),
+			UID:        *object.ETag,
+			FileName:   path.Base(*object.Key),
+			FileURL:    s.objectURL(ctx, *object.Key),
+			SourceType: "s3",
 		}
 		logger.Info("storing file", "file", file.FilePath)
 		sourceFileMap[file.FilePath] = true
@@ -154,6 +157,7 @@ func (s *S3BucketSource) storeFile(ctx context.Context, fs *filestore.FileStore,
 		return false, err
 	}
 
+	contentChanged := true
 	if fileExists && metadataExists {
 		logger.Info("file and metadata file exist in filestore, checking if they are the same", "file",
 			filePath, "metadataFile", metadataPath)
@@ -173,32 +177,33 @@ func (s *S3BucketSource) storeFile(ctx context.Context, fs *filestore.FileStore,
 			return false, err
 		}
 
-		if existingFile.UID == file.UID {
+		if existingFile == *file {
 			// the file and the metadata file are the same, so we can skip storing it
 			logger.Info("file and metadata file are the same, skipping ...", "file", filePath)
 			return false, nil
 		}
+		// Unchanged content with older metadata only needs its sidecar rewritten.
+		contentChanged = existingFile.UID != file.UID
 	}
 
-	// we are here because the file or the metadata file does not exist
-	// so we can safely store the file and the corresponding metadata file
+	if contentChanged {
+		// fetch from S3 using the original key
+		s3Key := s.s3Key(filePath)
+		objectOutput, err := awsclienthandler.GetObject(ctx, s.S3Client, s.Bucket, s3Key)
+		if err != nil {
+			logger.Error(err, "failed to get object from S3", "file", filePath)
+			return false, err
+		}
 
-	// store the file first — fetch from S3 using the original key
-	s3Key := s.s3Key(filePath)
-	objectOutput, err := awsclienthandler.GetObject(ctx, s.S3Client, s.Bucket, s3Key)
-	if err != nil {
-		logger.Error(err, "failed to get object from S3", "file", filePath)
-		return false, err
-	}
-
-	data, err := io.ReadAll(objectOutput.Body)
-	if err != nil {
-		logger.Error(err, "failed to read object from S3", "file", filePath)
-		return false, err
-	}
-	if err = fs.Store(ctx, filePath, data); err != nil {
-		logger.Error(err, "failed to store file in filestore", "file", filePath)
-		return false, err
+		data, err := io.ReadAll(objectOutput.Body)
+		if err != nil {
+			logger.Error(err, "failed to read object from S3", "file", filePath)
+			return false, err
+		}
+		if err = fs.Store(ctx, filePath, data); err != nil {
+			logger.Error(err, "failed to store file in filestore", "file", filePath)
+			return false, err
+		}
 	}
 
 	metadataData, err := json.Marshal(file)
@@ -213,6 +218,27 @@ func (s *S3BucketSource) storeFile(ctx context.Context, fs *filestore.FileStore,
 
 	logger.Info("successfully stored file and metadata file in filestore", "file", filePath, "metadataFile", metadataPath)
 	return true, nil
+}
+
+// objectURL links to an object the way the S3 client addresses it, using the
+// SDK's own endpoint rules. Empty when no endpoint can be resolved.
+func (s *S3BucketSource) objectURL(ctx context.Context, key string) string {
+	options := s.S3Client.Options()
+	params := s3.EndpointParameters{
+		Bucket:         &s.Bucket,
+		Endpoint:       options.BaseEndpoint,
+		ForcePathStyle: &options.UsePathStyle,
+	}
+	// Left unset when empty, which would otherwise resolve to "s3..amazonaws.com".
+	if options.Region != "" {
+		params.Region = &options.Region
+	}
+	endpoint, err := options.EndpointResolverV2.ResolveEndpoint(ctx, params)
+	if err != nil {
+		return ""
+	}
+	// Not url.JoinPath, which would clean a key holding "//" or "..".
+	return strings.TrimSuffix(endpoint.URI.String(), "/") + "/" + escapePath(key)
 }
 
 func (s *S3BucketSource) outputPrefix() string {
@@ -503,7 +529,7 @@ func (g *GDriveSource) syncItem(
 	record := newDriveItemRecord(item)
 	if previous != nil {
 		// Content stored earlier stays referenced unless replaced below.
-		record.RawFileMetadata = previous.RawFileMetadata
+		record.FilePath, record.UID = previous.FilePath, previous.UID
 		// A root Drive refuses comes back without its name.
 		if record.FileName == "" {
 			record.FileName = previous.FileName
@@ -609,7 +635,7 @@ func (g *GDriveSource) syncContent(
 		}
 		// Keeping the old uid makes the next crawl try again.
 		if !contentExists {
-			record.RawFileMetadata = RawFileMetadata{}
+			record.FilePath, record.UID = "", ""
 		}
 		return nil, nil
 	}
@@ -618,7 +644,7 @@ func (g *GDriveSource) syncContent(
 		return nil, fmt.Errorf("storing file %s: %w", item.FileID, err)
 	}
 	logger.Info("stored gdrive file")
-	record.RawFileMetadata = RawFileMetadata{FilePath: contentPath, UID: uid}
+	record.FilePath, record.UID = contentPath, uid
 	return &record.RawFileMetadata, nil
 }
 

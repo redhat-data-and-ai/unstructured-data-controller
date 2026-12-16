@@ -148,3 +148,97 @@ func TestSettleFinishedLostJob(t *testing.T) {
 	assert.Equal(t, int64(5), documentProcessorCR.Status.FilesProcessed,
 		"the stored conversion must be counted, or downstream stages are never woken for it")
 }
+
+// A partial result with errors is retried like a failure, and its summary,
+// shown to pipeline readers, never carries docling's own messages.
+func TestPartialConversionError(t *testing.T) {
+	rateLimited := docling.DoclingError{ModuleName: "VlmPipeline",
+		ErrorMessage: "VLM inference failed: HTTP 429 at http://vlm.example.com:8000"}
+	tests := []struct {
+		name     string
+		response docling.DoclingResponse
+		want     string
+	}{
+		{"a full success", docling.DoclingResponse{Status: docling.TaskStatusSuccess}, ""},
+		{"a partial success with no errors",
+			docling.DoclingResponse{Status: docling.TaskStatusPartialSuccess}, ""},
+		{"a partial success with errors names each module once", docling.DoclingResponse{
+			Status: docling.TaskStatusPartialSuccess, Errors: []docling.DoclingError{rateLimited, rateLimited}},
+			"partial conversion: docling reported 2 error(s) in VlmPipeline"},
+		{"errors with no module are still counted", docling.DoclingResponse{
+			Status: docling.TaskStatusPartialSuccess, Errors: []docling.DoclingError{{ErrorMessage: "x"}}},
+			"partial conversion: docling reported 1 error(s)"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, partialConversionError(&test.response))
+		})
+	}
+}
+
+// A retried attempt keeps its count and is resubmitted, not polled again.
+func TestMarkForResubmission(t *testing.T) {
+	job := operatorv1alpha1.Job{FilePath: "a.pdf", TaskID: "task-1",
+		Status: string(docling.TaskStatusPartialSuccess), Attempts: 1}
+	documentProcessorCR := &operatorv1alpha1.DocumentProcessor{}
+	documentProcessorCR.Status.Jobs = []operatorv1alpha1.Job{job}
+
+	markForResubmission(documentProcessorCR, job)
+
+	retried := documentProcessorCR.GetJobByFilePath("a.pdf")
+	require.NotNil(t, retried)
+	assert.Empty(t, retried.TaskID)
+	assert.Equal(t, 1, retried.Attempts)
+	action, err := existingJobDecision(retried, &unstructured.ConvertedFileMetadata{RawFilePath: "a.pdf"})
+	require.NoError(t, err)
+	assert.Equal(t, jobResubmit, action)
+}
+
+// A job whose record could not be stored at the attempt limit is never polled
+// again, and the next pass gives up on it, which retries the record.
+func TestMarkForResubmissionAtTheLimitGivesUp(t *testing.T) {
+	job := operatorv1alpha1.Job{FilePath: "a.pdf", TaskID: "task-1",
+		Status: string(docling.TaskStatusFailure), Attempts: maxDoclingConversionAttempts}
+	documentProcessorCR := &operatorv1alpha1.DocumentProcessor{}
+	documentProcessorCR.Status.Jobs = []operatorv1alpha1.Job{job}
+
+	markForResubmission(documentProcessorCR, job)
+
+	retried := documentProcessorCR.GetJobByFilePath("a.pdf")
+	require.NotNil(t, retried)
+	assert.Empty(t, retried.TaskID)
+	action, err := existingJobDecision(retried, &unstructured.ConvertedFileMetadata{RawFilePath: "a.pdf"})
+	require.NoError(t, err)
+	assert.Equal(t, jobGiveUp, action)
+}
+
+// A file is counted the first time it is given up on, even when an attempt whose
+// status patch failed already stored its record, and not again after.
+func TestGiveUpOnConversion(t *testing.T) {
+	tests := []struct {
+		name           string
+		alreadyFailing bool
+		written        bool
+		wantCount      int64
+	}{
+		{"first give-up with a freshly written record", false, true, 1},
+		{"first give-up after a failed patch, record already stored", false, false, 1},
+		{"given up on before, record unchanged", true, false, 0},
+		{"given up on before, record rewritten", true, true, 1},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			documentProcessorCR := &operatorv1alpha1.DocumentProcessor{}
+			documentProcessorCR.Status.Jobs = []operatorv1alpha1.Job{{FilePath: "a.pdf"}}
+			if test.alreadyFailing {
+				documentProcessorCR.AddPermanentlyFailingFile("a.pdf")
+			}
+
+			giveUpOnConversion(documentProcessorCR, "a.pdf", test.written)
+
+			assert.Equal(t, test.wantCount, documentProcessorCR.Status.FilesProcessed)
+			assert.True(t, documentProcessorCR.IsFilePermanentlyFailing("a.pdf"))
+			assert.Nil(t, documentProcessorCR.GetJobByFilePath("a.pdf"))
+		})
+	}
+}

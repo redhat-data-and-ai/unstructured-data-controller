@@ -108,6 +108,22 @@ func TestGetConvertedFileMapsOnlyAPoll404ToTaskNotFound(t *testing.T) {
 	}
 }
 
+func TestGetConvertedFileReportsAPolledFailureAsAStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeStatus(t, w, TaskStatusFailure)
+	}))
+	defer server.Close()
+
+	client := NewClientFromURL(&ClientConfig{URL: server.URL, MaxConcurrentRequests: 1, RetryPolicy: &noRetry})
+	require.True(t, client.ClientConfig.sem.TryAcquire(1), "taking the slot the submit would hold")
+
+	status, resp, err := client.GetConvertedFile(context.Background(), "task-1")
+	require.NoError(t, err)
+	assert.Equal(t, TaskStatusFailure, status)
+	assert.Nil(t, resp)
+	requireSlotFree(t, client)
+}
+
 func TestTaskSubmitIsNotRetried(t *testing.T) {
 	tests := []struct {
 		name   string

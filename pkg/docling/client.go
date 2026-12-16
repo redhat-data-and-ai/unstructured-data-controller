@@ -210,7 +210,14 @@ type DoclingResponse struct {
 	Document       DoclingResponseDocument `json:"document"`
 	Status         TaskStatus              `json:"status"`
 	ProcessingTime float64                 `json:"processing_time"`
-	Errors         []string                `json:"errors"`
+	Errors         []DoclingError          `json:"errors"`
+}
+
+// DoclingError is one entry of a conversion's errors list.
+type DoclingError struct {
+	ComponentType string `json:"component_type"`
+	ModuleName    string `json:"module_name"`
+	ErrorMessage  string `json:"error_message"`
 }
 
 type DoclingResponseDocument struct {
@@ -487,10 +494,10 @@ func (c *Client) GetConvertedFile(ctx context.Context, taskID string) (TaskStatu
 		return "", nil, fmt.Errorf("invalid task status received for task id: %s", taskID)
 	}
 
+	// Returned as a status, not an error, so the caller counts it as a failed attempt.
 	if taskStatus.TaskStatus == TaskStatusFailure {
-		// task failed, release the semaphore
 		c.safeRelease()
-		return "", nil, fmt.Errorf("task failed: task id: %s", taskID)
+		return TaskStatusFailure, nil, nil
 	}
 
 	// if it is started or pending, we will return it as it is

@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/filestatus"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive/google"
 )
 
@@ -404,4 +405,113 @@ func TestGetPipelineDriveSearchConfigUsesAControllerLevelAccount(t *testing.T) {
 			}
 		})
 	}
+}
+
+// snowflakeStage builds a stage that records its files in the named table.
+func snowflakeStage(name string, stageType operatorv1alpha1.StageType, table string) operatorv1alpha1.PipelineStage {
+	return operatorv1alpha1.PipelineStage{
+		Name: name,
+		Type: stageType,
+		QueryConfig: &operatorv1alpha1.QueryConfig{
+			Type: operatorv1alpha1.QueryEndpointTypeSnowflake,
+			Snowflake: &operatorv1alpha1.SnowflakeQueryConfig{
+				Database: "docs-db",
+				Schema:   "public",
+				Table:    table,
+			},
+		},
+	}
+}
+
+// Like a pipeline whose crawler has no query config: every stage that has one
+// is kept in pipeline order with its own type, database and schema. Accounts
+// match case-insensitively, and a stage with no account joins any.
+func TestFileStatusQueryConfig(t *testing.T) {
+	convertedStage := snowflakeStage("converted", operatorv1alpha1.StageTypeDocumentProcessor, "CONVERTED_MV")
+	convertedStage.QueryConfig.Snowflake.Account = "GDADCLC-TEST"
+	chunksStage := snowflakeStage("chunks", operatorv1alpha1.StageTypeChunksGenerator, "CHUNKS_MV")
+	chunksStage.QueryConfig.Snowflake.Account = "gdadclc-test"
+	chunksStage.QueryConfig.Snowflake.Database = "chunks-db"
+	chunksStage.QueryConfig.Snowflake.Schema = "staging"
+	pipeline := pipelineWithStages(
+		operatorv1alpha1.PipelineStage{Name: "crawl", Type: operatorv1alpha1.StageTypeSourceCrawler},
+		convertedStage,
+		chunksStage,
+		snowflakeStage("embeddings", operatorv1alpha1.StageTypeVectorEmbeddingsGenerator, "EMBEDDINGS_MV"),
+		operatorv1alpha1.PipelineStage{Name: "sync", Type: operatorv1alpha1.StageTypeDestinationSyncer},
+	)
+
+	queryConfig, err := fileStatusQueryConfig(pipeline)
+
+	require.NoError(t, err)
+	assert.Equal(t, &filestatus.QueryConfig{
+		Stages: []filestatus.StageMV{
+			{
+				Name: "converted", Type: "DocumentProcessor", ProviderType: filestatus.StatusQuerierTypeSnowflake,
+				Database: "docs-db", Schema: "public", Table: "CONVERTED_MV",
+			},
+			{
+				Name: "chunks", Type: "ChunksGenerator", ProviderType: filestatus.StatusQuerierTypeSnowflake,
+				Database: "chunks-db", Schema: "staging", Table: "CHUNKS_MV",
+			},
+			{
+				Name: "embeddings", Type: "VectorEmbeddingsGenerator", ProviderType: filestatus.StatusQuerierTypeSnowflake,
+				Database: "docs-db", Schema: "public", Table: "EMBEDDINGS_MV",
+			},
+		},
+	}, queryConfig)
+}
+
+// Every stage with a query config is listed in spec order, whatever its type,
+// how many of them there are, or which account it names. A stage file status
+// cannot query is still listed, so its status is reported as unknown rather
+// than left out.
+func TestFileStatusQueryConfig_ListsEveryStageWithAQueryConfig(t *testing.T) {
+	otherType := snowflakeStage("embeddings", operatorv1alpha1.StageTypeVectorEmbeddingsGenerator, "EMBEDDINGS")
+	otherType.QueryConfig.Type = "postgres" // the enum only applies through the API server
+	otherType.QueryConfig.Snowflake = nil
+	noBlock := snowflakeStage("chunks", operatorv1alpha1.StageTypeChunksGenerator, "CHUNKS")
+	noBlock.QueryConfig.Snowflake = nil
+	otherAccount := snowflakeStage("crawl-git", operatorv1alpha1.StageTypeSourceCrawler, "GIT_MV")
+	otherAccount.QueryConfig.Snowflake.Account = "ACCOUNT-B"
+	pipeline := pipelineWithStages(
+		snowflakeStage("convert", operatorv1alpha1.StageTypeDocumentProcessor, "CONVERTED_MV"),
+		snowflakeStage("crawl-s3", operatorv1alpha1.StageTypeSourceCrawler, "S3_MV"),
+		otherAccount,
+		noBlock,
+		otherType,
+	)
+
+	queryConfig, err := fileStatusQueryConfig(pipeline)
+
+	require.NoError(t, err)
+	assert.Equal(t, []filestatus.StageMV{
+		{Name: "convert", Type: "DocumentProcessor", ProviderType: filestatus.StatusQuerierTypeSnowflake,
+			Database: "docs-db", Schema: "public", Table: "CONVERTED_MV"},
+		{Name: "crawl-s3", Type: "SourceCrawler", ProviderType: filestatus.StatusQuerierTypeSnowflake,
+			Database: "docs-db", Schema: "public", Table: "S3_MV"},
+		{Name: "crawl-git", Type: "SourceCrawler", ProviderType: filestatus.StatusQuerierTypeSnowflake,
+			Database: "docs-db", Schema: "public", Table: "GIT_MV"},
+		{Name: "chunks", Type: "ChunksGenerator", ProviderType: filestatus.StatusQuerierTypeSnowflake},
+		{Name: "embeddings", Type: "VectorEmbeddingsGenerator", ProviderType: "postgres"},
+	}, queryConfig.Stages)
+}
+
+// A missing pipeline is reported with the sentinel, so callers can answer 404
+// rather than treat it as a broken one.
+func TestGetFileStatusQueryConfig(t *testing.T) {
+	const namespace = "pipelines"
+	t.Setenv("UNSTRUCTURED_DATA_CONTROLLER_NAMESPACE", namespace)
+	pipeline := pipelineWithStages(snowflakeStage("crawl", operatorv1alpha1.StageTypeSourceCrawler, "CRAWLED_FILES"))
+	pipeline.Name = "docs"
+	pipeline.Namespace = namespace
+	k8sClient := &Client{client: objectReader{pipeline: pipeline}}
+
+	cfg, err := k8sClient.GetFileStatusQueryConfig(context.Background(), "docs")
+	require.NoError(t, err)
+	assert.Equal(t, "CRAWLED_FILES", cfg.Stages[0].Table)
+
+	cfg, err = k8sClient.GetFileStatusQueryConfig(context.Background(), "missing")
+	require.ErrorIs(t, err, ErrPipelineNotFound)
+	assert.Nil(t, cfg)
 }

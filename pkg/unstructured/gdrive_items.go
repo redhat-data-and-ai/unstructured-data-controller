@@ -73,12 +73,6 @@ var denyAllPermissions = []byte("[]")
 // content, get one of their own.
 type DriveItemRecord struct {
 	RawFileMetadata
-	FileName   string `json:"fileName,omitempty"`
-	FileURL    string `json:"fileURL,omitempty"`
-	SourceType string `json:"sourceType,omitempty"`
-	// Error is empty for a successful item and otherwise starts with the
-	// status, e.g. "inaccessible: ...", so it can be filtered on.
-	Error            string `json:"error,omitempty"`
 	Kind             string `json:"kind,omitempty"`
 	Status           string `json:"status,omitempty"`
 	MimeType         string `json:"mimeType,omitempty"`
@@ -97,9 +91,11 @@ type DriveItemRecord struct {
 // newDriveItemRecord builds the record for an item seen in this crawl.
 func newDriveItemRecord(item gdrive.CrawlRecord) DriveItemRecord {
 	record := DriveItemRecord{
-		FileName:         item.FileName,
-		FileURL:          fmt.Sprintf(driveFileURLFormat, item.FileID),
-		SourceType:       string(v1alpha1.TypeGoogleDrive),
+		RawFileMetadata: RawFileMetadata{
+			FileName:   item.FileName,
+			FileURL:    fmt.Sprintf(driveFileURLFormat, item.FileID),
+			SourceType: string(v1alpha1.TypeGoogleDrive),
+		},
 		Kind:             item.Kind,
 		MimeType:         item.MimeType,
 		ModifiedTime:     item.UpdatedAt,

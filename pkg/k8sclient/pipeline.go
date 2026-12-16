@@ -24,6 +24,7 @@ import (
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/awsclienthandler"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/filestatus"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/gdrive/google"
 	corev1 "k8s.io/api/core/v1"
@@ -362,4 +363,55 @@ func s3Destination(pipeline *operatorv1alpha1.UnstructuredDataPipeline) *operato
 		return &stage.DestinationSyncerConfig.S3DestinationConfig
 	}
 	return nil
+}
+
+func (c *Client) GetFileStatusQueryConfig(
+	ctx context.Context, name string,
+) (*filestatus.QueryConfig, error) {
+	pipeline := &operatorv1alpha1.UnstructuredDataPipeline{}
+	err := c.client.Get(ctx, client.ObjectKey{
+		Namespace: pipelineNamespace(),
+		Name:      name,
+	}, pipeline)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: %q", ErrPipelineNotFound, name)
+		}
+		return nil, fmt.Errorf("failed to get pipeline %q: %w", name, err)
+	}
+	return fileStatusQueryConfig(pipeline)
+}
+
+// fileStatusQueryConfig lists the pipeline's stages that have a query config,
+// in pipeline order, each located by its own config. Stages without one record
+// nothing to query and are skipped; errors only when no stage has one. A stage
+// of a type file status cannot query is still listed, so its status can be
+// reported as unknown rather than silently left out.
+func fileStatusQueryConfig(pipeline *operatorv1alpha1.UnstructuredDataPipeline) (*filestatus.QueryConfig, error) {
+	queryConfig := &filestatus.QueryConfig{}
+	for _, stage := range pipeline.Spec.Stages {
+		if stage.QueryConfig != nil {
+			queryConfig.Stages = append(queryConfig.Stages, fileStatusStage(stage))
+		}
+	}
+	if len(queryConfig.Stages) == 0 {
+		return nil, fmt.Errorf("pipeline %q has no stage with a query config", pipeline.Name)
+	}
+	return queryConfig, nil
+}
+
+// fileStatusStage locates a stage's records by its own query config, which
+// need not share a type, database or schema with any other stage's.
+func fileStatusStage(stage operatorv1alpha1.PipelineStage) filestatus.StageMV {
+	statusStage := filestatus.StageMV{
+		Name:         stage.Name,
+		Type:         string(stage.Type),
+		ProviderType: filestatus.StatusQuerierType(stage.QueryConfig.Type),
+	}
+	if snowflakeQuery := stage.QueryConfig.Snowflake; snowflakeQuery != nil {
+		statusStage.Database = snowflakeQuery.Database
+		statusStage.Schema = snowflakeQuery.Schema
+		statusStage.Table = snowflakeQuery.Table
+	}
+	return statusStage
 }
