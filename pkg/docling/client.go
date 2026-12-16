@@ -25,7 +25,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"sync"
 	"time"
 
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/httpclient"
@@ -43,6 +42,7 @@ const (
 	TaskStatusSkipped        TaskStatus = "skipped"         // this is only returned by /v1/result endpoint
 
 	SemaphoreAcquireError = "failed to acquire docling semaphore"
+	SemaphorePanicError   = "semaphore: released more than held"
 )
 
 // ErrTaskNotFound reports that docling has no record of a task ID, typically
@@ -204,7 +204,6 @@ type Client struct {
 	retryHTTPClient *http.Client  // reused across requests for connection pooling
 	pollHTTPClient  *http.Client  // short retry budget, for status polls
 	plainHTTPClient *http.Client  // no retry, for non-idempotent requests like task creation
-	acquiredTasks   sync.Map
 }
 
 type DoclingResponse struct {
@@ -283,12 +282,13 @@ func NewClientFromURL(clientConfig *ClientConfig) *Client {
 	}
 }
 
-// releaseTask releases the semaphore slot for a taskID, but only if this
-// process actually acquired it. Stale jobs from before a restart are skipped.
-func (c *Client) releaseTask(taskID string) {
-	if _, loaded := c.acquiredTasks.LoadAndDelete(taskID); loaded {
-		c.ClientConfig.sem.Release(1)
-	}
+// safeRelease releases a semaphore slot without panicking if the semaphore
+// has no outstanding acquisitions (e.g. after a controller restart with stale jobs).
+func (c *Client) safeRelease() {
+	defer func() {
+		_ = recover()
+	}()
+	c.ClientConfig.sem.Release(1)
 }
 
 func (c *Client) convertSourceAsyncEndpoint() (string, error) {
@@ -441,10 +441,6 @@ func (c *Client) ConvertFile(
 		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
-	if asyncResponse.TaskID == "" {
-		return nil, errors.New("docling accepted the conversion request but returned no task id")
-	}
-	c.acquiredTasks.Store(asyncResponse.TaskID, true)
 	success = true
 	return &asyncResponse, nil
 }
@@ -485,33 +481,34 @@ func (c *Client) getTaskStatus(ctx context.Context, taskID string) (bool, *TaskS
 func (c *Client) GetConvertedFile(ctx context.Context, taskID string) (TaskStatus, *DoclingResponse, error) {
 	logger := log.FromContext(ctx)
 
+	// get the task status
 	isValidStatus, taskStatus, err := c.getTaskStatus(ctx, taskID)
 	if err != nil {
-		// A failed poll is no evidence the task ended; only a task docling no longer knows has.
-		if errors.Is(err, ErrTaskNotFound) {
-			c.releaseTask(taskID)
-		}
+		c.safeRelease()
 		return "", nil, fmt.Errorf("failed to get task status: %w", err)
 	}
 
 	if !isValidStatus {
-		c.releaseTask(taskID)
+		// for some reason invalid task status received, we will return the error and release the semaphore
+		c.safeRelease()
 		return "", nil, fmt.Errorf("invalid task status received for task id: %s", taskID)
 	}
 
 	// Returned as a status, not an error, so the caller counts it as a failed attempt.
 	if taskStatus.TaskStatus == TaskStatusFailure {
-		c.releaseTask(taskID)
+		c.safeRelease()
 		return TaskStatusFailure, nil, nil
 	}
 
+	// if it is started or pending, we will return it as it is
 	if taskStatus.TaskStatus == TaskStatusStarted || taskStatus.TaskStatus == TaskStatusPending {
 		return taskStatus.TaskStatus, nil, nil
 	}
 
+	// let's fetch the result from the task now
 	taskResultURL, err := c.getTaskResultEndpoint(taskID)
 	if err != nil {
-		c.releaseTask(taskID)
+		c.safeRelease()
 		return "", nil, fmt.Errorf("failed to get task result endpoint: %w", err)
 	}
 
@@ -519,27 +516,31 @@ func (c *Client) GetConvertedFile(ctx context.Context, taskID string) (TaskStatu
 	var doclingResponse DoclingResponse
 	bodyResponse, err := c.doDoclingRequest(ctx, c.retryHTTPClient, http.MethodGet, taskResultURL, nil)
 	if err != nil {
-		c.releaseTask(taskID)
+		c.safeRelease()
 		return "", nil, fmt.Errorf("failed to get response body: %w", err)
 	}
 	defer func() { _ = bodyResponse.Close() }()
 
 	if err := json.NewDecoder(bodyResponse).Decode(&doclingResponse); err != nil {
-		c.releaseTask(taskID)
+		c.safeRelease()
 		return "", nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
+	// now let's free up the semaphore based on task status
 	switch doclingResponse.Status {
 	case TaskStatusPending, TaskStatusStarted:
+		// this is not likely to happen because we have already handled these above, but just in case
 		logger.Info("task is still pending or started, will try again later", "task id", taskID)
 	case TaskStatusFailure, TaskStatusSkipped:
+		// free up the semaphore because the processing in docling is completed
 		logger.Error(fmt.Errorf("task failed: task id: %s", taskID), "task failed")
-		c.releaseTask(taskID)
+		c.safeRelease()
 	case TaskStatusPartialSuccess, TaskStatusSuccess:
+		// free up the semaphore because the processing in docling is completed
 		logger.Info("task completed successfully", "task id", taskID)
-		c.releaseTask(taskID)
+		c.safeRelease()
 	default:
-		c.releaseTask(taskID)
+		c.safeRelease()
 		return "", nil, fmt.Errorf("invalid task status received for task id: %s", taskID)
 	}
 

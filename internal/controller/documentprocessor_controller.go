@@ -285,8 +285,30 @@ func storePageImages(ctx context.Context,
 	return stored, nil
 }
 
-func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job operatorv1alpha1.Job, documentProcessorCR *operatorv1alpha1.DocumentProcessor, inputPath, outputPath string, fs *filestore.FileStore) error {
+func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job operatorv1alpha1.Job, documentProcessorCR *operatorv1alpha1.DocumentProcessor, inputPath, outputPath string, fs *filestore.FileStore) (err error) {
 	logger := log.FromContext(ctx)
+	// recover from panic semaphore panic
+	defer func() {
+		if panicErr := recover(); panicErr != nil {
+			logger.Info("recovered from panic in processJob, likely stale job from previous session", "panic", panicErr, "taskID", job.TaskID, "filePath", job.FilePath)
+			if panicMessage, ok := panicErr.(string); ok && strings.Contains(panicMessage, docling.SemaphorePanicError) {
+				logger.Info("semaphore panic detected, removing stale job", "taskID", job.TaskID)
+				if updateErr := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+					documentProcessorCR.DeleteJobByFilePath(job.FilePath)
+				}); updateErr != nil {
+					logger.Error(updateErr, "failed to delete stale job after panic", "filePath", job.FilePath)
+					err = updateErr
+					return
+				}
+
+				logger.Info("successfully removed stale job after semaphore panic", "filePath", job.FilePath)
+				err = fmt.Errorf("reconcileJob() function exited with panic: %v", panicErr)
+				return
+			}
+			// we don't want to recover from other types of panic
+			panic(panicErr)
+		}
+	}()
 
 	doclingTaskStatus, doclingResponse, err := doclingClient.GetConvertedFile(ctx, job.TaskID)
 	if err != nil {
