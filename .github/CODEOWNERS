@@ -1,0 +1,11 @@
+# Review policy and the tooling that enforces it. Changes here alter how every
+# other pull request is reviewed, so they need a maintainer's approval.
+/REVIEW.md                  @redhat-data-and-ai/unstructured-data-controller-admin
+/.claude/                   @redhat-data-and-ai/unstructured-data-controller-admin
+/.coderabbit.yaml           @redhat-data-and-ai/unstructured-data-controller-admin
+/.coderabbit/               @redhat-data-and-ai/unstructured-data-controller-admin
+/.golangci.yml              @redhat-data-and-ai/unstructured-data-controller-admin
+/.yamllint                  @redhat-data-and-ai/unstructured-data-controller-admin
+/.pre-commit-config.yaml    @redhat-data-and-ai/unstructured-data-controller-admin
+/.github/                   @redhat-data-and-ai/unstructured-data-controller-admin
+/Makefile                   @redhat-data-and-ai/unstructured-data-controller-admin
