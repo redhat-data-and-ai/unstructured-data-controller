@@ -516,6 +516,8 @@ func TestGetFileStatusQueryConfig(t *testing.T) {
 	assert.Nil(t, cfg)
 }
 
+const testPipelineName = "docs"
+
 // A caller falls back to another stage's table only when the pipeline lacks
 // the asked-for config, so that case needs its own sentinel and a missing
 // pipeline must not match it.
@@ -524,7 +526,7 @@ func TestGetPipelineQueryConfig(t *testing.T) {
 	t.Setenv("UNSTRUCTURED_DATA_CONTROLLER_NAMESPACE", namespace)
 	pipeline := pipelineWithStages(
 		snowflakeStage("embeddings", operatorv1alpha1.StageTypeVectorEmbeddingsGenerator, "EMBEDDINGS_MV"))
-	pipeline.Name = "docs"
+	pipeline.Name = testPipelineName
 	pipeline.Namespace = namespace
 	k8sClient := &Client{client: objectReader{pipeline: pipeline}}
 
@@ -538,13 +540,13 @@ func TestGetPipelineQueryConfig(t *testing.T) {
 	}{
 		{
 			name:         "a configured stage resolves to its table",
-			pipelineName: "docs",
+			pipelineName: testPipelineName,
 			stageType:    operatorv1alpha1.StageTypeVectorEmbeddingsGenerator,
 			want:         &QueryConfig{Database: "docs-db", Schema: "public", Table: "EMBEDDINGS_MV"},
 		},
 		{
 			name:         "a stage without a query config is ErrNoQueryConfig",
-			pipelineName: "docs",
+			pipelineName: testPipelineName,
 			stageType:    operatorv1alpha1.StageTypeChunksGenerator,
 			wantErr:      ErrNoQueryConfig,
 		},
@@ -570,6 +572,77 @@ func TestGetPipelineQueryConfig(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, queryConfig)
+		})
+	}
+}
+
+// Both search tables must come from one chunking: the chunks table is the one
+// the embeddings stage is built from, not merely the first chunks stage.
+func TestGetPipelineSearchQueryConfigs(t *testing.T) {
+	const namespace = "pipelines"
+	t.Setenv("UNSTRUCTURED_DATA_CONTROLLER_NAMESPACE", namespace)
+
+	markdownChunks := snowflakeStage("chunk-md", operatorv1alpha1.StageTypeChunksGenerator, "MD_CHUNKS_MV")
+	doclingChunks := snowflakeStage("chunk-docling", operatorv1alpha1.StageTypeChunksGenerator, "DOCLING_CHUNKS_MV")
+	embeddings := snowflakeStage("embed", operatorv1alpha1.StageTypeVectorEmbeddingsGenerator, "EMBEDDINGS_MV")
+	embeddings.DependsOn = []operatorv1alpha1.StageDependency{{Name: "chunk-docling"}}
+	noConfigChunks := operatorv1alpha1.PipelineStage{Name: "chunk", Type: operatorv1alpha1.StageTypeChunksGenerator}
+	embeddingsOnBare := snowflakeStage("embed", operatorv1alpha1.StageTypeVectorEmbeddingsGenerator, "EMBEDDINGS_MV")
+	embeddingsOnBare.DependsOn = []operatorv1alpha1.StageDependency{{Name: "chunk"}}
+
+	embeddingsTable := QueryConfig{Database: "docs-db", Schema: "public", Table: "EMBEDDINGS_MV"}
+
+	tests := []struct {
+		name         string
+		stages       []operatorv1alpha1.PipelineStage
+		pipelineName string
+		want         *SearchQueryConfigs
+		wantErr      error
+	}{
+		{
+			name:         "the chunks table is the stage the embeddings depend on",
+			stages:       []operatorv1alpha1.PipelineStage{markdownChunks, doclingChunks, embeddings},
+			pipelineName: testPipelineName,
+			want: &SearchQueryConfigs{
+				Embeddings: embeddingsTable,
+				Chunks:     &QueryConfig{Database: "docs-db", Schema: "public", Table: "DOCLING_CHUNKS_MV"},
+			},
+		},
+		{
+			name:         "a dependency without a query config leaves no chunks table",
+			stages:       []operatorv1alpha1.PipelineStage{markdownChunks, noConfigChunks, embeddingsOnBare},
+			pipelineName: testPipelineName,
+			want:         &SearchQueryConfigs{Embeddings: embeddingsTable},
+		},
+		{
+			name:         "no embeddings query config is ErrNoQueryConfig",
+			stages:       []operatorv1alpha1.PipelineStage{markdownChunks},
+			pipelineName: testPipelineName,
+			wantErr:      ErrNoQueryConfig,
+		},
+		{
+			name:         "a missing pipeline is ErrPipelineNotFound",
+			stages:       []operatorv1alpha1.PipelineStage{embeddings},
+			pipelineName: "absent",
+			wantErr:      ErrPipelineNotFound,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pipeline := pipelineWithStages(tt.stages...)
+			pipeline.Name = testPipelineName
+			pipeline.Namespace = namespace
+			k8sClient := &Client{client: objectReader{pipeline: pipeline}}
+
+			got, err := k8sClient.GetPipelineSearchQueryConfigs(context.Background(), tt.pipelineName)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

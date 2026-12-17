@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"regexp/syntax"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +34,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/auth"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/embedding"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/k8sclient"
@@ -46,9 +47,16 @@ const (
 	searchTypeHybrid   = "hybrid"
 
 	// maxKeywords leaves room for one term's spelling and language variants.
-	maxKeywords      = 20
+	maxKeywords = 20
+	// maxRawKeywords bounds entries read before deduplication, so one request
+	// cannot make the handler validate an unbounded list.
+	maxRawKeywords   = 2 * maxKeywords
 	maxKeywordLength = 100
 	maxRegexLength   = 256
+
+	// snowflakeObjectNotAuthorized is Snowflake's "does not exist or not
+	// authorized" error, which a retry cannot fix.
+	snowflakeObjectNotAuthorized = 2003
 
 	// searchQueryTimeout bounds each Snowflake query, so a slow pattern over a
 	// large table returns an error instead of holding the request.
@@ -65,7 +73,7 @@ type searchChunksArgs struct {
 	PipelineName   string       `json:"pipeline_name" jsonschema:"Name of the UnstructuredDataPipeline. If not known, call list_unstructured_data_pipelines_for_user first and pick the matching pipeline based on its description."`
 	SearchType     string       `json:"search_type,omitempty" jsonschema:"semantic (default) finds chunks by meaning. keyword finds chunks containing exact terms or a pattern, and can page through every match. hybrid runs both and merges them."`
 	Query          string       `json:"query,omitempty" jsonschema:"Natural-language question or description, embedded for semantic search. Required for semantic and hybrid; not accepted for keyword."`
-	Keywords       []keywordArg `json:"keywords,omitempty" jsonschema:"What to look for, up to 20 entries. A chunk matches if it matches any entry; chunks matching more entries rank higher. Required for keyword and hybrid; not accepted for semantic."`
+	Keywords       []keywordArg `json:"keywords,omitempty" jsonschema:"What to look for, up to 20 distinct entries. A chunk matches if it matches any entry; chunks matching more entries rank higher. Required for keyword and hybrid; not accepted for semantic."`
 	MinScore       *float64     `json:"min_score,omitempty" jsonschema:"Semantic search only: return only chunks whose cosine similarity score is at least this value, from -1 to 1. Combine with offset to page through every chunk above the threshold. Scores depend on the query, so a threshold that suits one query may be too strict or too loose for another."`
 	FilePathFilter string       `json:"file_path_filter,omitempty" jsonschema:"Optional glob pattern to scope the search to files matching this path. Use * to match any path segment. Examples: '*/README.md', 'repo-name/docs/*'."`
 	Limit          int          `json:"limit,omitempty" jsonschema:"Number of chunks to return per call. Defaults to 10 and is capped at 100."`
@@ -76,7 +84,7 @@ type searchChunksArgs struct {
 // in which regex occurs; either may be omitted, but not both.
 type keywordArg struct {
 	Term  string `json:"term,omitempty" jsonschema:"Exact text to find, matched as a case-insensitive substring: 'repo' also matches 'report'. Up to 100 characters."`
-	Regex string `json:"regex,omitempty" jsonschema:"Regular expression, case-insensitive, that occurs somewhere in the chunk. With term, the entry matches a chunk that contains the term or matches the regex. No backreferences or lookaround. For a whole word use (^|[^[:alnum:]])word([^[:alnum:]]|$). Up to 256 characters."`
+	Regex string `json:"regex,omitempty" jsonschema:"Regular expression, case-insensitive, that occurs somewhere in the chunk. With term, the entry matches a chunk that contains the term or matches the regex. Snowflake regex syntax: POSIX extended plus \\d \\s \\w \\b. No (?...) groups or flags, lazy quantifiers, backreferences, lookaround, \\p, \\A, \\z or \\Q. For a whole word use (^|[^[:alnum:]])word([^[:alnum:]]|$). Up to 256 characters."`
 }
 
 // searchRequest is a validated searchChunksArgs.
@@ -149,8 +157,8 @@ func (e httpQueryEmbedder) embedQuery(ctx context.Context, query string) (string
 	return formatVectorLiteral(result.Embeddings[0]), nil
 }
 
-// searchChunksInputSchema adds the search_type enum, which struct tags cannot
-// express, so a client sees the allowed values before calling.
+// searchChunksInputSchema adds the search_type enum and the keywords bound,
+// which struct tags cannot express, so a client sees them before calling.
 func searchChunksInputSchema() (*jsonschema.Schema, error) {
 	schema, err := jsonschema.For[searchChunksArgs](nil)
 	if err != nil {
@@ -162,6 +170,13 @@ func searchChunksInputSchema() (*jsonschema.Schema, error) {
 	}
 	searchType.Enum = []any{searchTypeSemantic, searchTypeKeyword, searchTypeHybrid}
 	searchType.Default = json.RawMessage(`"` + searchTypeSemantic + `"`)
+
+	keywords, ok := schema.Properties["keywords"]
+	if !ok {
+		return nil, errors.New("search_chunks input schema has no keywords property")
+	}
+	maxItems := maxRawKeywords
+	keywords.MaxItems = &maxItems
 	return schema, nil
 }
 
@@ -184,7 +199,8 @@ Use the returned order; do not re-sort by score. "score" is cosine similarity an
 Read any "notes" in the response: they say when a result is partial.
 If the chunks are not enough, call get_processed_document with the same pipeline_name and a chunk's file_id for the full document, or get_citation_image with its chunk_id.
 If pipeline_name is not known, call list_unstructured_data_pipelines_for_user first.
-On error: report the exact error to the user and STOP. Do NOT retry with other pipelines.`,
+On error: report the exact error to the user and STOP. Do NOT retry with other pipelines.
+On follow-up: if the user is not satisfied, ask them which pipeline to search. Do NOT automatically try other pipelines.`,
 		InputSchema: inputSchema,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args searchChunksArgs) (*mcp.CallToolResult, any, error) {
 		username := ""
@@ -223,14 +239,14 @@ On error: report the exact error to the user and STOP. Do NOT retry with other p
 			request.searchType != searchTypeSemantic)
 		if err != nil {
 			return toolError(log, "failed to resolve pipeline tables", err,
-				fmt.Sprintf("Error: could not resolve the Snowflake tables of pipeline %q.", args.PipelineName)), nil, nil
+				resolveErrorMessage(err, args.PipelineName)), nil, nil
 		}
 
 		response, err := runChunkSearch(ctx, request, tables, snowflakeSearcher{oauthToken: oauthToken},
 			httpQueryEmbedder{client: embeddingClient})
 		if err != nil {
-			log.Error("search failed", "error", redactSearchTerms(err.Error(), request),
-				"embeddings_table", tables.embeddings.Name, "keyword_table", tables.keyword.Name)
+			log.Error("search failed", append(searchErrorLogFields(err, request),
+				"embeddings_table", tables.embeddings.Name, "keyword_table", tables.keyword.Name)...)
 			return &mcp.CallToolResult{
 				Content: []mcp.Content{&mcp.TextContent{Text: searchErrorMessage(err)}},
 				IsError: true,
@@ -340,6 +356,9 @@ func parseSearchRequest(args searchChunksArgs) (searchRequest, error) {
 // normalizeKeywords validates the entries, trims terms and drops repeats,
 // comparing terms case-insensitively and regexes exactly.
 func normalizeKeywords(raw []keywordArg) ([]snowflake.KeywordTerm, error) {
+	if len(raw) > maxRawKeywords {
+		return nil, fmt.Errorf("at most %d keywords entries may be sent, got %d", maxRawKeywords, len(raw))
+	}
 	seen := make(map[snowflake.KeywordTerm]bool, len(raw))
 	keywords := make([]snowflake.KeywordTerm, 0, len(raw))
 	for i, entry := range raw {
@@ -350,14 +369,15 @@ func normalizeKeywords(raw []keywordArg) ([]snowflake.KeywordTerm, error) {
 		if utf8.RuneCountInString(term) > maxKeywordLength {
 			return nil, fmt.Errorf("keywords entry %d: term must be at most %d characters", i, maxKeywordLength)
 		}
-		if err := validateRegex(entry.Regex); err != nil {
-			return nil, fmt.Errorf("keywords entry %d: %w", i, err)
-		}
 		folded := snowflake.KeywordTerm{Term: strings.ToLower(term), Regex: entry.Regex}
 		if seen[folded] {
 			continue
 		}
 		seen[folded] = true
+		// Validated after deduplication, so each distinct regex compiles once.
+		if err := validateRegex(entry.Regex); err != nil {
+			return nil, fmt.Errorf("keywords entry %d: %w", i, err)
+		}
 		keywords = append(keywords, snowflake.KeywordTerm{Term: term, Regex: entry.Regex})
 	}
 	if len(keywords) > maxKeywords {
@@ -366,8 +386,10 @@ func normalizeKeywords(raw []keywordArg) ([]snowflake.KeywordTerm, error) {
 	return keywords, nil
 }
 
-// validateRegex requires a pattern Go's RE2 engine accepts. That rejects
-// backreferences, which can make a backtracking engine run in exponential time.
+// validateRegex requires a pattern that both Go's RE2 engine and Snowflake
+// accept. RE2 rejects backreferences, which can make a backtracking engine run
+// in exponential time; Snowflake takes POSIX ERE plus \d \s \w \b, so RE2
+// syntax beyond that would pass here and then fail in the warehouse.
 func validateRegex(pattern string) error {
 	if pattern == "" {
 		return nil
@@ -378,42 +400,116 @@ func validateRegex(pattern string) error {
 	if _, err := regexp.Compile(pattern); err != nil {
 		return fmt.Errorf("regex is not valid: %w", err)
 	}
+	return checkSnowflakeSyntax(pattern)
+}
+
+// checkSnowflakeSyntax rejects RE2 constructs Snowflake does not support: any
+// (?...) group or flag, lazy quantifiers, and the \p \P \A \z \Q \E escapes.
+// The pattern has already compiled, so it is well formed.
+func checkSnowflakeSyntax(pattern string) error {
+	inClass := false
+	for i := 0; i < len(pattern); i++ {
+		switch {
+		case pattern[i] == '\\':
+			if i+1 < len(pattern) && strings.IndexByte("pPAzQE", pattern[i+1]) >= 0 {
+				return fmt.Errorf("regex uses \\%c, which Snowflake does not support", pattern[i+1])
+			}
+			i++
+		case inClass:
+			if strings.HasPrefix(pattern[i:], "[:") {
+				if end := strings.Index(pattern[i+2:], ":]"); end >= 0 {
+					i += end + 3
+				}
+				continue
+			}
+			if pattern[i] == ']' {
+				inClass = false
+			}
+		case pattern[i] == '[':
+			inClass = true
+			// A ']' first in a class, after an optional '^', is literal.
+			if strings.HasPrefix(pattern[i+1:], "^]") {
+				i += 2
+			} else if strings.HasPrefix(pattern[i+1:], "]") {
+				i++
+			}
+		case pattern[i] == '(' && strings.HasPrefix(pattern[i+1:], "?"):
+			return errors.New("regex uses a (?...) group or flag, which Snowflake does not support; use a plain (...) group")
+		default:
+		}
+	}
+
+	parsed, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil {
+		return fmt.Errorf("regex is not valid: %w", err)
+	}
+	if hasLazyQuantifier(parsed) {
+		return errors.New("regex uses a lazy quantifier such as *? or +?, which Snowflake does not support")
+	}
 	return nil
 }
 
+func hasLazyQuantifier(node *syntax.Regexp) bool {
+	switch node.Op {
+	case syntax.OpStar, syntax.OpPlus, syntax.OpQuest, syntax.OpRepeat:
+		if node.Flags&syntax.NonGreedy != 0 {
+			return true
+		}
+	default:
+	}
+	for _, sub := range node.Sub {
+		if hasLazyQuantifier(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// searchConfigResolver reads the tables a pipeline's searches use.
+type searchConfigResolver interface {
+	GetPipelineSearchQueryConfigs(ctx context.Context, name string) (*k8sclient.SearchQueryConfigs, error)
+}
+
 // resolveSearchTables finds the embeddings view and, when keyword search will
-// run, the view it reads. Keyword search prefers the chunks view, which also
-// holds chunks never embedded, and falls back to the embeddings view with a
-// note saying so.
+// run, the view it reads: the chunks view the embeddings were built from, which
+// also holds chunks never embedded. Without one, keyword search falls back to
+// the embeddings view with a note saying so.
 func resolveSearchTables(
-	ctx context.Context, k8sClient *k8sclient.Client, pipelineName string, needsKeyword bool,
+	ctx context.Context, resolver searchConfigResolver, pipelineName string, needsKeyword bool,
 ) (searchTables, []string, error) {
-	embeddingsConfig, err := k8sClient.GetPipelineQueryConfig(ctx, pipelineName,
-		operatorv1alpha1.StageTypeVectorEmbeddingsGenerator)
+	configs, err := resolver.GetPipelineSearchQueryConfigs(ctx, pipelineName)
 	if err != nil {
 		return searchTables{}, nil, err
 	}
-	embeddings, err := snowflakeTable(embeddingsConfig)
+	embeddings, err := snowflakeTable(&configs.Embeddings)
 	if err != nil {
 		return searchTables{}, nil, err
 	}
 	if !needsKeyword {
 		return searchTables{embeddings: embeddings}, nil, nil
 	}
-
-	chunksConfig, err := k8sClient.GetPipelineQueryConfig(ctx, pipelineName, operatorv1alpha1.StageTypeChunksGenerator)
-	switch {
-	case errors.Is(err, k8sclient.ErrNoQueryConfig):
+	if configs.Chunks == nil {
 		return searchTables{embeddings: embeddings, keyword: embeddings, keywordSource: snowflake.ChunkSourceEmbeddings},
 			[]string{keywordFallbackNote}, nil
-	case err != nil:
-		return searchTables{}, nil, err
 	}
-	chunks, err := snowflakeTable(chunksConfig)
+	chunks, err := snowflakeTable(configs.Chunks)
 	if err != nil {
 		return searchTables{}, nil, err
 	}
 	return searchTables{embeddings: embeddings, keyword: chunks, keywordSource: snowflake.ChunkSourceChunks}, nil, nil
+}
+
+// resolveErrorMessage tells a missing pipeline from one that cannot be
+// searched, since the caller fixes the first and an administrator the second.
+func resolveErrorMessage(err error, pipelineName string) string {
+	switch {
+	case errors.Is(err, k8sclient.ErrPipelineNotFound):
+		return fmt.Sprintf("Error: there is no pipeline named %q. Please verify the pipeline name is correct.", pipelineName)
+	case errors.Is(err, k8sclient.ErrNoQueryConfig):
+		return fmt.Sprintf("Error: pipeline %q has no embeddings table configured, so it cannot be searched.", pipelineName)
+	default:
+		return fmt.Sprintf("Error: pipeline %q cannot be searched. Ask an administrator to check its configuration.", pipelineName)
+	}
 }
 
 const keywordFallbackNote = "This pipeline exposes no chunks table, so keyword search covered embedded chunks only: " +
@@ -466,8 +562,17 @@ func runKeywordSearch(
 	if err != nil {
 		return searchChunksResponse{}, err
 	}
-	response := searchChunksResponse{SearchType: searchTypeKeyword, TotalMatches: &result.TotalMatches}
+	response := searchChunksResponse{SearchType: searchTypeKeyword}
 	response.Chunks, response.HasMore, response.NextOffset = page(result.Chunks, request.limit, request.offset)
+	// The total is read from the returned rows, so a page past the end has none
+	// to report; zero there would read as "nothing matched".
+	if len(result.Chunks) == 0 && request.offset > 0 {
+		response.Notes = append(response.Notes, fmt.Sprintf(
+			"offset %d is past the last match, so this page is empty and the total is unknown here. Search again from offset 0 for the total.",
+			request.offset))
+		return response, nil
+	}
+	response.TotalMatches = &result.TotalMatches
 	return response, nil
 }
 
@@ -496,12 +601,12 @@ func runHybridSearch(
 		return searchChunksResponse{}, errors.Join(semanticErr, keywordErr)
 	case semanticErr != nil:
 		logger.FromContext(ctx).Error("hybrid semantic leg failed, returning keyword results",
-			"error", redactSearchTerms(semanticErr.Error(), request))
+			searchErrorLogFields(semanticErr, request)...)
 		response.Notes = append(response.Notes,
 			"Semantic search failed, so these results come from keyword search alone.")
 	case keywordErr != nil:
 		logger.FromContext(ctx).Error("hybrid keyword leg failed, returning semantic results",
-			"error", redactSearchTerms(keywordErr.Error(), request))
+			searchErrorLogFields(keywordErr, request)...)
 		response.Notes = append(response.Notes,
 			"Keyword search failed, so these results come from semantic search alone.")
 	default:
@@ -566,6 +671,9 @@ func page(chunks []snowflake.ChunkResult, limit, offset int) ([]snowflake.ChunkR
 // chunkKey identifies a chunk across both legs. A row written before chunk
 // IDs existed falls back to its file and position.
 func chunkKey(chunk snowflake.ChunkResult) string {
+	if chunk.ChunkKey != "" {
+		return chunk.ChunkKey
+	}
 	if chunk.ChunkID != "" {
 		return chunk.ChunkID
 	}
@@ -632,9 +740,16 @@ func mergeHybrid(semanticChunks, keywordChunks []snowflake.ChunkResult, limit in
 // searchErrorMessage names the step that failed without repeating the
 // underlying error, which can quote internal detail or the caller's terms.
 func searchErrorMessage(err error) string {
+	queryErr, isQueryErr := snowflake.AsQueryError(err)
 	switch {
-	case errors.Is(err, context.DeadlineExceeded):
+	// An HTTP client timeout also matches DeadlineExceeded, and advice about the
+	// query deadline cannot help an embedding call that timed out.
+	case errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errQueryEmbedding):
 		return fmt.Sprintf("Error: the search took longer than %s and was stopped. Narrow it with file_path_filter, more specific terms or simpler regexes.", searchQueryTimeout)
+	case isQueryErr && queryErr.Code == snowflakeObjectNotAuthorized:
+		return "Error: this pipeline's search tables do not exist or you are not authorized to read them. Retrying will not help."
+	case isQueryErr:
+		return fmt.Sprintf("Error: Snowflake rejected the search (error %d). Retrying the same search will not help.", queryErr.Code)
 	case errors.Is(err, errQueryEmbedding) && !errors.Is(err, errKeywordSearch):
 		return "Error: the query could not be embedded for semantic search. This is not the same as no matches, so it is worth retrying."
 	default:
@@ -642,18 +757,42 @@ func searchErrorMessage(err error) string {
 	}
 }
 
-// redactSearchTerms removes the caller's search terms from an error before it
-// is logged; Snowflake and embedding errors can quote them.
-func redactSearchTerms(message string, request searchRequest) string {
-	terms := make([]string, 0, 1+2*len(request.keywords))
-	terms = append(terms, request.query)
-	for _, keyword := range request.keywords {
-		terms = append(terms, keyword.Term, keyword.Regex)
+// searchErrorLogFields describes a failed search for the log without the
+// caller's terms. A Snowflake error is logged by code alone, since its message
+// can quote a bound value in any form; anything else is redacted.
+func searchErrorLogFields(err error, request searchRequest) []any {
+	if queryErr, ok := snowflake.AsQueryError(err); ok {
+		return []any{"snowflake_error_code", queryErr.Code, "sql_state", queryErr.SQLState, "query_id", queryErr.QueryID}
 	}
-	for _, term := range terms {
-		if term != "" {
-			message = strings.ReplaceAll(message, term, "[redacted]")
+	return []any{"error", redactSearchTerms(err.Error(), request)}
+}
+
+// redactSearchTerms removes the caller's search terms from a message, longest
+// first so a term inside a longer one cannot leave the rest behind. JSON-escaped
+// forms are removed too, since an embedding API error can echo the query as JSON.
+func redactSearchTerms(message string, request searchRequest) string {
+	raw := make([]string, 0, 1+2*len(request.keywords))
+	raw = append(raw, request.query)
+	for _, keyword := range request.keywords {
+		raw = append(raw, keyword.Term, keyword.Regex)
+	}
+	terms := make([]string, 0, 2*len(raw))
+	for _, term := range raw {
+		if term == "" {
+			continue
 		}
+		terms = append(terms, term)
+		encoded, err := json.Marshal(term)
+		if err != nil {
+			continue
+		}
+		if escaped := string(encoded[1 : len(encoded)-1]); escaped != term {
+			terms = append(terms, escaped)
+		}
+	}
+	sort.Slice(terms, func(i, j int) bool { return len(terms[i]) > len(terms[j]) })
+	for _, term := range terms {
+		message = strings.ReplaceAll(message, term, "[redacted]")
 	}
 	return message
 }

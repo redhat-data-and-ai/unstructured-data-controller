@@ -68,6 +68,9 @@ type ChunkResult struct {
 	// read once by SearchChunksByKeywords and not reported per chunk.
 	KeywordMatches string `json:"keyword_matches,omitempty" db:"keyword_matches"`
 	TotalMatches   string `json:"-" db:"total_matches"`
+	// ChunkKey is the search queries' deduplication key, read back so the
+	// hybrid merge keys chunks exactly as the SQL did.
+	ChunkKey string `json:"-" db:"chunk_key"`
 	// MatchedBy names the searches that found the chunk in a hybrid search.
 	// Set by the tool layer, so it carries no db tag, as RerankerScore.
 	MatchedBy []string `json:"matched_by,omitempty"`
@@ -117,20 +120,8 @@ func SearchChunksWithFileFilter(
 func GetChunkByID(
 	ctx context.Context, oauthToken, database, schema, table, chunkID string,
 ) (*ChunkResult, error) {
-	query := fmt.Sprintf(
-		`SELECT `+strings.Join(chunkColumns, ", ")+`, 0 AS score `+
-			`FROM %s.%s.%s WHERE CHUNK_ID = ? LIMIT 1`,
-		database, schema, table,
-	)
-
-	chunks, err := queryRows[ChunkResult](ctx, oauthToken, query, chunkID)
-	if err != nil {
-		return nil, err
-	}
-	if len(chunks) == 0 {
-		return nil, nil
-	}
-	return &promoteVariants(chunks)[0], nil
+	return queryChunkByID(ctx, oauthToken, Table{Database: database, Schema: schema, Name: table},
+		ChunkSourceEmbeddings, chunkID)
 }
 
 // promoteVariants moves the two VARIANT columns into real JSON.

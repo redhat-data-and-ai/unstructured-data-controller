@@ -35,6 +35,26 @@ const maxQueryRetries = 3
 // set, which a row access policy comparing CURRENT_SCHEMA() needs in order to
 // match. Empty values leave the session unqualified, as before.
 func openConnectionIn(oauthToken, database, schema string) (*sql.DB, error) {
+	cfg, err := connectionConfig(oauthToken, database, schema)
+	if err != nil {
+		return nil, err
+	}
+
+	dsn, err := gosnowflake.DSN(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build snowflake DSN: %w", err)
+	}
+
+	db, err := sql.Open("snowflake", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create snowflake connection: %w", err)
+	}
+
+	return db, nil
+}
+
+// connectionConfig builds the driver config for a caller's connection.
+func connectionConfig(oauthToken, database, schema string) (*gosnowflake.Config, error) {
 	account := os.Getenv("SNOWFLAKE_ACCOUNT")
 	if account == "" {
 		return nil, errors.New("SNOWFLAKE_ACCOUNT environment variable not set")
@@ -54,19 +74,29 @@ func openConnectionIn(oauthToken, database, schema string) (*sql.DB, error) {
 		Database:      database,
 		Schema:        schema,
 		OCSPFailOpen:  gosnowflake.OCSPFailOpenTrue,
+		// The driver logs failed queries with the server's message, which can
+		// quote a caller's bound search terms; callers log errors themselves.
+		// Deprecated, but v1.19 has no replacement until its logging rework.
+		Tracing: "OFF",
 	}
+	return cfg, nil
+}
 
-	dsn, err := gosnowflake.DSN(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build snowflake DSN: %w", err)
+// QueryError identifies a failed Snowflake query without its message, which
+// can quote bound values and so must not be logged.
+type QueryError struct {
+	Code     int
+	SQLState string
+	QueryID  string
+}
+
+// AsQueryError returns the Snowflake error inside err, if there is one.
+func AsQueryError(err error) (QueryError, bool) {
+	var snowflakeErr *gosnowflake.SnowflakeError
+	if !errors.As(err, &snowflakeErr) {
+		return QueryError{}, false
 	}
-
-	db, err := sql.Open("snowflake", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create snowflake connection: %w", err)
-	}
-
-	return db, nil
+	return QueryError{Code: snowflakeErr.Number, SQLState: snowflakeErr.SQLState, QueryID: snowflakeErr.QueryID}, true
 }
 
 // isRetryableError returns true for network-level errors that indicate a
