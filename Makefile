@@ -118,30 +118,44 @@ vet: ## Run go vet against code.
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
-# TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
-# The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
-# CertManager is installed by default; skip with:
-# - CERT_MANAGER_INSTALL_SKIP=true
 KIND_CLUSTER ?= unstructured-data-controller-test-e2e
+
+# Keep local tests separate from the developer's kubectl context.
+# GitHub Actions provides its own cluster and kubeconfig.
+ifneq ($(SKIP_CLUSTER_SETUP),true)
+setup-test-e2e test-e2e cleanup-test-e2e: export KUBECONFIG := $(CURDIR)/bin/$(KIND_CLUSTER).kubeconfig
+test-e2e: export IMG = example.com/unstructured-data-controller:e2e
+test-e2e: setup-test-e2e docker-build
+endif
 
 .PHONY: setup-test-e2e
 setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
+ifneq ($(SKIP_CLUSTER_SETUP),true)
 	@command -v $(KIND) >/dev/null 2>&1 || { \
 		echo "Kind is not installed. Please install Kind manually."; \
 		exit 1; \
 	}
-	@case "$$($(KIND) get clusters)" in \
-		*"$(KIND_CLUSTER)"*) \
-			echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation." ;; \
-		*) \
-			echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
-			$(KIND) create cluster --name $(KIND_CLUSTER) ;; \
-	esac
+	@if $(KIND) get clusters | grep -Fxq "$(KIND_CLUSTER)"; then \
+		echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation."; \
+	else \
+		echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
+		$(KIND) create cluster --name "$(KIND_CLUSTER)"; \
+	fi
+	$(KIND) export kubeconfig --name "$(KIND_CLUSTER)" --kubeconfig "$(KUBECONFIG)"
+endif
 
 .PHONY: test-e2e
-test-e2e: setup-test-e2e ## Run the e2e tests. Expected an isolated environment using Kind.
-	go test -count=1 -tags e2e ./test/e2e/ -v -timeout=60m
+test-e2e: ## Run end-to-end tests on an isolated Kind cluster.
+ifneq ($(SKIP_CLUSTER_SETUP),true)
+	$(KIND) load docker-image "$(IMG)" --name "$(KIND_CLUSTER)"
+	$(KUBECTL) create namespace unstructured-controller-namespace --dry-run=client -o yaml | $(KUBECTL) apply -f -
+endif
+	$(CONTAINER_TOOL) build --provenance=false --load -t udc-aws-emulator:e2e test/aws-emulator
+	$(KIND) load docker-image udc-aws-emulator:e2e --name "$(KIND_CLUSTER)"
+	KIND_CLUSTER="$(KIND_CLUSTER)" SKIP_CLUSTER_SETUP=true go test -count=1 -tags e2e ./test/e2e/ -v -timeout=60m
+ifneq ($(SKIP_CLUSTER_SETUP),true)
 	$(MAKE) cleanup-test-e2e
+endif
 
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
@@ -152,7 +166,7 @@ cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
 lint: golangci-lint ## Run golangci-lint and yamllint linters
 	$(GOLANGCI_LINT) cache clean
 	$(GOLANGCI_LINT) run
-	yamllint $$(find . -path ./vendor -prune -o -type f -regex ".*y[a]ml" -print)
+	yamllint $$(find . -path ./vendor -prune -o -path ./tmp/docling-venv -prune -o -type f -regex ".*y[a]ml" -print)
 
 .PHONY: lint-fix
 lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes

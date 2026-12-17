@@ -1,0 +1,49 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aws-emulator
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: aws-emulator
+  template:
+    metadata:
+      labels:
+        app: aws-emulator
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: emulator
+          image: udc-aws-emulator:e2e
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: EMULATOR_TELEMETRY
+              value: "off"
+          volumeMounts:
+            - name: state
+              # The emulator creates its own mode-0700 directory under the mount.
+              mountPath: /home/emulator/.aws/emulator
+          readinessProbe:
+            exec:
+              command:
+                - curl
+                - -fsS
+                - --cacert
+                - /home/emulator/.aws/emulator/9297/ca.pem
+                - https://127.0.0.1:9297/__admin/health
+            periodSeconds: 3
+      volumes:
+        - name: state
+          emptyDir: {}

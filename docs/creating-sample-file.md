@@ -15,7 +15,7 @@ The controller automatically processes unstructured files through a pipeline of 
 
 ## Prerequisites
 
-- Have local controller running using [Unstructured Data Controller with LocalStack](setup-unstructured-controller.md)
+- Follow [controller setup](setup-unstructured-controller.md) and use the terminal where you [configured the emulator CLI](setup-aws-emulator.md#configure-the-cli).
 
 ---
 
@@ -24,15 +24,9 @@ The controller automatically processes unstructured files through a pipeline of 
 ### Upload a File
 
 ```bash
-# Upload to S3 source bucket
-awslocal s3 cp test.pdf s3://data-ingestion-bucket/documents/
-
-# The pipeline will automatically:
-# 1. Crawl the file from S3
-# 2. Convert it to Markdown
-# 3. Chunk the content
-# 4. Generate embeddings
-# 5. Sync to destination S3
+aws sts get-caller-identity --query Account --output text  # expect 000000000000
+aws s3 cp test/resources/unstructured/unstructured-files/minimal-document.pdf \
+  s3://data-ingestion-bucket/documents/file.pdf
 ```
 
 ### Monitor Progress
@@ -46,8 +40,8 @@ kubectl get chunksgenerator -n unstructured-controller-namespace
 kubectl get vectorembeddingsgenerator -n unstructured-controller-namespace
 kubectl get destinationsyncer -n unstructured-controller-namespace
 
-# View controller logs: the controller runs in the terminal where you started
-# it with `make run` (see the setup guide), so its output appears there
+# Check the controller running on your host
+curl -fsS http://127.0.0.1:8081/readyz
 ```
 
 ---
@@ -69,7 +63,8 @@ pipelines/<pipeline-name>/stages/
     file.pdf.json               # vector embeddings
 ```
 
-Destination S3 mirrors this structure at:
-```
-s3://output-bucket/processed/stages/embed/file.pdf.json
+The sample syncs conversion and embedding results. Check for both `file.pdf.json` objects after the pipeline has processed the upload.
+
+```bash
+aws s3 ls s3://output-bucket/processed/stages/ --recursive
 ```

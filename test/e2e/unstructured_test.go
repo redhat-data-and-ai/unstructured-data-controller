@@ -22,6 +22,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -34,9 +35,11 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
+	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/awsclienthandler"
 	operatorUtils "github.com/redhat-data-and-ai/unstructured-data-controller/test/utils"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apimachinerywait "k8s.io/apimachinery/pkg/util/wait"
@@ -47,24 +50,58 @@ import (
 
 func boolPtr(b bool) *bool { return &b }
 
+// Provision the isolated test fixture here, independently of developer setup.
+func configureS3Notifications(ctx context.Context, source *s3.Client, queueClient *sqs.Client, bucket string) (string, error) {
+	queue, err := queueClient.CreateQueue(ctx, &sqs.CreateQueueInput{QueueName: aws.String("unstructured-s3-queue")})
+	if err != nil {
+		return "", fmt.Errorf("create SQS queue: %w", err)
+	}
+	attrs, err := queueClient.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{
+		QueueUrl: queue.QueueUrl, AttributeNames: []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNameQueueArn},
+	})
+	if err != nil {
+		return "", fmt.Errorf("get SQS queue ARN: %w", err)
+	}
+	arn := attrs.Attributes[string(sqstypes.QueueAttributeNameQueueArn)]
+	// S3 validates its permission to publish before accepting the notification.
+	policy := fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{
+		"Effect":"Allow","Principal":{"Service":"s3.amazonaws.com"},"Action":"sqs:SendMessage",
+		"Resource":%q,"Condition":{"ArnEquals":{"aws:SourceArn":"arn:aws:s3:::%s"},
+		"StringEquals":{"aws:SourceAccount":"000000000000"}}}]}`, arn, bucket)
+	if _, err := queueClient.SetQueueAttributes(ctx, &sqs.SetQueueAttributesInput{
+		QueueUrl: queue.QueueUrl, Attributes: map[string]string{string(sqstypes.QueueAttributeNamePolicy): policy},
+	}); err != nil {
+		return "", fmt.Errorf("attach SQS policy to %s: %w", arn, err)
+	}
+	if _, err := source.PutBucketNotificationConfiguration(ctx, &s3.PutBucketNotificationConfigurationInput{
+		Bucket: aws.String(bucket),
+		NotificationConfiguration: &types.NotificationConfiguration{
+			QueueConfigurations: []types.QueueConfiguration{{
+				QueueArn: aws.String(arn),
+				Events:   []types.Event{types.EventS3ObjectCreated, types.EventS3ObjectRemoved},
+			}},
+		},
+	}); err != nil {
+		return "", fmt.Errorf("configure S3 notifications for bucket %s: %w", bucket, err)
+	}
+	return aws.ToString(queue.QueueUrl), nil
+}
+
 func TestUnstructuredDataLoad(t *testing.T) {
 	feature := features.New("Unstructured Data Load")
 
 	unstructuredBucketName := "unstructured-bucket"
 	unstructuredDataStorageBucketName := "data-storage-bucket"
 	outputBucketName := "output-bucket"
-	unstructuredQueueName := "unstructured-queue"
 
 	dataPipelineCRName := "unstructured"
 
-	queueURL := "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/" + unstructuredQueueName
 	unstructuredFilesDirectory := "test/resources/unstructured/unstructured-files"
 	destinationPrefix := dataPipelineCRName + "/processed-data"
 
 	var kubeClient klient.Client
 	var sourceS3Client *s3.Client
 	var destS3Client *s3.Client
-	var sqsClient *sqs.Client
 
 	feature.Setup(
 		func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
@@ -75,25 +112,33 @@ func TestUnstructuredDataLoad(t *testing.T) {
 				t.Fatalf("Failed to add scheme: %s", err)
 			}
 
-			// create AWS clients
-			e2eAWS := &awsclienthandler.AWSConfig{
-				Region:          "us-east-1",
-				AccessKeyID:     "test",
-				SecretAccessKey: "test",
-				Endpoint:        localstackURL,
+			// Use the isolated cluster's credentials and CA, even if a development
+			// emulator or a real AWS profile is configured on the host.
+			var ca corev1.ConfigMap
+			var secret corev1.Secret
+			if err := kubeClient.Resources().Get(ctx, "aws-emulator-ca", testNamespace, &ca); err != nil {
+				t.Fatal(err)
+			}
+			if err := kubeClient.Resources().Get(ctx, "pipeline-secret", testNamespace, &secret); err != nil {
+				t.Fatal(err)
+			}
+			caPath := filepath.Join(t.TempDir(), "ca.pem")
+			if err := os.WriteFile(caPath, []byte(ca.Data["ca.pem"]), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AWS_CA_BUNDLE", caPath)
+			e2eAWS := awsclienthandler.ConfigFromSecretData(secret.Data, "SOURCE_S3_")
+			if e2eAWS.Endpoint != podEmulatorEndpoint {
+				t.Fatal("expected the isolated AWS Emulator endpoint")
 			}
 
+			e2eAWS.Endpoint = hostEmulatorEndpoint
 			err = awsclienthandler.NewSourceS3ClientFromConfig(ctx, e2eAWS)
 			if err != nil {
 				t.Fatal(err)
 			}
 
 			err = awsclienthandler.NewDestinationS3ClientFromConfig(ctx, e2eAWS)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			sqsClient, err = awsclienthandler.NewSQSClientFromConfig(ctx, e2eAWS)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -108,58 +153,24 @@ func TestUnstructuredDataLoad(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// create source bucket
-			_, err = sourceS3Client.CreateBucket(ctx, &s3.CreateBucketInput{
-				Bucket: aws.String(unstructuredBucketName),
-			})
+			for _, bucket := range []string{unstructuredBucketName, unstructuredDataStorageBucketName, outputBucketName} {
+				if _, err := sourceS3Client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)}); err != nil {
+					t.Fatalf("create bucket %s: %v", bucket, err)
+				}
+			}
+			sqsClient, err := awsclienthandler.NewSQSClientFromConfig(ctx, e2eAWS)
 			if err != nil {
 				t.Fatal(err)
 			}
-
-			// create data storage bucket
-			_, err = sourceS3Client.CreateBucket(ctx, &s3.CreateBucketInput{
-				Bucket: aws.String(unstructuredDataStorageBucketName),
-			})
+			queueURL, err := configureS3Notifications(ctx, sourceS3Client, sqsClient, unstructuredBucketName)
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("configure S3 notifications: %v", err)
 			}
 
-			// create output bucket
-			_, err = sourceS3Client.CreateBucket(ctx, &s3.CreateBucketInput{
-				Bucket: aws.String(outputBucketName),
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			// create SQS queue
-			_, err = sqsClient.CreateQueue(ctx, &sqs.CreateQueueInput{
-				QueueName: aws.String(unstructuredQueueName),
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			// create S3 --> SQS notification integration
-			_, err = sourceS3Client.PutBucketNotificationConfiguration(ctx, &s3.PutBucketNotificationConfigurationInput{
-				Bucket: aws.String(unstructuredBucketName),
-				NotificationConfiguration: &types.NotificationConfiguration{
-					QueueConfigurations: []types.QueueConfiguration{
-						{
-							QueueArn: aws.String("arn:aws:sqs:us-east-1:000000000000:" + unstructuredQueueName),
-							Events:   []types.Event{types.EventS3ObjectCreated, types.EventS3ObjectRemoved},
-						},
-					},
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			// create pipeline CR with SQS queue URL
+			// Create the pipeline only after the S3 event destination is ready.
 			unstructuredDataPipeline := operatorUtils.GetUnstructuredDataPipelineResourceWithStage(dataPipelineCRName, testNamespace)
 			unstructuredDataPipeline.Spec.SecretRef = "pipeline-secret"
-			unstructuredDataPipeline.Spec.Stages[0].SourceCrawlerConfig.S3Config.SQSQueueURL = queueURL
+			unstructuredDataPipeline.Spec.Stages[0].SourceCrawlerConfig.S3Config.SQSQueueURL = strings.Replace(queueURL, hostEmulatorEndpoint, podEmulatorEndpoint, 1)
 			t.Log("create unstructured datapipeline CR ...")
 			if err := kubeClient.Resources(testNamespace).Create(ctx, &unstructuredDataPipeline); err != nil {
 				if !apierrors.IsAlreadyExists(err) {
@@ -238,8 +249,16 @@ func TestUnstructuredDataLoad(t *testing.T) {
 					t.Logf("failed to list objects in output bucket: %v", listErr)
 					return false, nil
 				}
-				if len(output.Contents) == 0 {
-					t.Logf("pipeline in progress: %d intermediate files, 0 output files", storageCount)
+				// Later checks delete a source and compare hashes, so wait for every PDF.
+				embeddings := make(map[string]bool, len(output.Contents))
+				for _, obj := range output.Contents {
+					embeddings[aws.ToString(obj.Key)] = true
+				}
+				for _, file := range files {
+					if embeddings["stages/embed/"+file.Name()+".json"] {
+						continue
+					}
+					t.Logf("waiting for %s embedding: %d intermediate files, %d output files", file.Name(), storageCount, len(output.Contents))
 					if storageOutput != nil {
 						for _, obj := range storageOutput.Contents {
 							t.Logf("  intermediate file: %s", *obj.Key)
@@ -275,39 +294,17 @@ func TestUnstructuredDataLoad(t *testing.T) {
 	})
 
 	feature.Assess("Will delete a file from source and verify it is removed", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-		// list all the files in the source bucket
-		t.Log("Listing objects from unstructured bucket ...")
-		output, err := sourceS3Client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-			Bucket: aws.String(unstructuredBucketName),
-			Prefix: aws.String(dataPipelineCRName + "/"),
-		})
-		if err != nil {
-			t.Errorf("Unable to list objects from the unstructured bucket: %s", err)
-		}
-
-		filesInBucket := []string{}
-		for _, file := range output.Contents {
-			t.Logf("file: %s", *file.Key)
-			filesInBucket = append(filesInBucket, *file.Key)
-		}
-
-		if len(filesInBucket) == 0 {
-			t.Error("Unable to list file from the bucket")
-		}
-
-		fileToDelete := filesInBucket[0]
-
-		// delete file from the bucket
-		_, err = sourceS3Client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		// The hash test needs pdflatex-4-pages.pdf to remain.
+		fileToDelete := dataPipelineCRName + "/pdflatex-outline.pdf"
+		_, err := sourceS3Client.DeleteObject(ctx, &s3.DeleteObjectInput{
 			Bucket: aws.String(unstructuredBucketName),
 			Key:    aws.String(fileToDelete),
 		})
 		if err != nil {
-			t.Errorf("Unable to delete file from the bucket: %s", err)
+			t.Fatalf("Unable to delete file from the bucket: %s", err)
 		}
 
 		t.Logf("deleted file: %s", fileToDelete)
-		remainingFiles := filesInBucket[1:]
 
 		// wait for the source crawler to pick up the deletion
 		t.Log("waiting for source crawler to reconcile after deletion ...")
@@ -339,110 +336,12 @@ func TestUnstructuredDataLoad(t *testing.T) {
 						return false, nil
 					}
 				}
-				t.Logf("deleted file removed, %d remaining files in source", len(remainingFiles))
+				t.Logf("removed %s from data storage", fileToDelete)
 				return true, nil
 			},
 		); err != nil {
 			t.Error(err)
 		}
-
-		return ctx
-	})
-
-	feature.Assess("Will change docling config and verify re-processing", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-		doclingConfig := &v1alpha1.DoclingConfig{
-			FromFormats:             []string{"pdf", "docx", "pptx", "xlsx"},
-			ImageExportMode:         "embedded",
-			OCRPreset:               "auto",
-			OCRLang:                 []string{"en"},
-			PDFBackend:              "docling_parse",
-			Pipeline:                "standard",
-			TableMode:               "fast",
-			DoPictureDescription:    boolPtr(false),
-			DoPictureClassification: boolPtr(false),
-		}
-
-		// fetch the latest version of the pipeline CR
-		unstructuredDataPipelineCR := &v1alpha1.UnstructuredDataPipeline{}
-		if err := kubeClient.Resources().Get(ctx, dataPipelineCRName, testNamespace, unstructuredDataPipelineCR); err != nil {
-			t.Error(err)
-		}
-
-		// update the document processor stage config
-		for i, stage := range unstructuredDataPipelineCR.Spec.Stages {
-			if stage.Type == v1alpha1.StageTypeDocumentProcessor {
-				unstructuredDataPipelineCR.Spec.Stages[i].DocumentProcessorConfig.DoclingConfig = *doclingConfig
-				break
-			}
-		}
-		if err := kubeClient.Resources().WithNamespace(testNamespace).Update(ctx, unstructuredDataPipelineCR); err != nil {
-			t.Error(err)
-		}
-		t.Log("successfully updated the docling config in the pipeline CR")
-
-		// wait for pipeline and downstream stages to re-reconcile
-		if err := operatorUtils.WaitForResourceReady(ctx, v1alpha1.UnstructuredDataPipelineCondition, "unstructureddatapipelines.operator.dataverse.redhat.com", dataPipelineCRName, testNamespace); err != nil {
-			t.Error(err)
-		}
-		t.Log("pipeline successfully reconciled after docling config change")
-
-		// verify the config change was propagated to the child CR
-		dpCR := &v1alpha1.DocumentProcessor{}
-		if err := kubeClient.Resources(testNamespace).Get(
-			ctx, dataPipelineCRName+"-convert", testNamespace, dpCR,
-		); err != nil {
-			t.Error(err)
-		}
-		if dpCR.Spec.DocumentProcessorConfig.DoclingConfig.TableMode != "fast" {
-			t.Errorf("expected table_mode fast, got %s",
-				dpCR.Spec.DocumentProcessorConfig.DoclingConfig.TableMode)
-		}
-		t.Log("DocumentProcessor config change propagated successfully")
-
-		return ctx
-	})
-
-	feature.Assess("Will change chunking config and verify re-processing", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-		chunkingConfig := &v1alpha1.ChunksGeneratorConfig{
-			Strategy: v1alpha1.ChunkingStrategyMarkdown,
-			MarkdownSplitterConfig: v1alpha1.MarkdownSplitterConfig{
-				ChunkSize:        1500,
-				ChunkOverlap:     300,
-				CodeBlocks:       true,
-				ReferenceLinks:   true,
-				HeadingHierarchy: true,
-				JoinTableRows:    true,
-			},
-		}
-
-		// fetch the latest version of the pipeline CR
-		unstructuredDataPipelineCR := &v1alpha1.UnstructuredDataPipeline{}
-		if err := kubeClient.Resources().Get(ctx, dataPipelineCRName, testNamespace, unstructuredDataPipelineCR); err != nil {
-			t.Error(err)
-		}
-
-		// update the chunks generator stage config
-		for i, stage := range unstructuredDataPipelineCR.Spec.Stages {
-			if stage.Type == v1alpha1.StageTypeChunksGenerator {
-				unstructuredDataPipelineCR.Spec.Stages[i].ChunksGeneratorConfig = chunkingConfig
-				break
-			}
-		}
-		if err := kubeClient.Resources().WithNamespace(testNamespace).Update(ctx, unstructuredDataPipelineCR); err != nil {
-			t.Error(err)
-		}
-		t.Log("successfully updated the chunking config in the pipeline CR")
-
-		// wait for pipeline and downstream stages to re-reconcile
-		if err := operatorUtils.WaitForResourceReady(ctx, v1alpha1.UnstructuredDataPipelineCondition, "unstructureddatapipelines.operator.dataverse.redhat.com", dataPipelineCRName, testNamespace); err != nil {
-			t.Error(err)
-		}
-		t.Log("pipeline successfully reconciled after chunking config change")
-
-		if err := operatorUtils.WaitForResourceReady(ctx, v1alpha1.ChunksGeneratorCondition, "chunksgenerators.operator.dataverse.redhat.com", dataPipelineCRName+"-chunk", testNamespace); err != nil {
-			t.Error(err)
-		}
-		t.Log("ChunksGenerator successfully reconciled after config change")
 
 		return ctx
 	})
@@ -542,7 +441,10 @@ func TestUnstructuredDataLoad(t *testing.T) {
 		}
 
 		file1 := "pdflatex-4-pages.pdf"
-		hashTestFile2Key := fmt.Sprintf("%s/pdflatex-outline.pdf", dataPipelineCRName)
+		// A retained embedding from the initial upload must not satisfy the wait.
+		file2 := "hash-test-" + operatorUtils.RandomStringGenerator(12) + ".pdf"
+		hashTestFile2Key := dataPipelineCRName + "/" + file2
+		file2DestKey := destinationPrefix + "/stages/embed/" + file2 + ".json"
 
 		t.Log("find existing file1 in destination and record hash/timestamp")
 		file1DestKey, err := operatorUtils.FindDestinationKey(ctx, destS3Client, unstructuredBucketName, destinationPrefix, file1)
@@ -575,6 +477,22 @@ func TestUnstructuredDataLoad(t *testing.T) {
 			t.Fatalf("pipeline not ready after file2: %v", err)
 		}
 
+		// Pipeline readiness only confirms that stage resources exist.
+		if err := apimachinerywait.PollUntilContextTimeout(ctx, 5*time.Second, 5*time.Minute, true,
+			func(ctx context.Context) (bool, error) {
+				_, err := destS3Client.HeadObject(ctx, &s3.HeadObjectInput{
+					Bucket: aws.String(unstructuredBucketName),
+					Key:    aws.String(file2DestKey),
+				})
+				var missing *types.NotFound
+				if errors.As(err, &missing) {
+					return false, nil
+				}
+				return err == nil, err
+			}); err != nil {
+			t.Fatalf("waiting for destination embedding %s: %v", file2DestKey, err)
+		}
+
 		t.Log("verify file1 was not re-uploaded")
 		headAfter, err := operatorUtils.GetS3ObjectMetadata(ctx, destS3Client, unstructuredBucketName, file1DestKey)
 		if err != nil {
@@ -587,7 +505,9 @@ func TestUnstructuredDataLoad(t *testing.T) {
 		if !headAfter.LastModified.Equal(headBefore.LastModified) {
 			t.Errorf("file1 re-uploaded when file2 added: time %v -> %v", headBefore.LastModified, headAfter.LastModified)
 		}
-		t.Log("Verified file1 was not re-uploaded after file2 upload")
+		if !t.Failed() {
+			t.Log("Verified file1 was not re-uploaded after file2 upload")
+		}
 
 		return ctx
 	})
@@ -645,6 +565,105 @@ func TestUnstructuredDataLoad(t *testing.T) {
 		}
 		t.Logf("file1 hash changed: %s -> %s", headBefore.ChecksumSHA256, headAfter.ChecksumSHA256)
 		t.Log("Verified file1 was re-uploaded after content change")
+
+		return ctx
+	})
+
+	// Config changes can regenerate existing embeddings asynchronously. Run them after the hash checks.
+	feature.Assess("Will change docling config and verify re-processing", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+		doclingConfig := &v1alpha1.DoclingConfig{
+			FromFormats:             []string{"pdf", "docx", "pptx", "xlsx"},
+			ImageExportMode:         "embedded",
+			OCRPreset:               "auto",
+			OCRLang:                 []string{"en"},
+			PDFBackend:              "docling_parse",
+			Pipeline:                "standard",
+			TableMode:               "fast",
+			DoPictureDescription:    boolPtr(false),
+			DoPictureClassification: boolPtr(false),
+		}
+
+		// fetch the latest version of the pipeline CR
+		unstructuredDataPipelineCR := &v1alpha1.UnstructuredDataPipeline{}
+		if err := kubeClient.Resources().Get(ctx, dataPipelineCRName, testNamespace, unstructuredDataPipelineCR); err != nil {
+			t.Error(err)
+		}
+
+		// update the document processor stage config
+		for i, stage := range unstructuredDataPipelineCR.Spec.Stages {
+			if stage.Type == v1alpha1.StageTypeDocumentProcessor {
+				unstructuredDataPipelineCR.Spec.Stages[i].DocumentProcessorConfig.DoclingConfig = *doclingConfig
+				break
+			}
+		}
+		if err := kubeClient.Resources().WithNamespace(testNamespace).Update(ctx, unstructuredDataPipelineCR); err != nil {
+			t.Error(err)
+		}
+		t.Log("successfully updated the docling config in the pipeline CR")
+
+		// wait for pipeline and downstream stages to re-reconcile
+		if err := operatorUtils.WaitForResourceReady(ctx, v1alpha1.UnstructuredDataPipelineCondition, "unstructureddatapipelines.operator.dataverse.redhat.com", dataPipelineCRName, testNamespace); err != nil {
+			t.Error(err)
+		}
+		t.Log("pipeline successfully reconciled after docling config change")
+
+		// verify the config change was propagated to the child CR
+		dpCR := &v1alpha1.DocumentProcessor{}
+		if err := kubeClient.Resources(testNamespace).Get(
+			ctx, dataPipelineCRName+"-convert", testNamespace, dpCR,
+		); err != nil {
+			t.Error(err)
+		}
+		if dpCR.Spec.DocumentProcessorConfig.DoclingConfig.TableMode != "fast" {
+			t.Errorf("expected table_mode fast, got %s",
+				dpCR.Spec.DocumentProcessorConfig.DoclingConfig.TableMode)
+		}
+		t.Log("DocumentProcessor config change propagated successfully")
+
+		return ctx
+	})
+
+	feature.Assess("Will change chunking config and verify re-processing", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+		chunkingConfig := &v1alpha1.ChunksGeneratorConfig{
+			Strategy: v1alpha1.ChunkingStrategyMarkdown,
+			MarkdownSplitterConfig: v1alpha1.MarkdownSplitterConfig{
+				ChunkSize:        1500,
+				ChunkOverlap:     300,
+				CodeBlocks:       true,
+				ReferenceLinks:   true,
+				HeadingHierarchy: true,
+				JoinTableRows:    true,
+			},
+		}
+
+		// fetch the latest version of the pipeline CR
+		unstructuredDataPipelineCR := &v1alpha1.UnstructuredDataPipeline{}
+		if err := kubeClient.Resources().Get(ctx, dataPipelineCRName, testNamespace, unstructuredDataPipelineCR); err != nil {
+			t.Error(err)
+		}
+
+		// update the chunks generator stage config
+		for i, stage := range unstructuredDataPipelineCR.Spec.Stages {
+			if stage.Type == v1alpha1.StageTypeChunksGenerator {
+				unstructuredDataPipelineCR.Spec.Stages[i].ChunksGeneratorConfig = chunkingConfig
+				break
+			}
+		}
+		if err := kubeClient.Resources().WithNamespace(testNamespace).Update(ctx, unstructuredDataPipelineCR); err != nil {
+			t.Error(err)
+		}
+		t.Log("successfully updated the chunking config in the pipeline CR")
+
+		// wait for pipeline and downstream stages to re-reconcile
+		if err := operatorUtils.WaitForResourceReady(ctx, v1alpha1.UnstructuredDataPipelineCondition, "unstructureddatapipelines.operator.dataverse.redhat.com", dataPipelineCRName, testNamespace); err != nil {
+			t.Error(err)
+		}
+		t.Log("pipeline successfully reconciled after chunking config change")
+
+		if err := operatorUtils.WaitForResourceReady(ctx, v1alpha1.ChunksGeneratorCondition, "chunksgenerators.operator.dataverse.redhat.com", dataPipelineCRName+"-chunk", testNamespace); err != nil {
+			t.Error(err)
+		}
+		t.Log("ChunksGenerator successfully reconciled after config change")
 
 		return ctx
 	})

@@ -17,6 +17,7 @@ spec:
         s3Config:
           bucket: data-ingestion-bucket
           prefix: documents/
+          sqsQueueURL: https://localhost:4566/000000000000/unstructured-s3-queue
     - name: convert
       type: DocumentProcessor
       dependsOn:
