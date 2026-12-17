@@ -346,104 +346,6 @@ func TestUnstructuredDataLoad(t *testing.T) {
 		return ctx
 	})
 
-	feature.Assess("Will change docling config and verify re-processing", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-		doclingConfig := &v1alpha1.DoclingConfig{
-			FromFormats:             []string{"pdf", "docx", "pptx", "xlsx"},
-			ImageExportMode:         "embedded",
-			OCRPreset:               "auto",
-			OCRLang:                 []string{"en"},
-			PDFBackend:              "docling_parse",
-			Pipeline:                "standard",
-			TableMode:               "fast",
-			DoPictureDescription:    boolPtr(false),
-			DoPictureClassification: boolPtr(false),
-		}
-
-		// fetch the latest version of the pipeline CR
-		unstructuredDataPipelineCR := &v1alpha1.UnstructuredDataPipeline{}
-		if err := kubeClient.Resources().Get(ctx, dataPipelineCRName, testNamespace, unstructuredDataPipelineCR); err != nil {
-			t.Error(err)
-		}
-
-		// update the document processor stage config
-		for i, stage := range unstructuredDataPipelineCR.Spec.Stages {
-			if stage.Type == v1alpha1.StageTypeDocumentProcessor {
-				unstructuredDataPipelineCR.Spec.Stages[i].DocumentProcessorConfig.DoclingConfig = *doclingConfig
-				break
-			}
-		}
-		if err := kubeClient.Resources().WithNamespace(testNamespace).Update(ctx, unstructuredDataPipelineCR); err != nil {
-			t.Error(err)
-		}
-		t.Log("successfully updated the docling config in the pipeline CR")
-
-		// wait for pipeline and downstream stages to re-reconcile
-		if err := operatorUtils.WaitForResourceReady(ctx, v1alpha1.UnstructuredDataPipelineCondition, "unstructureddatapipelines.operator.dataverse.redhat.com", dataPipelineCRName, testNamespace); err != nil {
-			t.Error(err)
-		}
-		t.Log("pipeline successfully reconciled after docling config change")
-
-		// verify the config change was propagated to the child CR
-		dpCR := &v1alpha1.DocumentProcessor{}
-		if err := kubeClient.Resources(testNamespace).Get(
-			ctx, dataPipelineCRName+"-convert", testNamespace, dpCR,
-		); err != nil {
-			t.Error(err)
-		}
-		if dpCR.Spec.DocumentProcessorConfig.DoclingConfig.TableMode != "fast" {
-			t.Errorf("expected table_mode fast, got %s",
-				dpCR.Spec.DocumentProcessorConfig.DoclingConfig.TableMode)
-		}
-		t.Log("DocumentProcessor config change propagated successfully")
-
-		return ctx
-	})
-
-	feature.Assess("Will change chunking config and verify re-processing", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-		chunkingConfig := &v1alpha1.ChunksGeneratorConfig{
-			Strategy: v1alpha1.ChunkingStrategyMarkdown,
-			MarkdownSplitterConfig: v1alpha1.MarkdownSplitterConfig{
-				ChunkSize:        1500,
-				ChunkOverlap:     300,
-				CodeBlocks:       true,
-				ReferenceLinks:   true,
-				HeadingHierarchy: true,
-				JoinTableRows:    true,
-			},
-		}
-
-		// fetch the latest version of the pipeline CR
-		unstructuredDataPipelineCR := &v1alpha1.UnstructuredDataPipeline{}
-		if err := kubeClient.Resources().Get(ctx, dataPipelineCRName, testNamespace, unstructuredDataPipelineCR); err != nil {
-			t.Error(err)
-		}
-
-		// update the chunks generator stage config
-		for i, stage := range unstructuredDataPipelineCR.Spec.Stages {
-			if stage.Type == v1alpha1.StageTypeChunksGenerator {
-				unstructuredDataPipelineCR.Spec.Stages[i].ChunksGeneratorConfig = chunkingConfig
-				break
-			}
-		}
-		if err := kubeClient.Resources().WithNamespace(testNamespace).Update(ctx, unstructuredDataPipelineCR); err != nil {
-			t.Error(err)
-		}
-		t.Log("successfully updated the chunking config in the pipeline CR")
-
-		// wait for pipeline and downstream stages to re-reconcile
-		if err := operatorUtils.WaitForResourceReady(ctx, v1alpha1.UnstructuredDataPipelineCondition, "unstructureddatapipelines.operator.dataverse.redhat.com", dataPipelineCRName, testNamespace); err != nil {
-			t.Error(err)
-		}
-		t.Log("pipeline successfully reconciled after chunking config change")
-
-		if err := operatorUtils.WaitForResourceReady(ctx, v1alpha1.ChunksGeneratorCondition, "chunksgenerators.operator.dataverse.redhat.com", dataPipelineCRName+"-chunk", testNamespace); err != nil {
-			t.Error(err)
-		}
-		t.Log("ChunksGenerator successfully reconciled after config change")
-
-		return ctx
-	})
-
 	feature.Assess("patch pipeline destination to S3 and verify embeddings in result bucket", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
 		embedOutput, err := sourceS3Client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
 			Bucket: aws.String(unstructuredDataStorageBucketName),
@@ -603,7 +505,9 @@ func TestUnstructuredDataLoad(t *testing.T) {
 		if !headAfter.LastModified.Equal(headBefore.LastModified) {
 			t.Errorf("file1 re-uploaded when file2 added: time %v -> %v", headBefore.LastModified, headAfter.LastModified)
 		}
-		t.Log("Verified file1 was not re-uploaded after file2 upload")
+		if !t.Failed() {
+			t.Log("Verified file1 was not re-uploaded after file2 upload")
+		}
 
 		return ctx
 	})
@@ -661,6 +565,105 @@ func TestUnstructuredDataLoad(t *testing.T) {
 		}
 		t.Logf("file1 hash changed: %s -> %s", headBefore.ChecksumSHA256, headAfter.ChecksumSHA256)
 		t.Log("Verified file1 was re-uploaded after content change")
+
+		return ctx
+	})
+
+	// Config changes can regenerate existing embeddings asynchronously. Run them after the hash checks.
+	feature.Assess("Will change docling config and verify re-processing", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+		doclingConfig := &v1alpha1.DoclingConfig{
+			FromFormats:             []string{"pdf", "docx", "pptx", "xlsx"},
+			ImageExportMode:         "embedded",
+			OCRPreset:               "auto",
+			OCRLang:                 []string{"en"},
+			PDFBackend:              "docling_parse",
+			Pipeline:                "standard",
+			TableMode:               "fast",
+			DoPictureDescription:    boolPtr(false),
+			DoPictureClassification: boolPtr(false),
+		}
+
+		// fetch the latest version of the pipeline CR
+		unstructuredDataPipelineCR := &v1alpha1.UnstructuredDataPipeline{}
+		if err := kubeClient.Resources().Get(ctx, dataPipelineCRName, testNamespace, unstructuredDataPipelineCR); err != nil {
+			t.Error(err)
+		}
+
+		// update the document processor stage config
+		for i, stage := range unstructuredDataPipelineCR.Spec.Stages {
+			if stage.Type == v1alpha1.StageTypeDocumentProcessor {
+				unstructuredDataPipelineCR.Spec.Stages[i].DocumentProcessorConfig.DoclingConfig = *doclingConfig
+				break
+			}
+		}
+		if err := kubeClient.Resources().WithNamespace(testNamespace).Update(ctx, unstructuredDataPipelineCR); err != nil {
+			t.Error(err)
+		}
+		t.Log("successfully updated the docling config in the pipeline CR")
+
+		// wait for pipeline and downstream stages to re-reconcile
+		if err := operatorUtils.WaitForResourceReady(ctx, v1alpha1.UnstructuredDataPipelineCondition, "unstructureddatapipelines.operator.dataverse.redhat.com", dataPipelineCRName, testNamespace); err != nil {
+			t.Error(err)
+		}
+		t.Log("pipeline successfully reconciled after docling config change")
+
+		// verify the config change was propagated to the child CR
+		dpCR := &v1alpha1.DocumentProcessor{}
+		if err := kubeClient.Resources(testNamespace).Get(
+			ctx, dataPipelineCRName+"-convert", testNamespace, dpCR,
+		); err != nil {
+			t.Error(err)
+		}
+		if dpCR.Spec.DocumentProcessorConfig.DoclingConfig.TableMode != "fast" {
+			t.Errorf("expected table_mode fast, got %s",
+				dpCR.Spec.DocumentProcessorConfig.DoclingConfig.TableMode)
+		}
+		t.Log("DocumentProcessor config change propagated successfully")
+
+		return ctx
+	})
+
+	feature.Assess("Will change chunking config and verify re-processing", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+		chunkingConfig := &v1alpha1.ChunksGeneratorConfig{
+			Strategy: v1alpha1.ChunkingStrategyMarkdown,
+			MarkdownSplitterConfig: v1alpha1.MarkdownSplitterConfig{
+				ChunkSize:        1500,
+				ChunkOverlap:     300,
+				CodeBlocks:       true,
+				ReferenceLinks:   true,
+				HeadingHierarchy: true,
+				JoinTableRows:    true,
+			},
+		}
+
+		// fetch the latest version of the pipeline CR
+		unstructuredDataPipelineCR := &v1alpha1.UnstructuredDataPipeline{}
+		if err := kubeClient.Resources().Get(ctx, dataPipelineCRName, testNamespace, unstructuredDataPipelineCR); err != nil {
+			t.Error(err)
+		}
+
+		// update the chunks generator stage config
+		for i, stage := range unstructuredDataPipelineCR.Spec.Stages {
+			if stage.Type == v1alpha1.StageTypeChunksGenerator {
+				unstructuredDataPipelineCR.Spec.Stages[i].ChunksGeneratorConfig = chunkingConfig
+				break
+			}
+		}
+		if err := kubeClient.Resources().WithNamespace(testNamespace).Update(ctx, unstructuredDataPipelineCR); err != nil {
+			t.Error(err)
+		}
+		t.Log("successfully updated the chunking config in the pipeline CR")
+
+		// wait for pipeline and downstream stages to re-reconcile
+		if err := operatorUtils.WaitForResourceReady(ctx, v1alpha1.UnstructuredDataPipelineCondition, "unstructureddatapipelines.operator.dataverse.redhat.com", dataPipelineCRName, testNamespace); err != nil {
+			t.Error(err)
+		}
+		t.Log("pipeline successfully reconciled after chunking config change")
+
+		if err := operatorUtils.WaitForResourceReady(ctx, v1alpha1.ChunksGeneratorCondition, "chunksgenerators.operator.dataverse.redhat.com", dataPipelineCRName+"-chunk", testNamespace); err != nil {
+			t.Error(err)
+		}
+		t.Log("ChunksGenerator successfully reconciled after config change")
 
 		return ctx
 	})
