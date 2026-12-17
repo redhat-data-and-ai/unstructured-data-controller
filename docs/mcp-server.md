@@ -276,7 +276,7 @@ Every tool is reached over `POST <MCP_PUBLIC_URL>/mcp` with a Bearer token. Acce
 ```
 list_unstructured_data_pipelines_for_user   <- get pipeline name
          |
-get_chunks_for_embeddings                   <- search by query
+search_chunks                               <- search by meaning, exact terms, or both
          |  (optional)
 get_processed_document                      <- full markdown document
          |  (optional)
@@ -386,11 +386,59 @@ The text block wrapping the array carries two notes when they apply: a `NOTE:` t
 4. If confident, agent calls `get_chunks_for_embeddings` with the resolved `pipeline_name`; the Snowflake database, schema, and table are resolved server-side from the pipeline.
 5. If ambiguous (multiple pipelines could match), agent asks the user to clarify.
 
+### `search_chunks`
+
+One tool for three kinds of chunk search, chosen with `search_type`:
+
+- `semantic` (default): cosine similarity against an embedded `query`. Paged with `offset`. No reranking. With `min_score`, only chunks at or above that similarity are returned, so paging until `has_more` is false collects every chunk above the threshold.
+- `keyword`: exact terms and regular expressions. Reads the pipeline's chunks table, which also holds chunks never embedded, so it can return every match; page with `offset` until `has_more` is false. If the pipeline has no chunks query config it searches the embeddings table and says so in `notes`.
+- `hybrid`: runs a semantic and a keyword search in parallel and merges them without duplicates. Chunks both found come first, then the two alternate. Top results only: no paging.
+
+**Request:**
+
+| Parameter          | Type    | Required             | Description |
+| ------------------ | ------- | -------------------- | ----------- |
+| `pipeline_name`    | string  | Yes                  | Name of the UnstructuredDataPipeline. |
+| `search_type`      | string  | No                   | `semantic` (default), `keyword` or `hybrid`. |
+| `query`            | string  | semantic, hybrid     | Natural-language text to embed. Refused for `keyword`. |
+| `min_score`        | number  | No                   | Semantic only: cosine similarity floor, from -1 to 1. Refused for `keyword` and `hybrid`. Scores depend on the query, so calibrate a threshold rather than reusing one across queries. |
+| `keywords`         | array   | keyword, hybrid      | Up to 20 entries of `{"term": string, "regex": string}`; each needs a term, a regex or both. Refused for `semantic`. |
+| `file_path_filter` | string  | No                   | Glob pattern scoping the search to matching files. |
+| `limit`            | integer | No                   | Chunks per call. Defaults to 10, capped at 100. |
+| `offset`           | integer | No                   | Chunks to skip, for paging `semantic` and `keyword`. Refused for `hybrid`. |
+
+**Keyword matching.** A `term` matches as a case-insensitive substring, so `repo` also matches `report`. A `regex` is case-insensitive and matches if it occurs anywhere in the chunk; it must be valid RE2 (no backreferences or lookaround) and at most 256 characters. An entry with both matches a chunk that contains the term or matches the regex, and counts once towards the entries matched. A chunk matches if it matches any entry, and chunks matching more entries rank first, then chunks with more occurrences. For whole words, use a regex such as `(^|[^[:alnum:]])word([^[:alnum:]]|$)`.
+
+```json
+{
+  "pipeline_name": "docs",
+  "search_type": "keyword",
+  "keywords": [
+    {"term": "password", "regex": "password\\s*[:=]"},
+    {"term": "ERR_4031"},
+    {"regex": "[A-Z]{2}\\d{2}[A-Z0-9]{11,30}"}
+  ]
+}
+```
+
+**Response:** unlike the other tools, the text block is the JSON object alone, with no summary line.
+
+| Field           | Type    | Description |
+| --------------- | ------- | ----------- |
+| `search_type`   | string  | The search that ran. |
+| `chunks`        | array   | Chunk objects as for `get_chunks_for_embeddings`, best first. `score` is absent on chunks only keyword search found; `keyword_matches` counts the entries a chunk matched; in hybrid results `matched_by` lists `semantic`, `keyword` or both. |
+| `total_matches` | integer | Keyword only: matching chunks across all pages (chunks, not files). |
+| `has_more`      | boolean | Semantic and keyword: whether another page exists. |
+| `next_offset`   | integer | The `offset` for the next page, present when `has_more` is true. |
+| `notes`         | array   | Present when a result is partial: a hybrid leg failed, keyword search fell back to the embeddings table, or `limit` was clamped. |
+
+Duplicate rows of a chunk, which a rewritten file can leave in a table, are collapsed in every mode. Search terms are never logged, failures are reported without the underlying error text, and each Snowflake query is stopped after 30 seconds.
+
 ### `get_processed_document`
 
 Retrieves the processed document output (full Markdown from the pipeline's DocumentProcessor stage). Returns up to 20 documents per call.
 
-Use this when chunks from `get_chunks_for_embeddings` don't provide enough context (for example, to follow up with the `file_id` of the top matching chunk).
+Use this when chunks from `search_chunks` or `get_chunks_for_embeddings` don't provide enough context (for example, to follow up with the `file_id` of the top matching chunk).
 
 **Request:** `file_id` or `file_path_filter` is required; `file_id` wins when both are given.
 
@@ -597,6 +645,7 @@ cmd/unstructured-data-mcp-server/
 internal/mcp/tools/
   list_pipelines.go         ← list_unstructured_data_pipelines_for_user tool
   get_chunks.go             ← get_chunks_for_embeddings tool
+  search_chunks.go          ← search_chunks tool
   get_processed_document.go ← get_processed_document tool
   get_citation_image.go     ← get_citation_image tool
 

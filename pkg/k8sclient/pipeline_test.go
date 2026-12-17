@@ -515,3 +515,61 @@ func TestGetFileStatusQueryConfig(t *testing.T) {
 	require.ErrorIs(t, err, ErrPipelineNotFound)
 	assert.Nil(t, cfg)
 }
+
+// A caller falls back to another stage's table only when the pipeline lacks
+// the asked-for config, so that case needs its own sentinel and a missing
+// pipeline must not match it.
+func TestGetPipelineQueryConfig(t *testing.T) {
+	const namespace = "pipelines"
+	t.Setenv("UNSTRUCTURED_DATA_CONTROLLER_NAMESPACE", namespace)
+	pipeline := pipelineWithStages(
+		snowflakeStage("embeddings", operatorv1alpha1.StageTypeVectorEmbeddingsGenerator, "EMBEDDINGS_MV"))
+	pipeline.Name = "docs"
+	pipeline.Namespace = namespace
+	k8sClient := &Client{client: objectReader{pipeline: pipeline}}
+
+	tests := []struct {
+		name         string
+		pipelineName string
+		stageType    operatorv1alpha1.StageType
+		want         *QueryConfig
+		wantErr      error
+		wantNotErr   error
+	}{
+		{
+			name:         "a configured stage resolves to its table",
+			pipelineName: "docs",
+			stageType:    operatorv1alpha1.StageTypeVectorEmbeddingsGenerator,
+			want:         &QueryConfig{Database: "docs-db", Schema: "public", Table: "EMBEDDINGS_MV"},
+		},
+		{
+			name:         "a stage without a query config is ErrNoQueryConfig",
+			pipelineName: "docs",
+			stageType:    operatorv1alpha1.StageTypeChunksGenerator,
+			wantErr:      ErrNoQueryConfig,
+		},
+		{
+			name:         "a missing pipeline is not ErrNoQueryConfig",
+			pipelineName: "absent",
+			stageType:    operatorv1alpha1.StageTypeChunksGenerator,
+			wantNotErr:   ErrNoQueryConfig,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			queryConfig, err := k8sClient.GetPipelineQueryConfig(context.Background(), tt.pipelineName, tt.stageType)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			if tt.wantNotErr != nil {
+				require.Error(t, err)
+				assert.NotErrorIs(t, err, tt.wantNotErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, queryConfig)
+		})
+	}
+}
