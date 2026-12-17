@@ -402,12 +402,12 @@ One tool for three kinds of chunk search, chosen with `search_type`:
 | `search_type`      | string  | No                   | `semantic` (default), `keyword` or `hybrid`. |
 | `query`            | string  | semantic, hybrid     | Natural-language text to embed. Refused for `keyword`. |
 | `min_score`        | number  | No                   | Semantic only: cosine similarity floor, from -1 to 1. Refused for `keyword` and `hybrid`. Scores depend on the query, so calibrate a threshold rather than reusing one across queries. |
-| `keywords`         | array   | keyword, hybrid      | Up to 20 entries of `{"term": string, "regex": string}`; each needs a term, a regex or both. Refused for `semantic`. |
+| `keywords`         | array   | keyword, hybrid      | Up to 20 distinct entries of `{"term": string, "regex": string}` (at most 40 sent, before duplicates are dropped); each needs a term, a regex or both. Refused for `semantic`. |
 | `file_path_filter` | string  | No                   | Glob pattern scoping the search to matching files. |
 | `limit`            | integer | No                   | Chunks per call. Defaults to 10, capped at 100. |
 | `offset`           | integer | No                   | Chunks to skip, for paging `semantic` and `keyword`. Refused for `hybrid`. |
 
-**Keyword matching.** A `term` matches as a case-insensitive substring, so `repo` also matches `report`. A `regex` is case-insensitive and matches if it occurs anywhere in the chunk; it must be valid RE2 (no backreferences or lookaround) and at most 256 characters. An entry with both matches a chunk that contains the term or matches the regex, and counts once towards the entries matched. A chunk matches if it matches any entry, and chunks matching more entries rank first, then chunks with more occurrences. For whole words, use a regex such as `(^|[^[:alnum:]])word([^[:alnum:]]|$)`.
+**Keyword matching.** A `term` matches as a case-insensitive substring, so `repo` also matches `report`. A `regex` is case-insensitive and matches if it occurs anywhere in the chunk; it uses Snowflake's regex syntax, POSIX extended plus `\d`, `\s`, `\w` and `\b`, and is at most 256 characters. Patterns using `(?...)` groups or flags, lazy quantifiers (`*?`, `+?`, `??`), backreferences, lookaround, `\p`, `\A`, `\z` or `\Q` are refused before the query runs. An entry with both matches a chunk that contains the term or matches the regex, and counts once towards the entries matched. A chunk matches if it matches any entry, and chunks matching more entries rank first, then chunks with more occurrences. For whole words, use a regex such as `(^|[^[:alnum:]])word([^[:alnum:]]|$)`.
 
 ```json
 {
@@ -427,10 +427,10 @@ One tool for three kinds of chunk search, chosen with `search_type`:
 | --------------- | ------- | ----------- |
 | `search_type`   | string  | The search that ran. |
 | `chunks`        | array   | Chunk objects as for `get_chunks_for_embeddings`, best first. `score` is absent on chunks only keyword search found; `keyword_matches` counts the entries a chunk matched; in hybrid results `matched_by` lists `semantic`, `keyword` or both. |
-| `total_matches` | integer | Keyword only: matching chunks across all pages (chunks, not files). |
+| `total_matches` | integer | Keyword only: matching chunks across all pages (chunks, not files). Absent on a page past the last match, which carries a note instead. |
 | `has_more`      | boolean | Semantic and keyword: whether another page exists. |
 | `next_offset`   | integer | The `offset` for the next page, present when `has_more` is true. |
-| `notes`         | array   | Present when a result is partial: a hybrid leg failed, keyword search fell back to the embeddings table, or `limit` was clamped. |
+| `notes`         | array   | Present when a result is partial: a hybrid leg failed, keyword search fell back to the embeddings table, `offset` was past the last match, or `limit` was clamped. |
 
 Duplicate rows of a chunk, which a rewritten file can leave in a table, are collapsed in every mode. Search terms are never logged, failures are reported without the underlying error text, and each Snowflake query is stopped after 30 seconds.
 

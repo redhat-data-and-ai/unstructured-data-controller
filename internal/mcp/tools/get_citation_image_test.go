@@ -17,13 +17,16 @@ limitations under the License.
 package tools
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/docling"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/snowflake"
 )
 
 func TestCitedPages(t *testing.T) {
@@ -168,6 +171,96 @@ func TestCitationMode(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, test.want, got)
+		})
+	}
+}
+
+// fakeChunkLookup answers each view from canned rows and records which views
+// were asked, so the fallback order is visible.
+type fakeChunkLookup struct {
+	embeddingsChunk *snowflake.ChunkResult
+	embeddingsErr   error
+	chunksChunk     *snowflake.ChunkResult
+	chunksErr       error
+
+	asked []string
+}
+
+func (f *fakeChunkLookup) inEmbeddings(context.Context, snowflake.Table, string) (*snowflake.ChunkResult, error) {
+	f.asked = append(f.asked, "embeddings")
+	return f.embeddingsChunk, f.embeddingsErr
+}
+
+func (f *fakeChunkLookup) inChunks(context.Context, snowflake.Table, string) (*snowflake.ChunkResult, error) {
+	f.asked = append(f.asked, "chunks")
+	return f.chunksChunk, f.chunksErr
+}
+
+func TestFindCitationChunk(t *testing.T) {
+	embeddingsTable := snowflake.Table{Database: "DOCS_DB", Schema: "MARTS", Name: "EMBEDDINGS_MV"}
+	chunksTable := &snowflake.Table{Database: "DOCS_DB", Schema: "MARTS", Name: "CHUNKS_MV"}
+	embedded := &snowflake.ChunkResult{ChunkID: "guide.pdf#4", ChunkText: "embedded"}
+	neverEmbedded := &snowflake.ChunkResult{ChunkID: "guide.pdf#7", ChunkText: "refused by the model"}
+
+	tests := []struct {
+		name      string
+		lookup    *fakeChunkLookup
+		chunks    *snowflake.Table
+		want      *snowflake.ChunkResult
+		wantAsked []string
+		wantErr   string
+	}{
+		{
+			name:      "an embedded chunk is found without asking the chunks view",
+			lookup:    &fakeChunkLookup{embeddingsChunk: embedded},
+			chunks:    chunksTable,
+			want:      embedded,
+			wantAsked: []string{"embeddings"},
+		},
+		{
+			name:      "a chunk never embedded is found in the chunks view",
+			lookup:    &fakeChunkLookup{chunksChunk: neverEmbedded},
+			chunks:    chunksTable,
+			want:      neverEmbedded,
+			wantAsked: []string{"embeddings", "chunks"},
+		},
+		{
+			name:      "without a chunks view a missing chunk is nil",
+			lookup:    &fakeChunkLookup{},
+			wantAsked: []string{"embeddings"},
+		},
+		{
+			name:      "a chunk in neither view is nil",
+			lookup:    &fakeChunkLookup{},
+			chunks:    chunksTable,
+			wantAsked: []string{"embeddings", "chunks"},
+		},
+		{
+			name:      "an embeddings lookup failure is not treated as absence",
+			lookup:    &fakeChunkLookup{embeddingsErr: errors.New("warehouse suspended"), chunksChunk: neverEmbedded},
+			chunks:    chunksTable,
+			wantAsked: []string{"embeddings"},
+			wantErr:   "looking up chunk in the embeddings view: warehouse suspended",
+		},
+		{
+			name:      "a chunks lookup failure is reported",
+			lookup:    &fakeChunkLookup{chunksErr: errors.New("not authorized")},
+			chunks:    chunksTable,
+			wantAsked: []string{"embeddings", "chunks"},
+			wantErr:   "looking up chunk in the chunks view: not authorized",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := findCitationChunk(context.Background(), tt.lookup, embeddingsTable, tt.chunks, "guide.pdf#7")
+			assert.Equal(t, tt.wantAsked, tt.lookup.asked)
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

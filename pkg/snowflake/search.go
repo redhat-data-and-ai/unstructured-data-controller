@@ -168,9 +168,44 @@ func selectColumns(source ChunkSource) string {
 }
 
 // chunkKeyExpression identifies a chunk for deduplication. A row written
-// before chunk IDs existed has none, so it falls back to file and position.
+// before chunk IDs existed has none; its path and position are what its ID
+// would have been. FILE_ID is only the last resort, since for some sources it
+// is a bare file-name stem that two files can share.
 func chunkKeyExpression(source ChunkSource) string {
-	return "COALESCE(" + source.chunkIDExpression() + ", FILE_ID || '#' || CHUNK_INDEX)"
+	if source == ChunkSourceChunks {
+		return "COALESCE(" + source.chunkIDExpression() + ", FILE_ID || '#' || CHUNK_INDEX)"
+	}
+	return "COALESCE(CHUNK_ID, FILE_PATH || '#' || CHUNK_INDEX, FILE_ID || '#' || CHUNK_INDEX)"
+}
+
+// chunkByIDQuery selects the chunk whose ID, read or rebuilt per source,
+// equals the bound value.
+func chunkByIDQuery(table Table, source ChunkSource) string {
+	return `SELECT ` + selectColumns(source) + `, 0 AS score FROM ` + table.qualified() +
+		` WHERE ` + source.chunkIDExpression() + ` = ? LIMIT 1`
+}
+
+// GetChunkByIDInChunksView is GetChunkByID against a chunks view, which also
+// holds chunks never embedded but stores no chunk ID, so the ID is rebuilt
+// from FILE_PATH and CHUNK_INDEX. Returns nil when the caller cannot see it.
+func GetChunkByIDInChunksView(
+	ctx context.Context, oauthToken, database, schema, tableName, chunkID string,
+) (*ChunkResult, error) {
+	table := Table{Database: database, Schema: schema, Name: tableName}
+	return queryChunkByID(ctx, oauthToken, table, ChunkSourceChunks, chunkID)
+}
+
+func queryChunkByID(
+	ctx context.Context, oauthToken string, table Table, source ChunkSource, chunkID string,
+) (*ChunkResult, error) {
+	chunks, err := queryRows[ChunkResult](ctx, oauthToken, chunkByIDQuery(table, source), chunkID)
+	if err != nil {
+		return nil, err
+	}
+	if len(chunks) == 0 {
+		return nil, nil
+	}
+	return &promoteVariants(chunks)[0], nil
 }
 
 func buildVectorSearchQuery(search VectorSearch) (string, []any, error) {

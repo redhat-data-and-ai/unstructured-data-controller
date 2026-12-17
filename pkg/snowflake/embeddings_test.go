@@ -32,7 +32,7 @@ import (
 //
 // Computed columns are excluded: queries derive them rather than reading them.
 func TestChunkColumnsMatchTheStruct(t *testing.T) {
-	computed := map[string]bool{"score": true, "keyword_matches": true, "total_matches": true}
+	computed := map[string]bool{"score": true, "keyword_matches": true, "total_matches": true, "chunk_key": true}
 	tagged := map[string]bool{}
 	resultType := reflect.TypeOf(ChunkResult{})
 	for i := range resultType.NumField() {

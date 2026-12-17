@@ -21,15 +21,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/snowflakedb/gosnowflake"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/k8sclient"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/snowflake"
 )
 
@@ -208,6 +211,17 @@ func TestParseSearchRequest(t *testing.T) {
 				PipelineName: "docs", SearchType: "keyword", Keywords: terms(strings.Repeat("a", maxKeywordLength+1)),
 			},
 			wantErr: "keywords entry 0: term must be at most 100 characters",
+		},
+		{
+			name: "too many raw entries are refused before any is validated",
+			args: searchChunksArgs{PipelineName: "docs", SearchType: "keyword", Keywords: func() []keywordArg {
+				copies := make([]keywordArg, maxRawKeywords+1)
+				for i := range copies {
+					copies[i] = keywordArg{Regex: `(.{1,1000}){20}`}
+				}
+				return copies
+			}()},
+			wantErr: "at most 40 keywords entries may be sent, got 41",
 		},
 		{
 			name:    "too many distinct entries are refused",
@@ -426,6 +440,31 @@ func TestRunKeywordSearch(t *testing.T) {
 		assert.Equal(t, intPointer(4), response.NextOffset)
 	})
 
+	t.Run("a page past the last match reports no total, with a note", func(t *testing.T) {
+		searcher := &fakeSearcher{}
+
+		response, err := runChunkSearch(testContext(), request, testTables, searcher, &fakeEmbedder{})
+		require.NoError(t, err)
+
+		assert.Empty(t, response.Chunks)
+		assert.Nil(t, response.TotalMatches, "zero would read as nothing matched")
+		assert.Equal(t, boolPointer(false), response.HasMore)
+		assert.Equal(t, []string{
+			"offset 2 is past the last match, so this page is empty and the total is unknown here. Search again from offset 0 for the total.",
+		}, response.Notes)
+	})
+
+	t.Run("an empty first page really is zero matches", func(t *testing.T) {
+		firstPage := request
+		firstPage.offset = 0
+
+		response, err := runChunkSearch(testContext(), firstPage, testTables, &fakeSearcher{}, &fakeEmbedder{})
+		require.NoError(t, err)
+
+		assert.Equal(t, intPointer(0), response.TotalMatches)
+		assert.Empty(t, response.Notes)
+	})
+
 	t.Run("a warehouse failure is a keyword search failure", func(t *testing.T) {
 		searcher := &fakeSearcher{keywordErr: errors.New("statement aborted")}
 
@@ -435,7 +474,17 @@ func TestRunKeywordSearch(t *testing.T) {
 }
 
 func TestRunHybridSearch(t *testing.T) {
-	request := searchRequest{searchType: searchTypeHybrid, query: "outage", keywords: []snowflake.KeywordTerm{{Term: "INC-1"}}, limit: 3}
+	request := searchRequest{
+		searchType: searchTypeHybrid, query: "outage", keywords: []snowflake.KeywordTerm{{Term: "INC-1"}},
+		filePattern: "docs/%", limit: 3,
+	}
+	wantVector := snowflake.VectorSearch{
+		Table: testTables.embeddings, VectorLiteral: "[0.1]", FilePattern: "docs/%", Limit: 3,
+	}
+	wantKeyword := snowflake.KeywordSearch{
+		Table: testTables.keyword, Source: snowflake.ChunkSourceChunks,
+		Terms: []snowflake.KeywordTerm{{Term: "INC-1"}}, FilePattern: "docs/%", Limit: 3,
+	}
 
 	tests := []struct {
 		name      string
@@ -498,9 +547,13 @@ func TestRunHybridSearch(t *testing.T) {
 			assert.Nil(t, response.NextOffset)
 			assert.Nil(t, response.TotalMatches)
 
-			require.Len(t, tt.searcher.gotKeywords, 1)
-			assert.Equal(t, 3, tt.searcher.gotKeywords[0].Limit, "each leg fetches the page size, with no probe row")
-			assert.Zero(t, tt.searcher.gotKeywords[0].Offset)
+			// Each leg fetches the page size from the first row, with no probe row.
+			assert.Equal(t, []snowflake.KeywordSearch{wantKeyword}, tt.searcher.gotKeywords)
+			if tt.embedder.err == nil {
+				assert.Equal(t, []snowflake.VectorSearch{wantVector}, tt.searcher.gotVector)
+			} else {
+				assert.Empty(t, tt.searcher.gotVector, "no vector query runs without an embedding")
+			}
 		})
 	}
 }
@@ -559,6 +612,20 @@ func TestMergeHybrid(t *testing.T) {
 		assert.Equal(t, []string{searchTypeSemantic, searchTypeKeyword}, merged[0].MatchedBy)
 	})
 
+	t.Run("the SQL's chunk key decides identity, so a legacy row matches its keyword hit", func(t *testing.T) {
+		semanticChunks := []snowflake.ChunkResult{{FileID: "install", ChunkIndex: "3", ChunkKey: "docs/install.md#3"}}
+		keywordChunks := []snowflake.ChunkResult{
+			{FileID: "install", ChunkIndex: "3", ChunkID: "docs/install.md#3", ChunkKey: "docs/install.md#3"},
+			{FileID: "install", ChunkIndex: "3", ChunkID: "guides/install.md#3", ChunkKey: "guides/install.md#3"},
+		}
+
+		merged := mergeHybrid(semanticChunks, keywordChunks, 10)
+
+		require.Len(t, merged, 2, "files sharing a stem stay distinct")
+		assert.Equal(t, []string{searchTypeSemantic, searchTypeKeyword}, merged[0].MatchedBy)
+		assert.Equal(t, "guides/install.md#3", merged[1].ChunkKey)
+	})
+
 	t.Run("both legs empty is an empty list", func(t *testing.T) {
 		assert.Empty(t, mergeHybrid(nil, nil, 10))
 	})
@@ -576,6 +643,21 @@ func TestSearchErrorMessage(t *testing.T) {
 			want: "Error: the search took longer than 30s and was stopped. Narrow it with file_path_filter, more specific terms or simpler regexes.",
 		},
 		{
+			name: "an embedding timeout is an embedding failure, not a slow query",
+			err:  fmt.Errorf("%w: %w", errQueryEmbedding, &url.Error{Op: "Post", URL: "http://embed", Err: context.DeadlineExceeded}),
+			want: "Error: the query could not be embedded for semantic search. This is not the same as no matches, so it is worth retrying.",
+		},
+		{
+			name: "a table the caller cannot read is permanent",
+			err:  fmt.Errorf("%w: query failed: %w", errKeywordSearch, &gosnowflake.SnowflakeError{Number: 2003, SQLState: "42S02"}),
+			want: "Error: this pipeline's search tables do not exist or you are not authorized to read them. Retrying will not help.",
+		},
+		{
+			name: "any other rejection by Snowflake is permanent",
+			err:  fmt.Errorf("%w: query failed: %w", errKeywordSearch, &gosnowflake.SnowflakeError{Number: 1003, SQLState: "42000"}),
+			want: "Error: Snowflake rejected the search (error 1003). Retrying the same search will not help.",
+		},
+		{
 			name: "an embedding failure says so",
 			err:  fmt.Errorf("%w: %w", errQueryEmbedding, errors.New("connection refused")),
 			want: "Error: the query could not be embedded for semantic search. This is not the same as no matches, so it is worth retrying.",
@@ -588,7 +670,7 @@ func TestSearchErrorMessage(t *testing.T) {
 		},
 		{
 			name: "the underlying error is never repeated",
-			err:  fmt.Errorf("%w: SQL compilation error: table DOCS_DB.MARTS.CHUNKS_MV", errKeywordSearch),
+			err:  fmt.Errorf("%w: connection reset: table DOCS_DB.MARTS.CHUNKS_MV", errKeywordSearch),
 			want: "Error: the search failed. This is not the same as no matches, so it is worth retrying.",
 		},
 	}
@@ -601,14 +683,119 @@ func TestSearchErrorMessage(t *testing.T) {
 }
 
 func TestRedactSearchTerms(t *testing.T) {
-	request := searchRequest{query: "salary of Jane", keywords: []snowflake.KeywordTerm{
-		{Term: "4111111111111111"}, {Regex: `AKIA[0-9A-Z]{16}`},
-	}}
+	tests := []struct {
+		name    string
+		request searchRequest
+		message string
+		want    string
+	}{
+		{
+			name: "every term is removed",
+			request: searchRequest{query: "salary of Jane", keywords: []snowflake.KeywordTerm{
+				{Term: "4111111111111111"}, {Regex: `AKIA[0-9A-Z]{16}`},
+			}},
+			message: "Invalid regular expression: 'AKIA[0-9A-Z]{16}' near 4111111111111111 for salary of Jane",
+			want:    "Invalid regular expression: '[redacted]' near [redacted] for [redacted]",
+		},
+		{
+			name: "a term inside a longer one does not leave the rest behind",
+			request: searchRequest{keywords: []snowflake.KeywordTerm{
+				{Term: "password", Regex: `(password|passwd)\s*[:=]\s*hunter2`},
+			}},
+			message: `bad pattern '(password|passwd)\s*[:=]\s*hunter2'`,
+			want:    "bad pattern '[redacted]'",
+		},
+		{
+			name:    "a JSON-escaped echo is removed too",
+			request: searchRequest{query: `say "hello" \ there`},
+			message: `embedding API error: {"input":"say \"hello\" \\ there"}`,
+			want:    `embedding API error: {"input":"[redacted]"}`,
+		},
+	}
 
-	got := redactSearchTerms(
-		"Invalid regular expression: 'AKIA[0-9A-Z]{16}' near 4111111111111111 for salary of Jane", request)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, redactSearchTerms(tt.message, tt.request))
+		})
+	}
+}
 
-	assert.Equal(t, "Invalid regular expression: '[redacted]' near [redacted] for [redacted]", got)
+func TestSearchErrorLogFields(t *testing.T) {
+	request := searchRequest{keywords: []snowflake.KeywordTerm{{Regex: "AKIA[0-9A-Z]{16}"}}}
+
+	t.Run("a Snowflake error is logged by code, never by message", func(t *testing.T) {
+		err := fmt.Errorf("%w: query failed: %w", errKeywordSearch, &gosnowflake.SnowflakeError{
+			Number: 100048, SQLState: "2201B", QueryID: "01b2-query",
+			Message: "Invalid regular expression: 'aKiA[0-9a-z]{16}'",
+		})
+
+		fields := searchErrorLogFields(err, request)
+
+		assert.Equal(t, []any{"snowflake_error_code", 100048, "sql_state", "2201B", "query_id", "01b2-query"}, fields)
+		assert.NotContains(t, fmt.Sprint(fields...), "aKiA", "a differently cased echo must not reach the log")
+	})
+
+	t.Run("any other error is logged redacted", func(t *testing.T) {
+		err := fmt.Errorf("%w: echo AKIA[0-9A-Z]{16}", errQueryEmbedding)
+
+		fields := searchErrorLogFields(err, request)
+
+		assert.Equal(t, []any{"error", "generating query embedding: echo [redacted]"}, fields)
+	})
+}
+
+func TestValidateRegex(t *testing.T) {
+	tests := []struct {
+		name    string
+		pattern string
+		wantErr string
+	}{
+		{name: "an empty pattern is no regex", pattern: ""},
+		{name: "Perl class escapes Snowflake supports", pattern: `ERR-\d{4}\s\w+`},
+		{name: "word boundaries", pattern: `\bpassword\b`},
+		{name: "POSIX bracket classes", pattern: `(^|[^[:alnum:]])token([^[:alnum:]]|$)`},
+		{name: "a plain capturing group with alternation", pattern: `(ERR|WARN)_\d+`},
+		{name: "(? inside a bracket class is literal", pattern: `[(?]+`},
+		{name: "an escaped ( before ? is literal", pattern: `\(\?`},
+		{name: "a ] first in a class is literal", pattern: `[]a]+`},
+		{
+			name: "a non-capturing group", pattern: `(?:ERR|WARN)_\d+`,
+			wantErr: "regex uses a (?...) group or flag, which Snowflake does not support; use a plain (...) group",
+		},
+		{
+			name: "an inline flag", pattern: `(?i)token`,
+			wantErr: "regex uses a (?...) group or flag, which Snowflake does not support; use a plain (...) group",
+		},
+		{
+			name: "a named group", pattern: `(?P<code>\d+)`,
+			wantErr: "regex uses a (?...) group or flag, which Snowflake does not support; use a plain (...) group",
+		},
+		{name: "a lazy star", pattern: `a.*?b`, wantErr: "regex uses a lazy quantifier such as *? or +?, which Snowflake does not support"},
+		{name: "a lazy plus", pattern: `a+?`, wantErr: "regex uses a lazy quantifier such as *? or +?, which Snowflake does not support"},
+		{name: "a lazy question mark", pattern: `ab??`, wantErr: "regex uses a lazy quantifier such as *? or +?, which Snowflake does not support"},
+		{name: "a lazy repeat", pattern: `a{2,3}?`, wantErr: "regex uses a lazy quantifier such as *? or +?, which Snowflake does not support"},
+		{name: "a Unicode class", pattern: `\p{Greek}`, wantErr: `regex uses \p, which Snowflake does not support`},
+		{name: "a Unicode class inside brackets", pattern: `[\pL]`, wantErr: `regex uses \p, which Snowflake does not support`},
+		{name: "a text-start anchor", pattern: `\Afoo`, wantErr: `regex uses \A, which Snowflake does not support`},
+		{name: "a text-end anchor", pattern: `foo\z`, wantErr: `regex uses \z, which Snowflake does not support`},
+		{name: "a literal quote", pattern: `\Qa.b\E`, wantErr: `regex uses \Q, which Snowflake does not support`},
+		{
+			name: "a backreference", pattern: `(a)\1`,
+			wantErr: "regex is not valid: error parsing regexp: invalid escape sequence: `\\1`",
+		},
+		{name: "an overlong pattern", pattern: strings.Repeat("a", maxRegexLength+1), wantErr: "regex must be at most 256 characters"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateRegex(tt.pattern)
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestSearchChunksInputSchemaListsTheSearchTypes(t *testing.T) {
@@ -619,6 +806,11 @@ func TestSearchChunksInputSchemaListsTheSearchTypes(t *testing.T) {
 	require.NotNil(t, searchType)
 	assert.Equal(t, []any{"semantic", "keyword", "hybrid"}, searchType.Enum)
 	assert.JSONEq(t, `"semantic"`, string(searchType.Default))
+
+	keywords := schema.Properties["keywords"]
+	require.NotNil(t, keywords)
+	require.NotNil(t, keywords.MaxItems)
+	assert.Equal(t, maxRawKeywords, *keywords.MaxItems)
 }
 
 // callSearchChunks drives the registered tool through a real MCP session.
@@ -662,13 +854,15 @@ func TestSearchChunksTool(t *testing.T) {
 			resultText(t, result))
 	})
 
-	t.Run("a search_type outside the enum is rejected", func(t *testing.T) {
+	t.Run("a search_type outside the enum is rejected by the schema", func(t *testing.T) {
 		result, err := callSearchChunks(t, map[string]any{
 			"pipeline_name": "docs", "query": "install", "search_type": "fuzzy",
 		})
-		if err == nil {
-			assert.True(t, result.IsError)
-		}
+		require.NoError(t, err)
+		assert.True(t, result.IsError)
+		// The handler's own check never says "enum", so this fails if the
+		// schema stops carrying it.
+		assert.Contains(t, resultText(t, result), "enum")
 	})
 
 	t.Run("valid arguments without a caller token stop at authentication", func(t *testing.T) {
@@ -694,4 +888,120 @@ func TestSearchChunksResponseShape(t *testing.T) {
 	encoded, err = json.Marshal(searchChunksResponse{SearchType: searchTypeHybrid, Chunks: []snowflake.ChunkResult{}})
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"search_type":"hybrid","chunks":[]}`, string(encoded))
+}
+
+type fakeSearchConfigResolver struct {
+	configs *k8sclient.SearchQueryConfigs
+	err     error
+}
+
+func (f fakeSearchConfigResolver) GetPipelineSearchQueryConfigs(
+	context.Context, string,
+) (*k8sclient.SearchQueryConfigs, error) {
+	return f.configs, f.err
+}
+
+func TestResolveSearchTables(t *testing.T) {
+	embeddings := k8sclient.QueryConfig{Database: "docs-db", Schema: "marts", Table: "embeddings_mv"}
+	chunks := &k8sclient.QueryConfig{Database: "docs-db", Schema: "marts", Table: "chunks_mv"}
+	embeddingsTable := snowflake.Table{Database: "DOCS_DB", Schema: "MARTS", Name: "EMBEDDINGS_MV"}
+	chunksTable := snowflake.Table{Database: "DOCS_DB", Schema: "MARTS", Name: "CHUNKS_MV"}
+
+	tests := []struct {
+		name         string
+		resolver     fakeSearchConfigResolver
+		needsKeyword bool
+		want         searchTables
+		wantNotes    []string
+		wantErr      string
+		wantErrIs    error
+	}{
+		{
+			name:         "keyword search reads the chunks table, names normalized",
+			resolver:     fakeSearchConfigResolver{configs: &k8sclient.SearchQueryConfigs{Embeddings: embeddings, Chunks: chunks}},
+			needsKeyword: true,
+			want:         searchTables{embeddings: embeddingsTable, keyword: chunksTable, keywordSource: snowflake.ChunkSourceChunks},
+		},
+		{
+			name:         "without a chunks table keyword search falls back with a note",
+			resolver:     fakeSearchConfigResolver{configs: &k8sclient.SearchQueryConfigs{Embeddings: embeddings}},
+			needsKeyword: true,
+			want: searchTables{
+				embeddings: embeddingsTable, keyword: embeddingsTable, keywordSource: snowflake.ChunkSourceEmbeddings,
+			},
+			wantNotes: []string{keywordFallbackNote},
+		},
+		{
+			name:     "semantic search needs no keyword table and gets no note",
+			resolver: fakeSearchConfigResolver{configs: &k8sclient.SearchQueryConfigs{Embeddings: embeddings}},
+			want:     searchTables{embeddings: embeddingsTable},
+		},
+		{
+			name:         "a lookup failure is returned, never a fallback",
+			resolver:     fakeSearchConfigResolver{err: k8sclient.ErrPipelineNotFound},
+			needsKeyword: true,
+			wantErrIs:    k8sclient.ErrPipelineNotFound,
+		},
+		{
+			name: "an incomplete embeddings config is refused",
+			resolver: fakeSearchConfigResolver{configs: &k8sclient.SearchQueryConfigs{
+				Embeddings: k8sclient.QueryConfig{Database: "docs-db", Table: "embeddings_mv"},
+			}},
+			wantErr: `incomplete query config: database "docs-db", schema "", table "embeddings_mv"`,
+		},
+		{
+			name: "an incomplete chunks config is refused",
+			resolver: fakeSearchConfigResolver{configs: &k8sclient.SearchQueryConfigs{
+				Embeddings: embeddings, Chunks: &k8sclient.QueryConfig{Schema: "marts"},
+			}},
+			needsKeyword: true,
+			wantErr:      `incomplete query config: database "", schema "marts", table ""`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, notes, err := resolveSearchTables(context.Background(), tt.resolver, "docs", tt.needsKeyword)
+			switch {
+			case tt.wantErrIs != nil:
+				require.ErrorIs(t, err, tt.wantErrIs)
+			case tt.wantErr != "":
+				require.EqualError(t, err, tt.wantErr)
+			default:
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, got)
+				assert.Equal(t, tt.wantNotes, notes)
+			}
+		})
+	}
+}
+
+func TestResolveErrorMessage(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "a missing pipeline points at the name",
+			err:  fmt.Errorf("%w: %q", k8sclient.ErrPipelineNotFound, "dcos"),
+			want: `Error: there is no pipeline named "dcos". Please verify the pipeline name is correct.`,
+		},
+		{
+			name: "a pipeline without an embeddings table cannot be searched",
+			err:  fmt.Errorf("pipeline %q has %w", "dcos", k8sclient.ErrNoQueryConfig),
+			want: `Error: pipeline "dcos" has no embeddings table configured, so it cannot be searched.`,
+		},
+		{
+			name: "anything else is for an administrator",
+			err:  errors.New("connection refused"),
+			want: `Error: pipeline "dcos" cannot be searched. Ask an administrator to check its configuration.`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, resolveErrorMessage(tt.err, "dcos"))
+		})
+	}
 }

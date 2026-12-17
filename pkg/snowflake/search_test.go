@@ -47,7 +47,7 @@ func TestBuildVectorSearchQuery(t *testing.T) {
 			wantContains: []string{
 				"FROM DOCS_DB.MARTS.EMBEDDINGS_MV WHERE EMBEDDING IS NOT NULL)",
 				"VECTOR_COSINE_SIMILARITY(EMBEDDING, [0.1,0.2]::VECTOR(FLOAT,768)) AS SCORE",
-				"COALESCE(CHUNK_ID, FILE_ID || '#' || CHUNK_INDEX) AS CHUNK_KEY",
+				"COALESCE(CHUNK_ID, FILE_PATH || '#' || CHUNK_INDEX, FILE_ID || '#' || CHUNK_INDEX) AS CHUNK_KEY",
 				"QUALIFY ROW_NUMBER() OVER (PARTITION BY CHUNK_KEY ORDER BY SCORE DESC) = 1",
 				"ORDER BY SCORE DESC, CHUNK_KEY LIMIT 11 OFFSET 20",
 			},
@@ -179,8 +179,10 @@ func TestBuildKeywordSearchQuery(t *testing.T) {
 			search: KeywordSearch{
 				Table: testTable, Source: ChunkSourceEmbeddings, Terms: []KeywordTerm{{Term: "alpha"}}, Limit: 5,
 			},
-			wantContains:    []string{"COALESCE(CHUNK_ID, FILE_ID || '#' || CHUNK_INDEX) AS CHUNK_KEY"},
-			wantNotContains: []string{"FILE_PATH"},
+			wantContains: []string{
+				"COALESCE(CHUNK_ID, FILE_PATH || '#' || CHUNK_INDEX, FILE_ID || '#' || CHUNK_INDEX) AS CHUNK_KEY",
+			},
+			wantNotContains: []string{"FILE_PATH || '#' || CHUNK_INDEX AS CHUNK_ID"},
 			wantArgs:        []any{"alpha", "alpha"},
 		},
 		{
@@ -263,4 +265,33 @@ func TestChunkResultHidesTotalMatches(t *testing.T) {
 	assert.NotContains(t, string(encoded), "total_matches")
 	assert.Contains(t, string(encoded), `"keyword_matches":"2"`)
 	assert.NotContains(t, string(encoded), `"score"`, "a keyword-only chunk has no cosine score to report")
+}
+
+// The lookup behind citations must find a chunk by the same ID searches return,
+// whether the view stores it or it has to be rebuilt.
+func TestChunkByIDQuery(t *testing.T) {
+	tests := []struct {
+		name   string
+		source ChunkSource
+		want   string
+	}{
+		{
+			name:   "the embeddings view matches its stored ID",
+			source: ChunkSourceEmbeddings,
+			want: "SELECT FILE_ID, CHUNK_INDEX, CHUNK_TEXT, CHUNK_ID, RAW_TEXT, BLOCK_IDS, REGIONS, 0 AS score " +
+				"FROM DOCS_DB.MARTS.EMBEDDINGS_MV WHERE CHUNK_ID = ? LIMIT 1",
+		},
+		{
+			name:   "the chunks view matches the rebuilt ID",
+			source: ChunkSourceChunks,
+			want: "SELECT FILE_ID, CHUNK_INDEX, CHUNK_TEXT, FILE_PATH || '#' || CHUNK_INDEX AS CHUNK_ID, RAW_TEXT, " +
+				"BLOCK_IDS, REGIONS, 0 AS score FROM DOCS_DB.MARTS.EMBEDDINGS_MV WHERE FILE_PATH || '#' || CHUNK_INDEX = ? LIMIT 1",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, chunkByIDQuery(testTable, tt.source))
+		})
+	}
 }

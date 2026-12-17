@@ -33,7 +33,6 @@ import (
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/auth"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/awsclienthandler"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/docling"
@@ -257,24 +256,32 @@ On error: report the exact error to the user and STOP. Do NOT retry with other p
 		// step failed: the allow-list above already decided this caller may
 		// ask about this pipeline, so a configuration fault is theirs to see.
 		// Only the chunk itself is hidden, below.
-		qc, err := k8sClient.GetPipelineQueryConfig(ctx, args.PipelineName,
-			operatorv1alpha1.StageTypeVectorEmbeddingsGenerator)
+		configs, err := k8sClient.GetPipelineSearchQueryConfigs(ctx, args.PipelineName)
 		if err != nil {
 			return toolError(log, "failed to get pipeline query config", err,
-				fmt.Sprintf("Error: could not resolve pipeline %q.", args.PipelineName)), nil, nil
+				resolveErrorMessage(err, args.PipelineName)), nil, nil
 		}
-		if qc.Database == "" || qc.Schema == "" || qc.Table == "" {
-			return toolError(log, "pipeline query config has empty fields",
-				fmt.Errorf("database %q, schema %q, table %q", qc.Database, qc.Schema, qc.Table),
+		embeddingsTable, err := snowflakeTable(&configs.Embeddings)
+		if err != nil {
+			return toolError(log, "pipeline query config has empty fields", err,
 				fmt.Sprintf("Error: pipeline %q has incomplete Snowflake query configuration",
 					args.PipelineName)), nil, nil
+		}
+		var chunksTable *snowflake.Table
+		if configs.Chunks != nil {
+			table, tableErr := snowflakeTable(configs.Chunks)
+			if tableErr != nil {
+				return toolError(log, "pipeline chunks query config has empty fields", tableErr,
+					fmt.Sprintf("Error: pipeline %q has incomplete Snowflake query configuration",
+						args.PipelineName)), nil, nil
+			}
+			chunksTable = &table
 		}
 
 		// The authorization check. Runs as the caller, so a chunk their row
 		// access policy hides simply is not there.
-		chunk, err := snowflake.GetChunkByID(ctx, oauthToken,
-			strings.ToUpper(strings.ReplaceAll(qc.Database, "-", "_")),
-			strings.ToUpper(qc.Schema), strings.ToUpper(qc.Table), args.ChunkID)
+		chunk, err := findCitationChunk(ctx, snowflakeChunkLookup{oauthToken: oauthToken},
+			embeddingsTable, chunksTable, args.ChunkID)
 		if err != nil {
 			// A failed query is not an absent chunk. Reporting it as one would
 			// have the model stop and tell the user their citation does not
@@ -494,6 +501,50 @@ func pageList(pages []citedPage) string {
 		numbers[i] = fmt.Sprintf("%d", page.pageNo)
 	}
 	return strings.Join(numbers, ", ")
+}
+
+// chunkLookup finds one chunk by ID as the caller; an interface so the order
+// of lookups can be tested without a warehouse.
+type chunkLookup interface {
+	inEmbeddings(ctx context.Context, table snowflake.Table, chunkID string) (*snowflake.ChunkResult, error)
+	inChunks(ctx context.Context, table snowflake.Table, chunkID string) (*snowflake.ChunkResult, error)
+}
+
+type snowflakeChunkLookup struct {
+	oauthToken string
+}
+
+func (l snowflakeChunkLookup) inEmbeddings(
+	ctx context.Context, table snowflake.Table, chunkID string,
+) (*snowflake.ChunkResult, error) {
+	return snowflake.GetChunkByID(ctx, l.oauthToken, table.Database, table.Schema, table.Name, chunkID)
+}
+
+func (l snowflakeChunkLookup) inChunks(
+	ctx context.Context, table snowflake.Table, chunkID string,
+) (*snowflake.ChunkResult, error) {
+	return snowflake.GetChunkByIDInChunksView(ctx, l.oauthToken, table.Database, table.Schema, table.Name, chunkID)
+}
+
+// findCitationChunk looks a chunk up in the embeddings view, then in the chunks
+// view when there is one. Keyword search returns chunks the embedding model
+// refused or has not reached yet, and only the chunks view holds those. Returns
+// nil when neither has a row the caller can see.
+func findCitationChunk(
+	ctx context.Context, lookup chunkLookup, embeddings snowflake.Table, chunks *snowflake.Table, chunkID string,
+) (*snowflake.ChunkResult, error) {
+	chunk, err := lookup.inEmbeddings(ctx, embeddings, chunkID)
+	if err != nil {
+		return nil, fmt.Errorf("looking up chunk in the embeddings view: %w", err)
+	}
+	if chunk != nil || chunks == nil {
+		return chunk, nil
+	}
+	chunk, err = lookup.inChunks(ctx, *chunks, chunkID)
+	if err != nil {
+		return nil, fmt.Errorf("looking up chunk in the chunks view: %w", err)
+	}
+	return chunk, nil
 }
 
 // toolError logs the failure with its cause and renders the message the

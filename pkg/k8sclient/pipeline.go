@@ -130,6 +130,71 @@ func (c *Client) GetPipelineQueryConfig(
 	return qc, nil
 }
 
+// SearchQueryConfigs are the tables a pipeline's chunk searches read.
+type SearchQueryConfigs struct {
+	Embeddings QueryConfig
+	// Chunks is the table of the chunks stage the embeddings stage is built
+	// from, or nil when that stage has no Snowflake query config.
+	Chunks *QueryConfig
+}
+
+// GetPipelineSearchQueryConfigs reads the pipeline once and returns its
+// embeddings table and the chunks table that embeddings stage depends on, so
+// both come from one chunking and one spec. Returns ErrPipelineNotFound for a
+// missing pipeline and ErrNoQueryConfig when no embeddings stage has a config.
+func (c *Client) GetPipelineSearchQueryConfigs(ctx context.Context, name string) (*SearchQueryConfigs, error) {
+	pipeline := &operatorv1alpha1.UnstructuredDataPipeline{}
+	err := c.client.Get(ctx, client.ObjectKey{
+		Namespace: pipelineNamespace(),
+		Name:      name,
+	}, pipeline)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: %q", ErrPipelineNotFound, name)
+		}
+		return nil, fmt.Errorf("failed to get pipeline %q: %w", name, err)
+	}
+	return searchQueryConfigs(pipeline)
+}
+
+func searchQueryConfigs(pipeline *operatorv1alpha1.UnstructuredDataPipeline) (*SearchQueryConfigs, error) {
+	for _, stage := range pipeline.Spec.Stages {
+		embeddings := stageSnowflakeTable(stage)
+		if stage.Type != operatorv1alpha1.StageTypeVectorEmbeddingsGenerator || embeddings == nil {
+			continue
+		}
+		return &SearchQueryConfigs{Embeddings: *embeddings, Chunks: dependencyChunksTable(pipeline, stage)}, nil
+	}
+	return nil, fmt.Errorf("pipeline %q has %w for stage type %q",
+		pipeline.Name, ErrNoQueryConfig, operatorv1alpha1.StageTypeVectorEmbeddingsGenerator)
+}
+
+// dependencyChunksTable returns the table of the chunks stage embeddingsStage
+// depends on, or nil when it depends on none that has a Snowflake config.
+func dependencyChunksTable(
+	pipeline *operatorv1alpha1.UnstructuredDataPipeline, embeddingsStage operatorv1alpha1.PipelineStage,
+) *QueryConfig {
+	for _, dependency := range embeddingsStage.DependsOn {
+		for _, stage := range pipeline.Spec.Stages {
+			if stage.Name == dependency.Name && stage.Type == operatorv1alpha1.StageTypeChunksGenerator {
+				return stageSnowflakeTable(stage)
+			}
+		}
+	}
+	return nil
+}
+
+func stageSnowflakeTable(stage operatorv1alpha1.PipelineStage) *QueryConfig {
+	if stage.QueryConfig == nil || stage.QueryConfig.Snowflake == nil {
+		return nil
+	}
+	return &QueryConfig{
+		Database: stage.QueryConfig.Snowflake.Database,
+		Schema:   stage.QueryConfig.Snowflake.Schema,
+		Table:    stage.QueryConfig.Snowflake.Table,
+	}
+}
+
 // DestinationConfig is where a pipeline's output lands and how to read it.
 type DestinationConfig struct {
 	Bucket string
