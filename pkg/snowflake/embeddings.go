@@ -38,7 +38,9 @@ type ChunkResult struct {
 	// ChunkID. Only ChunkID survives the file being embedded again.
 	ChunkIndex string `json:"chunk_index" db:"chunk_index"`
 	ChunkText  string `json:"chunk_text" db:"chunk_text"`
-	Score      string `json:"score" db:"score"`
+	// Score is cosine similarity. Empty for a chunk only a keyword search
+	// found, so omitted rather than reported as zero.
+	Score string `json:"score,omitempty" db:"score"`
 
 	// ChunkID identifies the chunk, so a citation can be fetched back.
 	ChunkID string `json:"chunk_id,omitempty" db:"chunk_id"`
@@ -60,6 +62,18 @@ type ChunkResult struct {
 	// column as a string, so tagging a non-string field would make it skip this
 	// one silently.
 	RerankerScore *float64 `json:"reranker_score,omitempty"`
+
+	// KeywordMatches is how many distinct keywords a keyword search found in
+	// the chunk. TotalMatches is the keyword search's count across all pages,
+	// read once by SearchChunksByKeywords and not reported per chunk.
+	KeywordMatches string `json:"keyword_matches,omitempty" db:"keyword_matches"`
+	TotalMatches   string `json:"-" db:"total_matches"`
+	// ChunkKey is the search queries' deduplication key, read back so the
+	// hybrid merge keys chunks exactly as the SQL did.
+	ChunkKey string `json:"-" db:"chunk_key"`
+	// MatchedBy names the searches that found the chunk in a hybrid search.
+	// Set by the tool layer, so it carries no db tag, as RerankerScore.
+	MatchedBy []string `json:"matched_by,omitempty"`
 }
 
 // SearchChunks returns the chunks nearest the vector. Both searches skip
@@ -106,20 +120,8 @@ func SearchChunksWithFileFilter(
 func GetChunkByID(
 	ctx context.Context, oauthToken, database, schema, table, chunkID string,
 ) (*ChunkResult, error) {
-	query := fmt.Sprintf(
-		`SELECT `+strings.Join(chunkColumns, ", ")+`, 0 AS score `+
-			`FROM %s.%s.%s WHERE CHUNK_ID = ? LIMIT 1`,
-		database, schema, table,
-	)
-
-	chunks, err := queryRows[ChunkResult](ctx, oauthToken, query, chunkID)
-	if err != nil {
-		return nil, err
-	}
-	if len(chunks) == 0 {
-		return nil, nil
-	}
-	return &promoteVariants(chunks)[0], nil
+	return queryChunkByID(ctx, oauthToken, Table{Database: database, Schema: schema, Name: table},
+		ChunkSourceEmbeddings, chunkID)
 }
 
 // promoteVariants moves the two VARIANT columns into real JSON.

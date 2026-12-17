@@ -196,7 +196,7 @@ func RegisterSearchGoogleDrive(s *mcp.Server, k8sClient *k8sclient.Client, opts 
 		Name: "search_google_drive",
 		Description: `Find files by name or exact wording in a pipeline's Google Drive folders, using Google Drive's own search. Returns file metadata and a link, not file contents.
 Use this to locate a document the user named or described ("the Q3 revenue forecast"), or to find files containing an exact term such as an error code or a ticket ID.
-To answer a question from the content of the documents, prefer get_chunks_for_embeddings, which searches by meaning where this one matches words.
+To answer a question from the content of the documents, prefer search_chunks, which searches the indexed contents by meaning or by exact terms.
 Matching is literal, so a word spelled differently in the document will not be found. If a search returns nothing, try a synonym or a different spelling before concluding the corpus lacks it.
 Only pipelines whose source is Google Drive support this tool. Results are limited to files the authenticated user is allowed to read, so an empty result can mean the user has no access rather than that nothing matched.
 On error: report the exact error to the user and STOP. Do NOT retry with other pipelines.`,

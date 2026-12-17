@@ -69,6 +69,7 @@ func RegisterGetChunksForEmbeddings(s *mcp.Server, k8sClient *k8sclient.Client, 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "get_chunks_for_embeddings",
 		Description: `Search for relevant text chunks in a pipeline's data product. Candidates are found by vector cosine similarity; where a reranker is configured, they are then re-scored against the query by a cross-encoder. Optionally scope the search to specific files using file_path_filter with glob patterns (e.g. "*/README.md", "*/aemv2/*").
+search_chunks also runs semantic search, without the reranker, and adds paging, a score threshold, keyword search for exact terms and hybrid search. Only this tool reranks when a reranker is configured.
 Chunks are returned in relevance order, best first. Use that order: do NOT re-sort by the score field. "score" is cosine similarity and "reranker_score", present only when reranking ran, is the cross-encoder score; neither is guaranteed to decrease monotonically down the list.
 If pipeline_name is not known, call list_unstructured_data_pipelines_for_user first and follow the instructions in its response.
 If the returned chunks are not sufficient to answer the user's question, you may call get_processed_document with the same pipeline_name and the file_id from the first chunk to retrieve the full processed document for more context.
