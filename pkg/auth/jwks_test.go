@@ -27,6 +27,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -37,6 +38,8 @@ import (
 
 const (
 	testIssuer = "https://sso.example.com/realms/test"
+	// secondIssuer stands in for another identity provider in multi-issuer tests.
+	secondIssuer = "https://sso.stage.example.com/realms/test"
 	// testKid is the only key the test JWKS publishes. A token naming anything
 	// else must be refused.
 	testKid = "key-1"
@@ -81,6 +84,16 @@ func newJWKSServer(t *testing.T, key *rsa.PrivateKey) *jwksServer {
 	return server
 }
 
+// newTestVerifier returns a verifier trusting only testIssuer, keyed at jwksURL.
+func newTestVerifier(t *testing.T, jwksURL string, client *http.Client) *JWKSVerifier {
+	t.Helper()
+	verifier, err := NewJWKSVerifier([]JWKSIssuer{{Issuer: testIssuer, JWKSURL: jwksURL}}, client)
+	if err != nil {
+		t.Fatalf("creating verifier: %v", err)
+	}
+	return verifier
+}
+
 func signToken(t *testing.T, key *rsa.PrivateKey, kid string, claims jwt.MapClaims) string {
 	t.Helper()
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
@@ -112,7 +125,7 @@ func TestJWKSVerifierAcceptsAGenuineToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := newJWKSServer(t, key)
-	verifier := NewJWKSVerifier(server.URL, testIssuer, server.Client())
+	verifier := newTestVerifier(t, server.URL, server.Client())
 
 	resp, err := verifier.Verify(context.Background(), signToken(t, key, testKid, validClaims()))
 	if err != nil {
@@ -146,7 +159,7 @@ func TestJWKSVerifierFallsBackToEmail(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := newJWKSServer(t, key)
-	verifier := NewJWKSVerifier(server.URL, testIssuer, server.Client())
+	verifier := newTestVerifier(t, server.URL, server.Client())
 
 	claims := validClaims()
 	delete(claims, "preferred_username")
@@ -171,7 +184,7 @@ func TestJWKSVerifierRejections(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := newJWKSServer(t, key)
-	verifier := NewJWKSVerifier(server.URL, testIssuer, server.Client())
+	verifier := newTestVerifier(t, server.URL, server.Client())
 
 	expired := validClaims()
 	expired["exp"] = time.Now().Add(-time.Minute).Unix()
@@ -208,7 +221,7 @@ func TestJWKSVerifierRefusesAlgorithmSubstitution(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := newJWKSServer(t, key)
-	verifier := NewJWKSVerifier(server.URL, testIssuer, server.Client())
+	verifier := newTestVerifier(t, server.URL, server.Client())
 
 	unsigned := jwt.NewWithClaims(jwt.SigningMethodNone, validClaims())
 	unsigned.Header["kid"] = testKid
@@ -240,7 +253,7 @@ func TestJWKSVerifierCachesKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := newJWKSServer(t, key)
-	verifier := NewJWKSVerifier(server.URL, testIssuer, server.Client())
+	verifier := newTestVerifier(t, server.URL, server.Client())
 
 	const verifications = 5
 	for range verifications {
@@ -269,7 +282,7 @@ func TestJWKSVerifierRefusesARedirectToPlaintext(t *testing.T) {
 	}))
 	defer redirector.Close()
 
-	verifier := NewJWKSVerifier(redirector.URL, testIssuer, redirector.Client())
+	verifier := newTestVerifier(t, redirector.URL, redirector.Client())
 
 	if _, err := verifier.Verify(context.Background(),
 		signToken(t, key, testKid, validClaims())); err == nil {
@@ -288,7 +301,7 @@ func TestJWKSVerifierFailsClosedWhenKeysAreUnreachable(t *testing.T) {
 	}))
 	defer down.Close()
 
-	verifier := NewJWKSVerifier(down.URL, testIssuer, down.Client())
+	verifier := newTestVerifier(t, down.URL, down.Client())
 
 	resp, err := verifier.Verify(context.Background(), signToken(t, key, testKid, validClaims()))
 	if err == nil {
@@ -313,7 +326,7 @@ func TestMiddlewareJWKSFailureModes(t *testing.T) {
 	server := newJWKSServer(t, key)
 
 	middleware := NewMiddleware(&mockProvider{}, quietLogger(), false,
-		WithJWKSVerifier(NewJWKSVerifier(server.URL, testIssuer, server.Client())))
+		WithJWKSVerifier(newTestVerifier(t, server.URL, server.Client())))
 	defer middleware.Close()
 
 	if !middleware.UsesJWKS() {
@@ -332,7 +345,7 @@ func TestMiddlewareJWKSFailureModes(t *testing.T) {
 	// Config refuses this combination, so this is the backstop. The verifier
 	// must still run, and UsesJWKS must not claim a check a caller can rely on.
 	confused := NewMiddleware(&mockProvider{}, quietLogger(), true,
-		WithJWKSVerifier(NewJWKSVerifier(server.URL, testIssuer, server.Client())))
+		WithJWKSVerifier(newTestVerifier(t, server.URL, server.Client())))
 	defer confused.Close()
 
 	if confused.UsesJWKS() {
@@ -385,6 +398,56 @@ func TestNewOAuthConfigFromEnvTokenValidation(t *testing.T) {
 		// These two flags answer the same problem, and silently letting the
 		// older one win would leave signatures unchecked while startup claims
 		// they are verified.
+		{"an unknown environment is refused rather than treated as prod",
+			map[string]string{"MCP_ENVIRONMENT": "production"}, "MCP_ENVIRONMENT", ""},
+		{"prod is accepted explicitly",
+			map[string]string{"MCP_ENVIRONMENT": "prod"}, "", ValidationIntrospect},
+		// A second issuer can present any prod user's name, so the default
+		// must never allow it.
+		{"two issuers are refused when the environment is unset",
+			map[string]string{"SSO_TOKEN_VALIDATION": "jwks",
+				"SSO_ISSUER":   testIssuer + "," + secondIssuer,
+				"SSO_JWKS_URL": "https://a.example.com/certs,https://b.example.com/certs"},
+			"not allowed with MCP_ENVIRONMENT=prod", ""},
+		{"two issuers are refused in prod",
+			map[string]string{"SSO_TOKEN_VALIDATION": "jwks", "MCP_ENVIRONMENT": "prod",
+				"SSO_ISSUER":   testIssuer + "," + secondIssuer,
+				"SSO_JWKS_URL": "https://a.example.com/certs,https://b.example.com/certs"},
+			"not allowed with MCP_ENVIRONMENT=prod", ""},
+		{"two issuers are accepted in sandbox",
+			map[string]string{"SSO_TOKEN_VALIDATION": "jwks", "MCP_ENVIRONMENT": "sandbox",
+				"SSO_ISSUER":   testIssuer + "," + secondIssuer,
+				"SSO_JWKS_URL": "https://a.example.com/certs,https://b.example.com/certs"}, "", ValidationJWKS},
+		{"two issuers are accepted in dev",
+			map[string]string{"SSO_TOKEN_VALIDATION": "jwks", "MCP_ENVIRONMENT": "dev",
+				"SSO_ISSUER":   testIssuer + "," + secondIssuer,
+				"SSO_JWKS_URL": "https://a.example.com/certs,https://b.example.com/certs"}, "", ValidationJWKS},
+		{"two issuers are accepted in preprod",
+			map[string]string{"SSO_TOKEN_VALIDATION": "jwks", "MCP_ENVIRONMENT": "preprod",
+				"SSO_ISSUER":   testIssuer + ", " + secondIssuer,
+				"SSO_JWKS_URL": "https://a.example.com/certs , https://b.example.com/certs"},
+			"", ValidationJWKS},
+		{"mismatched list lengths are refused",
+			map[string]string{"SSO_TOKEN_VALIDATION": "jwks", "MCP_ENVIRONMENT": "dev",
+				"SSO_ISSUER":   testIssuer,
+				"SSO_JWKS_URL": "https://a.example.com/certs,https://b.example.com/certs"},
+			"has 2 entries but SSO_ISSUER has 1", ""},
+		// An empty entry would shift every later pairing by one.
+		{"an empty list entry is refused",
+			map[string]string{"SSO_TOKEN_VALIDATION": "jwks", "MCP_ENVIRONMENT": "dev",
+				"SSO_ISSUER":   testIssuer + ",," + secondIssuer,
+				"SSO_JWKS_URL": "https://a.example.com/certs,https://b.example.com/certs"},
+			"empty entry at position 2", ""},
+		{"a duplicate issuer is refused",
+			map[string]string{"SSO_TOKEN_VALIDATION": "jwks", "MCP_ENVIRONMENT": "dev",
+				"SSO_ISSUER":   testIssuer + "," + testIssuer,
+				"SSO_JWKS_URL": "https://a.example.com/certs,https://b.example.com/certs"},
+			"more than once", ""},
+		{"a plaintext URL in a later entry is refused",
+			map[string]string{"SSO_TOKEN_VALIDATION": "jwks", "MCP_ENVIRONMENT": "dev",
+				"SSO_ISSUER":   testIssuer + "," + secondIssuer,
+				"SSO_JWKS_URL": "https://a.example.com/certs,http://b.example.com/certs"},
+			"SSO_JWKS_URL entry 2 must use https", ""},
 		{"jwks combined with the unvalidated path is refused",
 			map[string]string{"SSO_TOKEN_VALIDATION": "jwks", "SSO_ISSUER": testIssuer,
 				"SSO_JWKS_URL":              "https://sso.example.com/certs",
@@ -398,7 +461,7 @@ func TestNewOAuthConfigFromEnvTokenValidation(t *testing.T) {
 			// introspection" case would otherwise fail with no code change.
 			for _, key := range []string{
 				"SSO_TOKEN_VALIDATION", "SSO_JWKS_URL", "SSO_ISSUER",
-				"SSO_DISABLE_INTROSPECTION",
+				"SSO_DISABLE_INTROSPECTION", "MCP_ENVIRONMENT",
 			} {
 				t.Setenv(key, "")
 			}
@@ -422,6 +485,214 @@ func TestNewOAuthConfigFromEnvTokenValidation(t *testing.T) {
 			}
 			if cfg.TokenValidation != tt.wantMod {
 				t.Errorf("TokenValidation = %q, want %q", cfg.TokenValidation, tt.wantMod)
+			}
+		})
+	}
+}
+
+// A token from either configured issuer verifies, and only that issuer's key
+// set is fetched, so a second issuer adds no per-token cost.
+// Entry i of SSO_ISSUER pairs with entry i of SSO_JWKS_URL, whitespace trimmed.
+func TestNewOAuthConfigFromEnvPairsIssuersInOrder(t *testing.T) {
+	t.Setenv("SSO_DISABLE_INTROSPECTION", "")
+	t.Setenv("SSO_TOKEN_VALIDATION", "jwks")
+	t.Setenv("MCP_ENVIRONMENT", "dev")
+	t.Setenv("SSO_ISSUER", testIssuer+" , "+secondIssuer)
+	t.Setenv("SSO_JWKS_URL", "https://a.example.com/certs, https://b.example.com/certs")
+
+	cfg, err := NewOAuthConfigFromEnv()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []JWKSIssuer{
+		{Issuer: testIssuer, JWKSURL: "https://a.example.com/certs"},
+		{Issuer: secondIssuer, JWKSURL: "https://b.example.com/certs"},
+	}
+	if !slices.Equal(cfg.JWKSIssuers, want) {
+		t.Errorf("JWKSIssuers = %+v, want %+v", cfg.JWKSIssuers, want)
+	}
+	if cfg.Environment != EnvironmentDev {
+		t.Errorf("Environment = %q, want %q", cfg.Environment, EnvironmentDev)
+	}
+}
+
+func TestJWKSVerifierAcceptsEitherIssuer(t *testing.T) {
+	firstKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := newJWKSServer(t, firstKey)
+	second := newJWKSServer(t, secondKey)
+	verifier, err := NewJWKSVerifier([]JWKSIssuer{
+		{Issuer: testIssuer, JWKSURL: first.URL},
+		{Issuer: secondIssuer, JWKSURL: second.URL},
+	}, first.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	secondClaims := validClaims()
+	secondClaims["iss"] = secondIssuer
+	resp, err := verifier.Verify(context.Background(), signToken(t, secondKey, testKid, secondClaims))
+	if err != nil {
+		t.Fatalf("a token from the second issuer was refused: %v", err)
+	}
+	if resp.Iss != secondIssuer {
+		t.Errorf("Iss = %q, want %q", resp.Iss, secondIssuer)
+	}
+	if got := first.fetches.Load(); got != 0 {
+		t.Errorf("verifying a second-issuer token fetched the first issuer's keys %d times", got)
+	}
+
+	if _, err := verifier.Verify(context.Background(), signToken(t, firstKey, testKid, validClaims())); err != nil {
+		t.Fatalf("a token from the first issuer was refused: %v", err)
+	}
+}
+
+// The unverified iss only selects a key set. Claiming one issuer while signed
+// by another issuer's key must still fail.
+func TestJWKSVerifierRefusesCrossIssuerTokens(t *testing.T) {
+	firstKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := newJWKSServer(t, firstKey)
+	second := newJWKSServer(t, secondKey)
+	verifier, err := NewJWKSVerifier([]JWKSIssuer{
+		{Issuer: testIssuer, JWKSURL: first.URL},
+		{Issuer: secondIssuer, JWKSURL: second.URL},
+	}, first.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unknown := validClaims()
+	unknown["iss"] = "https://evil.example.com/realms/test"
+
+	tests := []struct {
+		name    string
+		token   string
+		wantErr string
+	}{
+		{"claims the first issuer, signed by the second",
+			signToken(t, secondKey, testKid, validClaims()), "verifying token"},
+		{"an issuer nobody configured", signToken(t, firstKey, testKid, unknown), "not trusted"},
+		{"no issuer at all", signToken(t, firstKey, testKid, jwt.MapClaims{
+			"sub": "user-123", "exp": time.Now().Add(time.Minute).Unix(),
+		}), "not trusted"},
+		{"not a JWT", "not-a-token", "parsing token"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := verifier.Verify(context.Background(), tt.token)
+			if err == nil {
+				t.Fatal("Verify accepted a token it should have refused")
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error %q does not mention %q", err, tt.wantErr)
+			}
+		})
+	}
+
+	// An untrusted issuer must be refused before any key fetch, so junk tokens
+	// cannot make the server call every identity provider.
+	if got := second.fetches.Load(); got != 0 {
+		t.Errorf("refusals fetched the second issuer's keys %d times, want 0", got)
+	}
+}
+
+// go-oidc accepts "accounts.google.com" for the Google issuer, so the issuer
+// lookup in front of it must route that spelling rather than refuse it.
+func TestJWKSVerifierAcceptsBothGoogleIssuerSpellings(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newJWKSServer(t, key)
+	verifier, err := NewJWKSVerifier([]JWKSIssuer{{Issuer: googleIssuer, JWKSURL: server.URL}}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name    string
+		issuer  string
+		wantErr string
+	}{
+		{"with scheme", "https://accounts.google.com", ""},
+		{"without scheme", "accounts.google.com", ""},
+		{"an unrelated issuer", "evil.example.com", "not trusted"},
+		{"a lookalike without scheme", "accounts.google.com.evil.example.com", "not trusted"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			claims := validClaims()
+			claims["iss"] = tt.issuer
+			_, err := verifier.Verify(context.Background(), signToken(t, key, testKid, claims))
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("Verify accepted a token it should have refused")
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error %q does not mention %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// The alias applies only when the Google issuer is configured.
+func TestJWKSVerifierRefusesGoogleAliasForOtherIssuers(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newJWKSServer(t, key)
+	verifier := newTestVerifier(t, server.URL, server.Client())
+
+	claims := validClaims()
+	claims["iss"] = "accounts.google.com"
+	_, err = verifier.Verify(context.Background(), signToken(t, key, testKid, claims))
+	if err == nil || !strings.Contains(err.Error(), "not trusted") {
+		t.Fatalf("err = %v, want an untrusted-issuer refusal", err)
+	}
+	if got := server.fetches.Load(); got != 0 {
+		t.Errorf("fetched keys %d times for an untrusted issuer, want 0", got)
+	}
+}
+
+func TestNewJWKSVerifierRejectsBadIssuerLists(t *testing.T) {
+	tests := []struct {
+		name    string
+		issuers []JWKSIssuer
+		wantErr string
+	}{
+		{"empty", nil, "no JWKS issuers"},
+		{"duplicate issuer", []JWKSIssuer{
+			{Issuer: testIssuer, JWKSURL: "https://a.example.com/certs"},
+			{Issuer: testIssuer, JWKSURL: "https://b.example.com/certs"},
+		}, "more than once"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewJWKSVerifier(tt.issuers, nil)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error %q does not mention %q", err, tt.wantErr)
 			}
 		})
 	}

@@ -54,8 +54,9 @@ All configuration is via environment variables.
 | `MCP_PUBLIC_URL`                         | _(unset)_                           | Public base URL of the server (e.g. `https://mcp.example.com`). Set when running behind a proxy or load balancer so OAuth discovery metadata uses a stable URL instead of request headers. |
 | `SSO_DISABLE_INTROSPECTION`              | `false`                             | **Development only.** When `true`, skips SSO introspection and validates tokens locally without signature verification. Never enable in production. Cannot be combined with `SSO_TOKEN_VALIDATION=jwks`. |
 | `SSO_TOKEN_VALIDATION`                   | `introspect`                        | How a Bearer token is checked. `introspect` asks the provider about every token. `jwks` verifies the token's RS256 signature against the issuer's published keys instead, for a provider whose introspection endpoint is unavailable. See [Token validation](#token-validation). |
-| `SSO_JWKS_URL`                           | _(unset)_                           | The issuer's JSON Web Key Set, e.g. `https://sso.example.com/auth/realms/myrealm/protocol/openid-connect/certs`. Required when `SSO_TOKEN_VALIDATION=jwks`. Must be `https` unless it points at loopback. |
-| `SSO_ISSUER`                             | _(unset)_                           | The exact `iss` every accepted token must carry, e.g. `https://sso.example.com/auth/realms/myrealm`. Required when `SSO_TOKEN_VALIDATION=jwks`. |
+| `SSO_JWKS_URL`                           | _(unset)_                           | The issuer's JSON Web Key Set, e.g. `https://sso.example.com/auth/realms/myrealm/protocol/openid-connect/certs`. Required when `SSO_TOKEN_VALIDATION=jwks`. Must be `https` unless it points at loopback. A comma-separated list pairs entry by entry with `SSO_ISSUER`; see [Trusting more than one issuer](#trusting-more-than-one-issuer). |
+| `SSO_ISSUER`                             | _(unset)_                           | The exact `iss` every accepted token must carry, e.g. `https://sso.example.com/auth/realms/myrealm`. Required when `SSO_TOKEN_VALIDATION=jwks`. Takes a comma-separated list, paired with `SSO_JWKS_URL`. |
+| `MCP_ENVIRONMENT`                        | `prod`                              | Deployment tier: `sandbox`, `dev`, `preprod` or `prod`. Any other value fails startup. Every tier except `prod` allows more than one `SSO_ISSUER`. |
 | `ENABLE_RERANKER`                        | `false`                             | Set to `true` to enable cross-encoder reranking. Reranking is governed by this flag alone, never by whether the variables below happen to be set. |
 | `RERANKER_ENDPOINT`                      | _(unset)_                           | Full URL of a cross-encoder rerank endpoint, including the path (e.g. `https://host/v1/rerank`). Must return `{"results":[{"index":N,"relevance_score":F}]}`; TEI endpoints, which return a bare array, are not supported. Required when `ENABLE_RERANKER=true`. |
 | `RERANKER_MODEL_NAME`                    | _(unset)_                           | Reranker model name. Required when `ENABLE_RERANKER=true`.                                                                           |
@@ -96,6 +97,30 @@ working until it does, and the server logs a warning at startup saying so. Prefe
 `SSO_TOKEN_VALIDATION=jwks` cannot be combined with `SSO_DISABLE_INTROSPECTION=true`, and
 the server refuses to start if both are set. The older flag takes precedence internally, so
 the combination would leave signatures unchecked while the startup log claimed otherwise.
+
+#### Trusting more than one issuer
+
+A server outside `prod` can accept tokens from several identity providers, for
+example a stage SSO and a prod SSO. List each issuer and its key set, in the same
+order:
+
+```sh
+MCP_ENVIRONMENT=dev
+SSO_TOKEN_VALIDATION=jwks
+SSO_ISSUER=https://sso.example.com/auth/realms/myrealm,https://sso.stage.example.com/auth/realms/myrealm
+SSO_JWKS_URL=https://sso.example.com/auth/realms/myrealm/protocol/openid-connect/certs,https://sso.stage.example.com/auth/realms/myrealm/protocol/openid-connect/certs
+```
+
+A token is accepted when it is valid for any one of them. The token's `iss` picks
+which key set checks it, so only that issuer's keys are ever fetched for it.
+
+The server refuses to start with more than one issuer when `MCP_ENVIRONMENT` is
+`prod` or unset, and also when the lists differ in length, contain an empty
+entry, or name an issuer twice. This stays out of production because a username
+is unique only within one issuer: anyone who can hold a given username at the
+second provider sees what that user can see. The server's own login flow still
+uses `SSO_AUTHORIZATION_URL` and `SSO_TOKEN_URL`, so tokens from the other
+issuers must be obtained elsewhere and sent as Bearer tokens.
 
 ### Reranking
 
