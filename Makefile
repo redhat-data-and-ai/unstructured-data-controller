@@ -130,6 +130,7 @@ endif
 
 .PHONY: setup-test-e2e
 setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
+ifneq ($(SKIP_CLUSTER_SETUP),true)
 	@command -v $(KIND) >/dev/null 2>&1 || { \
 		echo "Kind is not installed. Please install Kind manually."; \
 		exit 1; \
@@ -141,6 +142,7 @@ setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
 		$(KIND) create cluster --name "$(KIND_CLUSTER)"; \
 	fi
 	$(KIND) export kubeconfig --name "$(KIND_CLUSTER)" --kubeconfig "$(KUBECONFIG)"
+endif
 
 .PHONY: test-e2e
 test-e2e: ## Run end-to-end tests on an isolated Kind cluster.
