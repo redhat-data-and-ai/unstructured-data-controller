@@ -24,8 +24,13 @@ Always use `make` targets instead of raw `go` commands - they include the right 
 - **Controller utils**: `internal/controller/controllerutils/` - shared status, predicate, and patch helpers
 - **MCP server**: `internal/mcp/`, `cmd/unstructured-data-mcp-server/`
 - **Packages**: `pkg/` - auth, awsclienthandler, cache, docling, embedding, filestore, gdrive, k8sclient, langchain, logger, snowflake, unstructured
+- **Kubernetes access**: only `pkg/k8sclient` in `pkg/` talks to the Kubernetes API; other packages stay free of Kubernetes clients
 - **Generated files**: `zz_generated.deepcopy.go` - never edit, run `make manifests generate`
 - **Vendor**: committed. Never modify by hand.
+
+## Code Review
+
+What a review looks for lives in `REVIEW.md` at the repository root. `/code-review` follows it locally and CodeRabbit follows it on every pull request; `docs/code-review.md` explains the setup. To change how we review, edit `REVIEW.md` rather than a tool's configuration.
 
 ## Principles
 

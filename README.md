@@ -93,6 +93,8 @@ Run `make help` for the full list of targets.
 
 Issues and pull requests are welcome. For substantial changes, please open an issue first to discuss what you would like to change.
 
+Pull requests are reviewed against [REVIEW.md](REVIEW.md). [docs/code-review.md](docs/code-review.md) shows how to run the same review locally before you push.
+
 ## License
 
 [Apache License 2.0](LICENSE)
