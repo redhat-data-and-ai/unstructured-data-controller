@@ -44,8 +44,8 @@ import (
 )
 
 type getCitationImageArgs struct {
-	PipelineName string `json:"pipeline_name" jsonschema:"Name of the UnstructuredDataPipeline the chunk came from. Use the same value passed to get_chunks_for_embeddings."`
-	ChunkID      string `json:"chunk_id" jsonschema:"The chunk_id of a chunk returned by get_chunks_for_embeddings."`
+	PipelineName string `json:"pipeline_name" jsonschema:"Name of the UnstructuredDataPipeline the chunk came from. Use the same value passed to search_chunks or get_chunks_for_embeddings."`
+	ChunkID      string `json:"chunk_id" jsonschema:"The chunk_id of a chunk returned by search_chunks or get_chunks_for_embeddings."`
 	// Mode selects the shape of the response. Defaults to modeHighlight when
 	// omitted, so a caller that does not care gets the chunk in context.
 	Mode string `json:"mode,omitempty" jsonschema:"One of \"highlight\" or \"crop\". \"highlight\" (the default) returns one full page image per cited page, with every cited region on it marked in yellow inside a dotted black outline, so the reader sees the chunk in context. \"crop\" returns one cropped image per cited region of the chunk, with no surrounding page."`
@@ -207,7 +207,7 @@ Always set mode explicitly, to either "highlight" or "crop". These are two views
   - "highlight" (the default if you omit mode) returns the full page with each cited region marked in yellow inside a dotted black outline. Use it to show the reader where on the page an answer came from. One image per page the chunk covers, so a chunk spanning a page break returns two.
   - "crop" returns only the cited regions, cut out with no surrounding page. Use it when the reader only needs the cited text itself. One image per region, so a chunk covering several blocks on one page returns several.
 
-Use this after get_chunks_for_embeddings has given you a chunk_id.
+Use this after search_chunks or get_chunks_for_embeddings has given you a chunk_id.
 Not every chunk has one. Only PDFs and images have pages to render, so a chunk from a spreadsheet or a web page has text and no picture, and the tool says so rather than failing.
 On error: report the exact error to the user and STOP. Do NOT retry with other pipelines or other chunk ids.`,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args getCitationImageArgs) (*mcp.CallToolResult, any, error) {
@@ -222,7 +222,7 @@ On error: report the exact error to the user and STOP. Do NOT retry with other p
 
 		if args.PipelineName == "" || args.ChunkID == "" {
 			return toolError(log, "missing required parameters", nil,
-				"Error: pipeline_name and chunk_id are required. Call get_chunks_for_embeddings first."), nil, nil
+				"Error: pipeline_name and chunk_id are required. Call search_chunks first."), nil, nil
 		}
 
 		mode, modeErr := citationMode(args.Mode)

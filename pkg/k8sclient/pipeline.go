@@ -41,6 +41,10 @@ import (
 // looking for a typo that is not there.
 var ErrPipelineNotFound = errors.New("pipeline not found")
 
+// ErrNoQueryConfig means the pipeline exists but has no Snowflake query config
+// for the stage type asked about.
+var ErrNoQueryConfig = errors.New("no Snowflake query config")
+
 const defaultPipelineNamespace = "unstructured-controller-namespace"
 
 type PipelineInfo struct {
@@ -121,7 +125,7 @@ func (c *Client) GetPipelineQueryConfig(
 
 	qc := snowflakeQueryConfig(pipeline, stageType)
 	if qc == nil {
-		return nil, fmt.Errorf("pipeline %q has no Snowflake query config for stage type %q", name, stageType)
+		return nil, fmt.Errorf("pipeline %q has %w for stage type %q", name, ErrNoQueryConfig, stageType)
 	}
 	return qc, nil
 }

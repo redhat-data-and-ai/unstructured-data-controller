@@ -23,6 +23,7 @@ All custom resources are served under the `operator.dataverse.redhat.com/v1alpha
 The MCP server (`cmd/unstructured-data-mcp-server`) lets agents discover pipelines and query them:
 
 - `list_unstructured_data_pipelines_for_user`: pipelines the authenticated user can access
+- `search_chunks`: semantic, keyword (exact terms and regular expressions, paged through every match) or hybrid search over a pipeline's documents
 - `get_chunks_for_embeddings`: semantic (vector) search over a pipeline's documents
 - `get_processed_document`: full processed Markdown for a document
 
