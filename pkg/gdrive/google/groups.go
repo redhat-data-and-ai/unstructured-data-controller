@@ -20,15 +20,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	cloudidentity "google.golang.org/api/cloudidentity/v1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// GetGroupMembers retrieves all transitive members of a Google group by email.
-// It uses Cloud Identity API to expand nested group memberships.
+// GetGroupMembers returns the email address of every transitive member of a
+// Google group, using the Cloud Identity API to expand nested groups. Members
+// are not filtered, so the caller decides which addresses are directory users.
 func (c *Client) GetGroupMembers(
 	ctx context.Context,
 	groupEmail string,
@@ -95,18 +95,15 @@ func (c *Client) GetGroupMembers(
 	return memberships, nil
 }
 
-// getMembersFromMemberRelation extracts user IDs from Cloud Identity member relations.
+// getMembersFromMemberRelation extracts member email addresses from Cloud
+// Identity member relations.
 func getMembersFromMemberRelation(
 	memberRelations []*cloudidentity.MemberRelation,
 ) []string {
 	result := make([]string, 0, len(memberRelations))
 	for _, memberRelation := range memberRelations {
-		preferredMemberKeys := memberRelation.PreferredMemberKey
-
-		for _, preferredMemberKey := range preferredMemberKeys {
-			// Extract the user ID part before the @ domain
-			id := strings.Split(preferredMemberKey.Id, "@")[0]
-			result = append(result, id)
+		for _, preferredMemberKey := range memberRelation.PreferredMemberKey {
+			result = append(result, preferredMemberKey.Id)
 		}
 	}
 	return result
