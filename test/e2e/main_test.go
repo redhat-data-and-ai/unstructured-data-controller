@@ -391,7 +391,7 @@ func testSetup(ctx context.Context, logger logr.Logger, startForward func(string
 		logger.Info("Waiting for docling-serve to be ready...")
 		if err := wait.For(
 			conditions.New(client.Resources()).DeploymentAvailable("docling-serve", testNamespace),
-			wait.WithTimeout(30*time.Minute),
+			wait.WithTimeout(10*time.Minute),
 			wait.WithInterval(5*time.Second),
 		); err != nil {
 			return fmt.Errorf("timed out waiting for docling-serve: %w", err)
