@@ -12,12 +12,14 @@ Build the [Docker image](../test/aws-emulator/Dockerfile) and create the network
 docker build --pull --no-cache -t aws-emulator test/aws-emulator
 docker network create aws-emulator
 mkdir -p "$HOME/.aws/emulator/4566"
+chmod 700 "$HOME/.aws/emulator/4566"
 ```
 
 Start the emulator on `https://localhost:4566`.
 
 ```bash
 docker run -d --rm --name aws-emulator-4566 --network aws-emulator \
+  --user "$(id -u):$(id -g)" \
   --cap-drop ALL --security-opt no-new-privileges --read-only \
   -p 127.0.0.1:4566:4566 -e EMULATOR_TELEMETRY=off \
   -v "$HOME/.aws/emulator/4566:/home/emulator/.aws/emulator/4566" aws-emulator -p 4566
@@ -135,6 +137,8 @@ export REQUESTS_CA_BUNDLE="$HOME/.aws/emulator/4566/ca.pem"
 export DOCLINGCORE_ALLOWED_PRIVATE_IPS='["127.0.0.1/32"]'
 ```
 
+Keep `dataStorageBucketEndpoint` set to `https://127.0.0.1:4566` in the sample ControllerConfig. Docker publishes only on IPv4, and Docling can resolve `localhost` to IPv6 (`::1`) when downloading a presigned URL.
+
 Use trusted test documents only. The allowlist covers every port on `127.0.0.1`.
 
 Return to [step 2 to start Docling](setup-unstructured-controller.md#2-run-docling-locally) in this terminal.
@@ -189,7 +193,9 @@ unset access_key secret_key
 
 **Stopping the emulator deletes its buckets, objects and queues.** Files in the controller's local `tmp/cache/` directory remain on disk. To stop the emulator, run `docker stop aws-emulator-4566`.
 
-To restart, repeat steps 1–4 starting at `docker run`. If you already have a controller setup, [refresh the credentials](#supply-the-emulator-credentials), then restart [Docling](#configure-docling) and [the controller](setup-unstructured-controller.md#6-run-the-controller).
+To restart, repeat steps 1–4 starting at `docker run`. If you already have a controller setup, [refresh the credentials](#supply-the-emulator-credentials) and restart [Docling](#configure-docling).
+
+With the controller stopped, delete `tmp/cache/` from the project root before [restarting the controller](setup-unstructured-controller.md#6-run-the-controller). Otherwise, the crawler can skip uploading a file to the empty data storage bucket if its ETag matches the cached metadata.
 
 ## End-to-end tests
 

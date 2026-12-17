@@ -9,7 +9,7 @@ spec:
   secretRef: operator-secret
   doclingServeURL: "http://127.0.0.1:5001"
   nomicEndpoint: "http://127.0.0.1:11434/v1/embeddings"
-  dataStorageBucketEndpoint: "https://localhost:4566"
+  dataStorageBucketEndpoint: "https://127.0.0.1:4566"
   dataStorageBucketRegion: "us-east-1"
   dataStorageBucket: "data-storage-bucket"
   dataStorageDirectory: "tmp/cache/"

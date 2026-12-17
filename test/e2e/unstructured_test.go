@@ -54,13 +54,13 @@ func boolPtr(b bool) *bool { return &b }
 func configureS3Notifications(ctx context.Context, source *s3.Client, queueClient *sqs.Client, bucket string) (string, error) {
 	queue, err := queueClient.CreateQueue(ctx, &sqs.CreateQueueInput{QueueName: aws.String("unstructured-s3-queue")})
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("create SQS queue: %w", err)
 	}
 	attrs, err := queueClient.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{
 		QueueUrl: queue.QueueUrl, AttributeNames: []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNameQueueArn},
 	})
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("get SQS queue ARN: %w", err)
 	}
 	arn := attrs.Attributes[string(sqstypes.QueueAttributeNameQueueArn)]
 	// S3 validates its permission to publish before accepting the notification.
@@ -71,9 +71,9 @@ func configureS3Notifications(ctx context.Context, source *s3.Client, queueClien
 	if _, err := queueClient.SetQueueAttributes(ctx, &sqs.SetQueueAttributesInput{
 		QueueUrl: queue.QueueUrl, Attributes: map[string]string{string(sqstypes.QueueAttributeNamePolicy): policy},
 	}); err != nil {
-		return "", err
+		return "", fmt.Errorf("attach SQS policy to %s: %w", arn, err)
 	}
-	_, err = source.PutBucketNotificationConfiguration(ctx, &s3.PutBucketNotificationConfigurationInput{
+	if _, err := source.PutBucketNotificationConfiguration(ctx, &s3.PutBucketNotificationConfigurationInput{
 		Bucket: aws.String(bucket),
 		NotificationConfiguration: &types.NotificationConfiguration{
 			QueueConfigurations: []types.QueueConfiguration{{
@@ -81,8 +81,10 @@ func configureS3Notifications(ctx context.Context, source *s3.Client, queueClien
 				Events:   []types.Event{types.EventS3ObjectCreated, types.EventS3ObjectRemoved},
 			}},
 		},
-	})
-	return aws.ToString(queue.QueueUrl), err
+	}); err != nil {
+		return "", fmt.Errorf("configure S3 notifications for bucket %s: %w", bucket, err)
+	}
+	return aws.ToString(queue.QueueUrl), nil
 }
 
 func TestUnstructuredDataLoad(t *testing.T) {
@@ -292,7 +294,7 @@ func TestUnstructuredDataLoad(t *testing.T) {
 	})
 
 	feature.Assess("Will delete a file from source and verify it is removed", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-		// The hash test adds this file back and needs pdflatex-4-pages.pdf to remain.
+		// The hash test needs pdflatex-4-pages.pdf to remain.
 		fileToDelete := dataPipelineCRName + "/pdflatex-outline.pdf"
 		_, err := sourceS3Client.DeleteObject(ctx, &s3.DeleteObjectInput{
 			Bucket: aws.String(unstructuredBucketName),
@@ -537,7 +539,10 @@ func TestUnstructuredDataLoad(t *testing.T) {
 		}
 
 		file1 := "pdflatex-4-pages.pdf"
-		hashTestFile2Key := fmt.Sprintf("%s/pdflatex-outline.pdf", dataPipelineCRName)
+		// A retained embedding from the initial upload must not satisfy the wait.
+		file2 := "hash-test-" + operatorUtils.RandomStringGenerator(12) + ".pdf"
+		hashTestFile2Key := dataPipelineCRName + "/" + file2
+		file2DestKey := destinationPrefix + "/stages/embed/" + file2 + ".json"
 
 		t.Log("find existing file1 in destination and record hash/timestamp")
 		file1DestKey, err := operatorUtils.FindDestinationKey(ctx, destS3Client, unstructuredBucketName, destinationPrefix, file1)
@@ -575,7 +580,7 @@ func TestUnstructuredDataLoad(t *testing.T) {
 			func(ctx context.Context) (bool, error) {
 				_, err := destS3Client.HeadObject(ctx, &s3.HeadObjectInput{
 					Bucket: aws.String(unstructuredBucketName),
-					Key:    aws.String(destinationPrefix + "/stages/embed/pdflatex-outline.pdf.json"),
+					Key:    aws.String(file2DestKey),
 				})
 				var missing *types.NotFound
 				if errors.As(err, &missing) {
@@ -583,7 +588,7 @@ func TestUnstructuredDataLoad(t *testing.T) {
 				}
 				return err == nil, err
 			}); err != nil {
-			t.Fatalf("waiting for file2 embedding: %v", err)
+			t.Fatalf("waiting for destination embedding %s: %v", file2DestKey, err)
 		}
 
 		t.Log("verify file1 was not re-uploaded")
