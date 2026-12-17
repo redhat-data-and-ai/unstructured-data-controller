@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -658,4 +659,18 @@ func TestWithAccountProbeTimeout(t *testing.T) {
 			assert.Equal(t, tt.wantEmail, email)
 		})
 	}
+}
+
+// An error can carry a whole HTTP response body, such as a proxy's block page.
+// Unbounded, the condition fails status validation and the ControllerConfig
+// reconcile returns before it finishes setting up the shared clients.
+func TestFailedAccountCheckBoundsTheMessage(t *testing.T) {
+	body := strings.Repeat("<html>blocked by proxy</html>", 2000)
+	check := failedAccountCheck(operatorv1alpha1.CredentialsFromControllerWorkspaceUser,
+		reasonAccountVerificationFailed, errors.New("verifying the account: "+body))
+
+	assert.LessOrEqual(t, len(check.condition.Message), 4096)
+	assert.True(t, strings.HasPrefix(check.condition.Message, "verifying the account: "))
+	assert.Equal(t, metav1.ConditionFalse, check.condition.Status)
+	assert.Equal(t, reasonAccountVerificationFailed, check.condition.Reason)
 }

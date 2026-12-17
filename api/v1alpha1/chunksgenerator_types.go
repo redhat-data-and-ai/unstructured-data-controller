@@ -219,7 +219,7 @@ func (c *ChunksGenerator) UpdateStatus(message string, err error) {
 		c.Status.LastAppliedGeneration = c.Generation
 	} else {
 		condition.Status = metav1.ConditionFalse
-		condition.Message = message + ", error: " + err.Error()
+		condition.Message = BoundConditionMessage(message + ", error: " + err.Error())
 		condition.Reason = ReconcileFailed
 	}
 
