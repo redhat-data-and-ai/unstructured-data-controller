@@ -69,10 +69,14 @@ type fakeDestination struct {
 	heads   []string
 	puts    []string
 	deletes []string
-	// listDenied and putDeniedKey are refused with AccessDenied, which the SDK
-	// does not retry.
-	listDenied   bool
-	putDeniedKey string
+	// listDenied, putDeniedKey and deleteDeniedKey are refused with
+	// AccessDenied, which the SDK does not retry.
+	listDenied      bool
+	putDeniedKey    string
+	deleteDeniedKey string
+	// holdPut, when set, is called as each PUT arrives and the func it returns
+	// once the PUT is answered.
+	holdPut func() (done func())
 }
 
 type destinationListEntry struct {
@@ -99,6 +103,11 @@ func (f *fakeDestination) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.t.Errorf("reading request body: %v", err)
 		return
 	}
+	if r.Method == http.MethodPut && f.holdPut != nil {
+		// Held outside f.mu, so a held PUT blocks no other request.
+		done := f.holdPut()
+		defer done()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	key, ok := strings.CutPrefix(r.URL.Path, "/"+testDestinationBucket)
@@ -114,6 +123,8 @@ func (f *fakeDestination) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.head(w, key)
 	case r.Method == http.MethodPut:
 		f.put(w, key, body)
+	case r.Method == http.MethodDelete && key == f.deleteDeniedKey:
+		f.writeError(w, http.StatusForbidden, "AccessDenied")
 	case r.Method == http.MethodDelete:
 		f.deletes = append(f.deletes, key)
 		delete(f.objects, key)
@@ -465,12 +476,91 @@ func TestSyncFilesToDestinationFailsWhenTheDestinationCannotBeListed(t *testing.
 	assert.Empty(t, deletes, "nothing may be deleted without knowing what is at the destination")
 }
 
+func TestSyncFilesToDestinationReportsARefusedDelete(t *testing.T) {
+	destination, bucket := newTestDestination(t, map[string]destinationObject{
+		syncedKey("gone.json"): storedCopy("gone"),
+	})
+	bucket.deleteDeniedKey = syncedKey("gone.json")
+	store := &upstreamFiles{contents: map[string]string{
+		testStageDir + "a.json": "alpha",
+		testStageDir + "b.json": "beta",
+	}}
+
+	err := destination.SyncFilesToDestination(context.Background(), store, store.listing())
+
+	require.ErrorContains(t, err, "failed to sync 1 file(s)")
+	require.ErrorContains(t, err, "delete object s3://destination-bucket/"+syncedKey("gone.json"))
+	var apiErr smithy.APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, "AccessDenied", apiErr.ErrorCode())
+	_, puts, deletes := bucket.requests()
+	assert.Equal(t, []string{syncedKey("a.json"), syncedKey("b.json")}, puts)
+	assert.Empty(t, deletes)
+	assert.Equal(t, map[string]string{
+		syncedKey("a.json"):    "alpha",
+		syncedKey("b.json"):    "beta",
+		syncedKey("gone.json"): "gone",
+	}, bucket.bodies())
+}
+
+// A cancelled sync must stop reading files and must not delete: it has not
+// finished, and the reconcile that cancelled it will run again.
+func TestSyncFilesToDestinationStopsWhenCancelled(t *testing.T) {
+	destination, bucket := newTestDestination(t, map[string]destinationObject{
+		syncedKey("gone.json"): storedCopy("gone"),
+	})
+	destination.ConcurrentFiles = 2
+	putsArrived := make(chan struct{}, 8)
+	releasePuts := make(chan struct{})
+	// Registered after the server's cleanup so it runs first and Close is not left waiting.
+	t.Cleanup(func() { close(releasePuts) })
+	bucket.holdPut = func() func() {
+		putsArrived <- struct{}{}
+		<-releasePuts
+		return func() {}
+	}
+	contents := map[string]string{}
+	for _, name := range []string{"a", "b", "c", "d", "e", "f"} {
+		contents[testStageDir+name+".json"] = name
+	}
+	store := &upstreamFiles{contents: contents}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	syncErr := make(chan error, 1)
+	go func() { syncErr <- destination.SyncFilesToDestination(ctx, store, store.listing()) }()
+	for range destination.ConcurrentFiles {
+		select {
+		case <-putsArrived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("uploads never started")
+		}
+	}
+	cancel()
+
+	var err error
+	select {
+	case err = <-syncErr:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the sync did not return after cancellation")
+	}
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "syncing to s3://destination-bucket/product/destination/stages/convert/ stopped")
+	assert.Equal(t, destination.ConcurrentFiles, store.retrieveCount(), "only the files already started are read")
+	_, _, deletes := bucket.requests()
+	assert.Empty(t, deletes)
+}
+
 // The error becomes a condition message, so it names a bounded number of files.
 func TestJoinFailures(t *testing.T) {
-	manyFailures := map[string]error{}
-	for i := range maxReportedFailures + 2 {
-		filePath := fmt.Sprintf("file-%02d.json", i)
-		manyFailures[filePath] = fmt.Errorf("retrieve %s: %w", filePath, errors.New("boom"))
+	failuresOf := func(count int) map[string]error {
+		failures := map[string]error{}
+		for i := range count {
+			filePath := fmt.Sprintf("file-%02d.json", i)
+			failures[filePath] = fmt.Errorf("retrieve %s: %w", filePath, errors.New("boom"))
+		}
+		return failures
 	}
 
 	tests := []struct {
@@ -485,8 +575,16 @@ func TestJoinFailures(t *testing.T) {
 			wantErr:  "failed to sync 1 file(s): retrieve a.json: boom",
 		},
 		{
+			name:     "failures up to the limit are all named",
+			failures: failuresOf(maxReportedFailures),
+			wantErr: "failed to sync 10 file(s): retrieve file-00.json: boom\n" +
+				"retrieve file-01.json: boom\nretrieve file-02.json: boom\nretrieve file-03.json: boom\n" +
+				"retrieve file-04.json: boom\nretrieve file-05.json: boom\nretrieve file-06.json: boom\n" +
+				"retrieve file-07.json: boom\nretrieve file-08.json: boom\nretrieve file-09.json: boom",
+		},
+		{
 			name:     "failures beyond the limit are counted, the first in key order named",
-			failures: manyFailures,
+			failures: failuresOf(maxReportedFailures + 2),
 			wantErr: "failed to sync 12 file(s): retrieve file-00.json: boom\n" +
 				"retrieve file-01.json: boom\nretrieve file-02.json: boom\nretrieve file-03.json: boom\n" +
 				"retrieve file-04.json: boom\nretrieve file-05.json: boom\nretrieve file-06.json: boom\n" +
@@ -507,11 +605,45 @@ func TestJoinFailures(t *testing.T) {
 	}
 }
 
-// holdingFiles records the most Retrieve calls in flight at once. Each call is
-// held until want calls are in flight, so a working limit is always reached
+// Long errors stop the list before the count limit, so the message stays far
+// below the condition limit, and the errors named can still be matched.
+func TestJoinFailuresStopsAtTheByteBudget(t *testing.T) {
+	errFirst := errors.New("first failure")
+	longDetail := strings.Repeat("x", 3000)
+	failures := map[string]error{"a.json": fmt.Errorf("retrieve a.json %s: %w", longDetail, errFirst)}
+	for _, name := range []string{"b.json", "c.json", "d.json", "e.json"} {
+		failures[name] = fmt.Errorf("retrieve %s %s", name, longDetail)
+	}
+
+	err := joinFailures(failures)
+
+	require.ErrorIs(t, err, errFirst)
+	assert.Contains(t, err.Error(), "failed to sync 5 file(s): retrieve a.json")
+	assert.Contains(t, err.Error(), "retrieve b.json")
+	assert.NotContains(t, err.Error(), "retrieve c.json")
+	assert.True(t, strings.HasSuffix(err.Error(), "and 3 more not shown"), err.Error())
+	assert.Less(t, len(err.Error()), maxReportedFailureBytes+100)
+}
+
+// A single failure is named even when it alone is over the budget.
+func TestJoinFailuresNamesAtLeastOne(t *testing.T) {
+	longDetail := strings.Repeat("x", maxReportedFailureBytes)
+	failures := map[string]error{
+		"a.json": fmt.Errorf("retrieve a.json %s", longDetail),
+		"b.json": errors.New("retrieve b.json: boom"),
+	}
+
+	err := joinFailures(failures)
+
+	require.ErrorContains(t, err, "failed to sync 2 file(s): retrieve a.json")
+	assert.NotContains(t, err.Error(), "retrieve b.json")
+	assert.True(t, strings.HasSuffix(err.Error(), "and 1 more not shown"), err.Error())
+}
+
+// overlapGate records the most calls in flight at once. Each call is held
+// until want calls are in flight, so a working limit is always reached
 // regardless of scheduling.
-type holdingFiles struct {
-	*upstreamFiles
+type overlapGate struct {
 	want     int32
 	inFlight atomic.Int32
 	peak     atomic.Int32
@@ -519,24 +651,41 @@ type holdingFiles struct {
 	release  sync.Once
 }
 
-func (h *holdingFiles) Retrieve(ctx context.Context, filePath string) ([]byte, error) {
-	current := h.inFlight.Add(1)
-	defer h.inFlight.Add(-1)
+func newOverlapGate(want int32) *overlapGate {
+	return &overlapGate{want: want, reached: make(chan struct{})}
+}
+
+// enter blocks until want calls are in flight, or five seconds pass, and
+// returns the func that ends the call.
+func (g *overlapGate) enter() (done func()) {
+	current := g.inFlight.Add(1)
 	for {
-		peak := h.peak.Load()
-		if current <= peak || h.peak.CompareAndSwap(peak, current) {
+		peak := g.peak.Load()
+		if current <= peak || g.peak.CompareAndSwap(peak, current) {
 			break
 		}
 	}
-	if current >= h.want {
-		h.release.Do(func() { close(h.reached) })
+	if current >= g.want {
+		g.release.Do(func() { close(g.reached) })
 	}
 	select {
-	case <-h.reached:
+	case <-g.reached:
 	case <-time.After(5 * time.Second):
 		// want calls never overlapped; let the rest finish so the peak assertion reports it.
-		h.release.Do(func() { close(h.reached) })
+		g.release.Do(func() { close(g.reached) })
 	}
+	return func() { g.inFlight.Add(-1) }
+}
+
+// holdingFiles holds every Retrieve in its gate.
+type holdingFiles struct {
+	*upstreamFiles
+	gate *overlapGate
+}
+
+func (h *holdingFiles) Retrieve(ctx context.Context, filePath string) ([]byte, error) {
+	done := h.gate.enter()
+	defer done()
 	return h.upstreamFiles.Retrieve(ctx, filePath)
 }
 
@@ -558,16 +707,17 @@ func TestSyncFilesToDestinationHonoursConcurrencyLimit(t *testing.T) {
 			for _, name := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
 				contents[testStageDir+name+".json"] = name
 			}
-			store := &holdingFiles{
-				upstreamFiles: &upstreamFiles{contents: contents}, want: tt.wantPeak, reached: make(chan struct{}),
-			}
+			store := &holdingFiles{upstreamFiles: &upstreamFiles{contents: contents}, gate: newOverlapGate(tt.wantPeak)}
+			putGate := newOverlapGate(tt.wantPeak)
+			bucket.holdPut = putGate.enter
 
 			err := destination.SyncFilesToDestination(context.Background(), store, store.listing())
 
 			require.NoError(t, err)
 			_, puts, _ := bucket.requests()
 			assert.Len(t, puts, len(contents))
-			assert.Equal(t, tt.wantPeak, store.peak.Load())
+			assert.Equal(t, tt.wantPeak, store.gate.peak.Load(), "files read at once")
+			assert.Equal(t, tt.wantPeak, putGate.peak.Load(), "files uploaded at once")
 		})
 	}
 }

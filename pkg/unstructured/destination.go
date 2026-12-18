@@ -29,9 +29,12 @@ type FileRetriever interface {
 	Retrieve(ctx context.Context, filePath string) ([]byte, error)
 }
 
-// maxReportedFailures bounds the returned error, which ends up in a condition
-// message the API server caps at 32768 characters.
-const maxReportedFailures = 10
+// maxReportedFailures and maxReportedFailureBytes bound the returned error,
+// which ends up in a condition message the API server caps at 32768 characters.
+const (
+	maxReportedFailures     = 10
+	maxReportedFailureBytes = 8 << 10
+)
 
 // S3Destination syncs files to an S3 bucket at prefix/stages/<stageName>/.
 type S3Destination struct {
@@ -58,7 +61,8 @@ func (d *S3Destination) s3Key(filePath string) string {
 
 // SyncFilesToDestination makes the destination stage directory match files.
 // A file that fails does not stop the others or the deletion of objects no
-// longer upstream; the returned error names the files that failed.
+// longer upstream; the returned error names the files that failed. Once ctx is
+// done it starts no more files, deletes nothing and returns ctx.Err() wrapped.
 func (d *S3Destination) SyncFilesToDestination(ctx context.Context, store FileRetriever,
 	files []filestore.StoredFile) error {
 	logger := log.FromContext(ctx)
@@ -88,9 +92,13 @@ func (d *S3Destination) SyncFilesToDestination(ctx context.Context, store FileRe
 	logger.Info("syncing data to S3 destination", "bucket", d.Bucket, "prefix", destPrefix,
 		"files", len(files), "unchangedByETag", len(files)-len(changedFilePaths))
 
-	failures := syncAll(d.ConcurrentFiles, changedFilePaths, func(filePath string) error {
+	failures := syncAll(ctx, d.ConcurrentFiles, changedFilePaths, func(filePath string) error {
 		return d.syncFile(ctx, store, filePath)
 	})
+	if err := ctx.Err(); err != nil {
+		return errors.Join(fmt.Errorf("syncing to s3://%s/%s stopped: %w", d.Bucket, destPrefix, err),
+			joinFailures(failures))
+	}
 
 	for key := range destinationETags {
 		logger.Info("found file in destination no longer in ingestion, deleting", "key", key)
@@ -168,16 +176,26 @@ func (d *S3Destination) syncFile(ctx context.Context, store FileRetriever, fileP
 }
 
 // syncAll calls syncOne for every file path, at most limit at once (one when
-// limit is below 1), and returns each failure keyed by file path.
+// limit is below 1), and returns each failure keyed by file path. Once ctx is
+// done it starts no more and waits for those already running.
 // Not errgroup: one file failing must not stop the rest, so there is no first error to return.
-func syncAll(limit int, filePaths []string, syncOne func(filePath string) error) map[string]error {
+func syncAll(
+	ctx context.Context, limit int, filePaths []string, syncOne func(filePath string) error,
+) map[string]error {
 	var mu sync.Mutex
 	failures := map[string]error{}
 
 	slots := make(chan struct{}, max(limit, 1))
 	var workers sync.WaitGroup
 	for _, filePath := range filePaths {
-		slots <- struct{}{}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+		}
+		// select picks either case when both are ready, so check before starting.
+		if ctx.Err() != nil {
+			break
+		}
 		workers.Go(func() {
 			defer func() { <-slots }()
 			if err := syncOne(filePath); err != nil {
@@ -191,18 +209,28 @@ func syncAll(limit int, filePaths []string, syncOne func(filePath string) error)
 	return failures
 }
 
-// joinFailures joins the failures in key order, naming at most
-// maxReportedFailures of them and counting the rest. It returns nil for none.
+// joinFailures joins the failures in key order, naming at least one and then
+// as many as fit maxReportedFailures and maxReportedFailureBytes, and counting
+// the rest. It returns nil for none.
 func joinFailures(failures map[string]error) error {
 	if len(failures) == 0 {
 		return nil
 	}
 	failedPaths := slices.Sorted(maps.Keys(failures))
 	reported := make([]error, 0, maxReportedFailures+1)
-	for _, failedPath := range failedPaths[:min(len(failedPaths), maxReportedFailures)] {
-		reported = append(reported, failures[failedPath])
+	reportedBytes := 0
+	for _, failedPath := range failedPaths {
+		failure := failures[failedPath]
+		// One more byte for the newline errors.Join puts between them.
+		failureBytes := len(failure.Error()) + 1
+		if len(reported) == maxReportedFailures ||
+			(len(reported) > 0 && reportedBytes+failureBytes > maxReportedFailureBytes) {
+			break
+		}
+		reported = append(reported, failure)
+		reportedBytes += failureBytes
 	}
-	if unreported := len(failedPaths) - maxReportedFailures; unreported > 0 {
+	if unreported := len(failedPaths) - len(reported); unreported > 0 {
 		reported = append(reported, fmt.Errorf("and %d more not shown", unreported))
 	}
 	return fmt.Errorf("failed to sync %d file(s): %w", len(failedPaths), errors.Join(reported...))
