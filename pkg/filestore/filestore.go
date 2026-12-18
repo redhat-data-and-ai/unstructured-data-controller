@@ -70,6 +70,13 @@ func New(_ context.Context, rootPath string, s3Bucket string) (*FileStore, error
 
 // Store locally and then to S3
 func (fs *FileStore) Store(ctx context.Context, path string, data []byte) error {
+	return fs.StoreFrom(ctx, path, bytes.NewReader(data))
+}
+
+// StoreFrom is Store for content read from a stream: it writes content to the
+// local cache and uploads it from there, so content is never held whole in
+// memory. It reads content to EOF without closing it; a failed read stores nothing.
+func (fs *FileStore) StoreFrom(ctx context.Context, path string, content io.Reader) error {
 	logger := log.FromContext(ctx)
 
 	localPath := filepath.Join(fs.root, path)
@@ -90,7 +97,7 @@ func (fs *FileStore) Store(ctx context.Context, path string, data []byte) error 
 
 	// write to local filesystem
 	logger.Info("writing file to local filesystem", "path", localPath)
-	err := writeFileAtomic(localPath, data)
+	localFile, err := createFileAtomic(localPath, content)
 	if err != nil {
 		return err
 	}
@@ -100,9 +107,9 @@ func (fs *FileStore) Store(ctx context.Context, path string, data []byte) error 
 	_, err = fs.s3Client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(fs.s3Bucket),
 		Key:    aws.String(s3Path),
-		Body:   bytes.NewReader(data),
+		Body:   localFile,
 	})
-	if err != nil {
+	if err = errors.Join(err, localFile.Close()); err != nil {
 		// if we are not able to store in s3, then also delete the local file
 		logger.Error(err, "failed to store file in S3, deleting local file", "path", localPath)
 		if removeErr := os.Remove(localPath); removeErr != nil {
@@ -223,13 +230,23 @@ func (fs *FileStore) Retrieve(ctx context.Context, path string) ([]byte, error) 
 	return data, nil
 }
 
-// writeFileAtomic writes data to a temporary file beside path and renames it
-// into place. The locks are per FileStore and each reconcile has its own, so
-// without this a concurrent reader of the shared cache could see a partial file.
-func writeFileAtomic(path string, data []byte) (err error) {
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+// writeFileAtomic is createFileAtomic for a caller that does not read the file back.
+func writeFileAtomic(path string, data []byte) error {
+	written, err := createFileAtomic(path, bytes.NewReader(data))
 	if err != nil {
 		return err
+	}
+	return written.Close()
+}
+
+// createFileAtomic writes content to a temporary file beside path and renames
+// it into place, returning the file open for reading; the caller closes it. The
+// locks are per FileStore and each reconcile has its own, so without this a
+// concurrent reader of the shared cache could see a partial file.
+func createFileAtomic(path string, content io.Reader) (written *os.File, err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return nil, err
 	}
 	defer func() {
 		if err == nil {
@@ -241,17 +258,27 @@ func writeFileAtomic(path string, data []byte) (err error) {
 		}
 	}()
 
-	if _, err = tmp.Write(data); err != nil {
-		return errors.Join(err, tmp.Close())
+	if _, err = io.Copy(tmp, content); err != nil {
+		return nil, errors.Join(err, tmp.Close())
 	}
 	if err = tmp.Close(); err != nil {
-		return err
+		return nil, err
 	}
 	// CreateTemp makes the file 0600; match what os.WriteFile produced before.
 	if err = os.Chmod(tmp.Name(), 0o644); err != nil { //nolint:gosec // G302: deliberate, see above
-		return err
+		return nil, err
 	}
-	return os.Rename(tmp.Name(), path) //nolint:gosec // G703: root confinement deferred, see G304 in .golangci.yml
+	// Opened before the rename, so the caller reads this content even if
+	// another FileStore replaces path straight after.
+	written, err = os.Open(tmp.Name()) //nolint:gosec // G703: root confinement deferred, see G304 in .golangci.yml
+	if err != nil {
+		return nil, err
+	}
+	err = os.Rename(tmp.Name(), path) //nolint:gosec // G703: root confinement deferred, see G304 in .golangci.yml
+	if err != nil {
+		return nil, errors.Join(err, written.Close())
+	}
+	return written, nil
 }
 
 func (fs *FileStore) GetFileURL(ctx context.Context, path string) (string, error) {
