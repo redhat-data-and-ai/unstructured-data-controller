@@ -51,6 +51,15 @@ spec:
                   deprecated
                   Deprecated: This field is no longer used and will be removed in a future release.
                 type: string
+              concurrentDestinationFiles:
+                description: |-
+                  concurrentDestinationFiles is how many files a DestinationSyncer uploads at
+                  once. Defaults to 10. Each file being uploaded is held in memory, so a high
+                  value with large files costs memory.
+                format: int32
+                maximum: 100
+                minimum: 1
+                type: integer
               dataStorageBucket:
                 description: data storage
                 type: string

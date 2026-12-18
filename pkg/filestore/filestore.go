@@ -290,9 +290,30 @@ func (fs *FileStore) Delete(ctx context.Context, path string) error {
 	return nil
 }
 
+// StoredFile is a file in the filestore and the ETag S3 reports for it.
+type StoredFile struct {
+	Path string
+	ETag string
+}
+
 // Note: this function is not thread safe and is prone to race conditions
 // as we do not have directory level locks implemented
 func (fs *FileStore) ListFilesInPath(ctx context.Context, path string) ([]string, error) {
+	storedFiles, err := fs.ListFilesWithETags(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+
+	files := []string{}
+	for _, storedFile := range storedFiles {
+		files = append(files, storedFile.Path)
+	}
+	return files, nil
+}
+
+// ListFilesWithETags lists the files under path in S3, smallest first, with
+// their ETags. Like ListFilesInPath, it is not consistent with concurrent writes.
+func (fs *FileStore) ListFilesWithETags(ctx context.Context, path string) ([]StoredFile, error) {
 	objects, err := awsclienthandler.ListObjectsInPrefix(ctx, fs.s3Client, fs.s3Bucket, path)
 	if err != nil {
 		return nil, err
@@ -302,11 +323,11 @@ func (fs *FileStore) ListFilesInPath(ctx context.Context, path string) ([]string
 		return cmp.Compare(aws.ToInt64(a.Size), aws.ToInt64(b.Size))
 	})
 
-	files := []string{}
+	storedFiles := make([]StoredFile, 0, len(objects))
 	for _, object := range objects {
-		files = append(files, *object.Key)
+		storedFiles = append(storedFiles, StoredFile{Path: aws.ToString(object.Key), ETag: aws.ToString(object.ETag)})
 	}
-	return files, nil
+	return storedFiles, nil
 }
 
 func (fs *FileStore) lockLocalFile(path string) {

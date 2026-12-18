@@ -38,3 +38,5 @@ spec:
   #     email: crawler@your-project.iam.gserviceaccount.com
   #   workspaceUser:             # GOOGLE_DRIVE_WORKSPACE_USER_JSON
   #     email: drive-crawler@example.com
+  # Optional: files a DestinationSyncer uploads at once, 1 to 100. Defaults to 10.
+  # concurrentDestinationFiles: 10

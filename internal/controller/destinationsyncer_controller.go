@@ -42,6 +42,9 @@ import (
 
 const (
 	DestinationSyncerControllerName = "DestinationSyncer"
+	// defaultConcurrentDestinationFiles is used until a ControllerConfig sets
+	// concurrentDestinationFiles.
+	defaultConcurrentDestinationFiles = 10
 )
 
 // DestinationSyncerReconciler reconciles a DestinationSyncer object
@@ -113,25 +116,26 @@ func (r *DestinationSyncerReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	var totalFilesSynced int64
 	for _, dep := range destinationSyncCR.Spec.DependsOn {
 		destination := &unstructured.S3Destination{
-			S3Client:  destinationS3Client,
-			Bucket:    destConfig.S3DestinationConfig.Bucket,
-			Prefix:    destConfig.S3DestinationConfig.Prefix,
-			StageName: dep.Name,
+			S3Client:        destinationS3Client,
+			Bucket:          destConfig.S3DestinationConfig.Bucket,
+			Prefix:          destConfig.S3DestinationConfig.Prefix,
+			StageName:       dep.Name,
+			ConcurrentFiles: concurrentDestinationFiles(),
 		}
 
 		inputPath := unstructured.StagePath(pipelineName, dep.Name)
-		filePaths, err := fs.ListFilesInPath(ctx, inputPath)
+		files, err := fs.ListFilesWithETags(ctx, inputPath)
 		if err != nil {
 			logger.Error(err, "failed to list files in path", "stage", dep.Name)
 			return r.handleError(ctx, destinationSyncCR, err)
 		}
-		logger.Info("files to ingest to destination", "stage", dep.Name, "count", len(filePaths))
+		logger.Info("files to ingest to destination", "stage", dep.Name, "count", len(files))
 
-		if err := destination.SyncFilesToDestination(ctx, fs, filePaths); err != nil {
+		if err := destination.SyncFilesToDestination(ctx, fs, files); err != nil {
 			logger.Error(err, "failed to ingest files to destination", "stage", dep.Name)
 			return r.handleError(ctx, destinationSyncCR, err)
 		}
-		totalFilesSynced += int64(len(filePaths))
+		totalFilesSynced += int64(len(files))
 		logger.Info("successfully ingested files to destination", "stage", dep.Name)
 	}
 
@@ -145,6 +149,14 @@ func (r *DestinationSyncerReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// concurrentDestinationFiles is how many files a DestinationSyncer uploads at once.
+func concurrentDestinationFiles() int {
+	if configured := concurrentDestinationFilesCfg.Load(); configured > 0 {
+		return int(configured)
+	}
+	return defaultConcurrentDestinationFiles
 }
 
 func (r *DestinationSyncerReconciler) handleError(ctx context.Context, destinationSyncCR *operatorv1alpha1.DestinationSyncer, err error) (ctrl.Result, error) {
