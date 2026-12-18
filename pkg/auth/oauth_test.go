@@ -420,9 +420,7 @@ func assertJSONErrorResponse(t *testing.T, rr *httptest.ResponseRecorder) {
 // was opened, so it names whoever ran initialize rather than whoever sent the
 // current call. These cover the guard that catches that mismatch.
 func TestCheckRequestMatchesSession(t *testing.T) {
-	sessionCtx := func(token string) context.Context {
-		return WithAccessToken(context.Background(), token)
-	}
+	sessionCtx := WithTokenInfo(context.Background(), &IntrospectionResponse{Active: true, Sub: "user-123"})
 	headerWith := func(value string) http.Header {
 		header := http.Header{}
 		if value != "" {
@@ -430,63 +428,70 @@ func TestCheckRequestMatchesSession(t *testing.T) {
 		}
 		return header
 	}
+	identifier := &fakeIdentifier{subjects: map[string]*IntrospectionResponse{
+		"alice-token":   {Active: true, Sub: "user-123"},
+		"mallory-token": {Active: true, Sub: "user-999"},
+	}}
 
 	tests := []struct {
-		name    string
-		ctx     context.Context
-		header  http.Header
-		wantErr bool
+		name       string
+		ctx        context.Context
+		header     http.Header
+		identifier TokenIdentifier
+		wantErr    bool
 	}{
 		{
-			name:   "same token passes",
-			ctx:    sessionCtx("alice-token"),
-			header: headerWith("Bearer alice-token"),
+			name:       "the session owner's token passes",
+			ctx:        sessionCtx,
+			header:     headerWith("Bearer alice-token"),
+			identifier: identifier,
 		},
 		{
-			name:   "bearer keyword is case insensitive",
-			ctx:    sessionCtx("alice-token"),
-			header: headerWith("bearer alice-token"),
+			name:       "bearer keyword is case insensitive",
+			ctx:        sessionCtx,
+			header:     headerWith("bearer alice-token"),
+			identifier: identifier,
 		},
 		{
 			// The whole point: a second caller on someone else's session.
-			name:    "a different token is refused",
-			ctx:     sessionCtx("alice-token"),
-			header:  headerWith("Bearer mallory-token"),
-			wantErr: true,
+			name:       "another user's token is refused",
+			ctx:        sessionCtx,
+			header:     headerWith("Bearer mallory-token"),
+			identifier: identifier,
+			wantErr:    true,
 		},
 		{
-			name:    "a token that is a prefix of the session's is refused",
-			ctx:     sessionCtx("alice-token-long"),
-			header:  headerWith("Bearer alice-token"),
-			wantErr: true,
+			name:       "no header is refused rather than waved through",
+			ctx:        sessionCtx,
+			header:     headerWith(""),
+			identifier: identifier,
+			wantErr:    true,
 		},
 		{
-			name:    "no header is refused rather than waved through",
-			ctx:     sessionCtx("alice-token"),
-			header:  headerWith(""),
-			wantErr: true,
+			name:       "nil header is refused, since the caller cannot vouch for the request",
+			ctx:        sessionCtx,
+			header:     nil,
+			identifier: identifier,
+			wantErr:    true,
 		},
 		{
-			name:    "nil header is refused, since the caller cannot vouch for the request",
-			ctx:     sessionCtx("alice-token"),
-			header:  nil,
-			wantErr: true,
+			name:       "a malformed header is refused",
+			ctx:        sessionCtx,
+			header:     headerWith("alice-token"),
+			identifier: identifier,
+			wantErr:    true,
 		},
 		{
-			name:    "a malformed header is refused",
-			ctx:     sessionCtx("alice-token"),
-			header:  headerWith("alice-token"),
-			wantErr: true,
+			name:       "a session with no identity is refused",
+			ctx:        context.Background(),
+			header:     headerWith("Bearer alice-token"),
+			identifier: identifier,
+			wantErr:    true,
 		},
 		{
-			name:    "no session token is refused",
-			ctx:     context.Background(),
-			header:  headerWith("Bearer alice-token"),
-			wantErr: true,
-		},
-		{
-			name:    "an empty session token is refused",
-			ctx:     sessionCtx(""),
+			// Every token must be identified, so without an identifier nothing passes.
+			name:    "a nil identifier is refused",
+			ctx:     sessionCtx,
 			header:  headerWith("Bearer alice-token"),
 			wantErr: true,
 		},
@@ -494,9 +499,7 @@ func TestCheckRequestMatchesSession(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// nil identifier: these cases either match the session token
-			// exactly or must be refused outright, so none needs one.
-			_, err := CheckRequestMatchesSession(tt.ctx, tt.header, nil)
+			token, err := CheckRequestMatchesSession(tt.ctx, tt.header, tt.identifier)
 
 			if tt.wantErr {
 				if !errors.Is(err, ErrSessionUserMismatch) {
@@ -505,7 +508,10 @@ func TestCheckRequestMatchesSession(t *testing.T) {
 				return
 			}
 			if err != nil {
-				t.Errorf("unexpected error: %v", err)
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if token != "alice-token" {
+				t.Errorf("returned %q, want the request's own token", token)
 			}
 		})
 	}
@@ -535,7 +541,7 @@ func (f *fakeIdentifier) Identify(_ context.Context, token string) (*Introspecti
 // lock them out until they reconnected.
 func TestCheckRequestMatchesSessionAcceptsARefreshedToken(t *testing.T) {
 	sessionInfo := &IntrospectionResponse{Active: true, Sub: "user-123", Username: "alice"}
-	ctx := WithTokenInfo(WithAccessToken(context.Background(), "old-token"), sessionInfo)
+	ctx := WithTokenInfo(context.Background(), sessionInfo)
 
 	header := http.Header{}
 	header.Set("Authorization", "Bearer refreshed-token")
@@ -562,7 +568,7 @@ func TestCheckRequestMatchesSessionAcceptsARefreshedToken(t *testing.T) {
 // the error would then act with one that was never approved.
 func TestCheckRequestMatchesSessionReturnsNoTokenOnRejection(t *testing.T) {
 	sessionInfo := &IntrospectionResponse{Active: true, Sub: "user-123"}
-	ctx := WithTokenInfo(WithAccessToken(context.Background(), "session-token"), sessionInfo)
+	ctx := WithTokenInfo(context.Background(), sessionInfo)
 
 	header := http.Header{}
 	header.Set("Authorization", "Bearer someone-elses-token")
@@ -624,7 +630,7 @@ func TestCheckRequestMatchesSessionRejectsADifferentSubject(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := WithTokenInfo(WithAccessToken(context.Background(), "session-token"), tt.sessionInfo)
+			ctx := WithTokenInfo(context.Background(), tt.sessionInfo)
 			header := http.Header{}
 			header.Set("Authorization", "Bearer other-token")
 
@@ -634,25 +640,6 @@ func TestCheckRequestMatchesSessionRejectsADifferentSubject(t *testing.T) {
 				t.Errorf("error = %v, want one wrapping ErrSessionUserMismatch", err)
 			}
 		})
-	}
-}
-
-// The common case, an unchanged token, must not pay for an introspection call.
-func TestCheckRequestMatchesSessionSkipsValidationForTheSameToken(t *testing.T) {
-	ctx := WithTokenInfo(
-		WithAccessToken(context.Background(), "same-token"),
-		&IntrospectionResponse{Active: true, Sub: "user-123"},
-	)
-	header := http.Header{}
-	header.Set("Authorization", "Bearer same-token")
-
-	identifier := &fakeIdentifier{}
-
-	if _, err := CheckRequestMatchesSession(ctx, header, identifier); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if identifier.calls != 0 {
-		t.Errorf("validated %d times for an unchanged token, want 0", identifier.calls)
 	}
 }
 
