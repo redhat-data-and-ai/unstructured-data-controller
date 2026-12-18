@@ -261,6 +261,11 @@ func (in *ControllerConfigSpec) DeepCopyInto(out *ControllerConfigSpec) {
 		*out = new(int)
 		**out = **in
 	}
+	if in.ConcurrentDestinationFiles != nil {
+		in, out := &in.ConcurrentDestinationFiles, &out.ConcurrentDestinationFiles
+		*out = new(int32)
+		**out = **in
+	}
 	if in.SnowflakeConfig != nil {
 		in, out := &in.SnowflakeConfig, &out.SnowflakeConfig
 		*out = new(SnowflakeConfig)

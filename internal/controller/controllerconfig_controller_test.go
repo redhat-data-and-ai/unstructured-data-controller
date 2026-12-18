@@ -451,6 +451,7 @@ func restoreControllerConfigGlobals(t *testing.T) {
 	ldapClient, ldapConfig, driveConfig := LDAPClient, ldapClientConfig, GoogleDriveControllerCfg
 	cacheClient, cacheGeneration := CacheClient, cacheBuiltForGeneration
 	s3Client := awsclienthandler.FileStoreS3Client
+	destinationFiles := concurrentDestinationFilesCfg.Load()
 	t.Cleanup(func() {
 		dataStorageBucket, dataStorageDirectory, controllerConfigSecretRef, controllerConfigNamespace =
 			bucket, directory, secretRef, namespace
@@ -460,6 +461,7 @@ func restoreControllerConfigGlobals(t *testing.T) {
 		LDAPClient, ldapClientConfig, GoogleDriveControllerCfg = ldapClient, ldapConfig, driveConfig
 		CacheClient, cacheBuiltForGeneration = cacheClient, cacheGeneration
 		awsclienthandler.FileStoreS3Client = s3Client
+		concurrentDestinationFilesCfg.Store(destinationFiles)
 	})
 }
 
@@ -734,4 +736,68 @@ func TestSetCacheClient(t *testing.T) {
 			assert.Same(t, current, CacheClient, "the shared group memberships must survive")
 		})
 	}
+}
+
+// concurrentDestinationFiles reaches the next destination sync without a
+// restart, and removing it goes back to the default rather than keeping the last value.
+func TestReconcilePublishesConcurrentDestinationFiles(t *testing.T) {
+	four := int32(4)
+	tests := []struct {
+		name       string
+		configured *int32
+		want       int
+	}{
+		{name: "a configured value is used", configured: &four, want: 4},
+		{name: "an unset value falls back to the default", want: defaultConcurrentDestinationFiles},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			restoreControllerConfigGlobals(t)
+			withPublishedAccounts(t, googleDriveAccounts{})
+			awsclienthandler.FileStoreS3Client = &s3.Client{}
+			// Left by an earlier ControllerConfig revision.
+			concurrentDestinationFilesCfg.Store(7)
+			config := &operatorv1alpha1.ControllerConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: operatorv1alpha1.ControllerConfigName, Namespace: testDriveNamespace},
+				Spec: operatorv1alpha1.ControllerConfigSpec{
+					SecretRef:                  testControllerSecret,
+					ConcurrentDestinationFiles: tt.configured,
+				},
+			}
+			// No Secret, so the reconcile ends early: the value must apply regardless.
+			reconciler := &ControllerConfigReconciler{Client: &reconcileClient{config: config}}
+
+			result, err := reconciler.Reconcile(context.Background(),
+				ctrl.Request{NamespacedName: client.ObjectKeyFromObject(config)})
+
+			require.NoError(t, err)
+			assert.Equal(t, ctrl.Result{RequeueAfter: 10 * time.Second}, result, "the reconcile must have ended early")
+			assert.Equal(t, tt.want, concurrentDestinationFiles())
+		})
+	}
+}
+
+// failingGetClient fails every Get with err.
+type failingGetClient struct {
+	client.Client
+	err error
+}
+
+func (c *failingGetClient) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	return c.err
+}
+
+// A ControllerConfig that cannot be read leaves the published value alone.
+func TestReconcileKeepsConcurrentDestinationFilesWhenConfigCannotBeRead(t *testing.T) {
+	restoreControllerConfigGlobals(t)
+	concurrentDestinationFilesCfg.Store(7)
+	errGet := errors.New("api server unavailable")
+	reconciler := &ControllerConfigReconciler{Client: &failingGetClient{err: errGet}}
+
+	_, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{
+		Name: operatorv1alpha1.ControllerConfigName, Namespace: testDriveNamespace,
+	}})
+
+	require.ErrorIs(t, err, errGet)
+	assert.Equal(t, 7, concurrentDestinationFiles())
 }

@@ -74,6 +74,8 @@ var (
 	vlmAPIKey                 string
 	vlmAPIURL                 string
 	vlmModelID                string
+	// Zero until a ControllerConfig sets concurrentDestinationFiles.
+	concurrentDestinationFilesCfg atomic.Int32
 	// Published as one whole value rather than field by field: the document
 	// processor reads it from another goroutine, and a piecemeal update could
 	// hand it a credential from one revision paired with an endpoint from
@@ -149,6 +151,11 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
+	var configuredDestinationFiles int32
+	if config.Spec.ConcurrentDestinationFiles != nil {
+		configuredDestinationFiles = *config.Spec.ConcurrentDestinationFiles
+	}
+	concurrentDestinationFilesCfg.Store(configuredDestinationFiles)
 	dataStorageBucket = config.Spec.DataStorageBucket
 	dataStorageDirectory = config.Spec.DataStorageDirectory
 	controllerConfigSecretRef = config.Spec.SecretRef

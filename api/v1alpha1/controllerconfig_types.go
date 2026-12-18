@@ -43,6 +43,7 @@ import (
 //	    concurrentDownloads: 10
 //	    workspaceUser:                       # optional, for credentialsFrom: controllerWorkspaceUser
 //	      email: drive-crawler@example.com
+//	  concurrentDestinationFiles: 10         # optional, files a DestinationSyncer uploads at once
 //	status:
 //	  conditions:
 //	    - type: ConfigReady
@@ -117,6 +118,14 @@ type ControllerConfigSpec struct {
 	// pipeline
 	// +kubebuilder:validation:Minimum=1
 	UnstructuredDataPipelineResyncInterval *int `json:"unstructuredDataPipelineResyncInterval,omitempty"`
+
+	// concurrentDestinationFiles is how many files a DestinationSyncer uploads at
+	// once. Defaults to 10. Each file being uploaded is held in memory, so a high
+	// value with large files costs memory.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	ConcurrentDestinationFiles *int32 `json:"concurrentDestinationFiles,omitempty"`
 
 	// deprecated
 	// Deprecated: This field is no longer used and will be removed in a future release.
