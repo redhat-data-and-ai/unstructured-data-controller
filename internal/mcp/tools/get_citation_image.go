@@ -278,9 +278,6 @@ On error: report the exact error to the user and STOP. Do NOT retry with other p
 			strings.ToUpper(strings.ReplaceAll(qc.Database, "-", "_")),
 			strings.ToUpper(qc.Schema), strings.ToUpper(qc.Table), args.ChunkID)
 		if err != nil {
-			if snowflake.IsOAuthTokenExpiredError(err) {
-				return handleOAuthExpiry(ctx, log)
-			}
 			// A failed query is not an absent chunk. Reporting it as one would
 			// have the model stop and tell the user their citation does not
 			// exist, when the warehouse was briefly unreachable.

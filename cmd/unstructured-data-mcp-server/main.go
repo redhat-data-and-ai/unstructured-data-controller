@@ -112,11 +112,12 @@ func main() {
 			"note", "a token revoked before it expires stays accepted; use introspection in production")
 	}
 
-	// Built before the tools because the Drive search tool needs it to confirm
-	// a request belongs to the session it arrived on.
+	// Built before the tools because tool calls need it to confirm a request
+	// belongs to the session it arrived on.
 	oauthMiddleware := auth.NewMiddleware(provider, slog.Default(), oauthCfg.DisableIntrospection,
 		middlewareOpts...)
 	oauthServer := auth.NewOAuthServer(provider, oauthCfg.CallbackURL, oauthStore, slog.Default())
+	mcpServer.AddReceivingMiddleware(mcptools.SessionTokenMiddleware(oauthMiddleware))
 
 	mcptools.RegisterListPipelines(mcpServer, k8sClient)
 	mcptools.RegisterGetChunksForEmbeddings(mcpServer, k8sClient, embeddingClient, rerankerClient, rerankerPoolDepth)

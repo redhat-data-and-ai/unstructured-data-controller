@@ -18,7 +18,6 @@ package auth
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -174,7 +173,6 @@ type contextKey int
 const (
 	tokenInfoKey contextKey = iota
 	accessTokenKey
-	invalidateTokenKey
 )
 
 // TokenInfoFromContext retrieves the IntrospectionResponse stored by the auth middleware.
@@ -197,15 +195,6 @@ func AccessTokenFromContext(ctx context.Context) (string, bool) {
 // WithAccessToken stores the raw OAuth access token in the given context.
 func WithAccessToken(ctx context.Context, token string) context.Context {
 	return context.WithValue(ctx, accessTokenKey, token)
-}
-
-// InvalidateTokenFromContext retrieves the cache-invalidation function stored by the
-// auth middleware. Calling it removes the token from the introspection cache so the
-// next request is re-validated and, if the token has since expired, the middleware
-// returns 401 and triggers a fresh OAuth login.
-func InvalidateTokenFromContext(ctx context.Context) (func(), bool) {
-	fn, ok := ctx.Value(invalidateTokenKey).(func())
-	return fn, ok
 }
 
 type tokenCacheEntry struct {
@@ -318,32 +307,8 @@ func (m *Middleware) Authenticate(next http.Handler) http.Handler {
 			return
 		}
 
-		// Wrap in a cancellable context. The cancel function is stored alongside the
-		// cache-invalidation so that tools can close the SSE session on the spot when
-		// the downstream OAuth token (e.g. Snowflake) expires. Closing the session
-		// forces the client to open a new connection, which re-enters this middleware,
-		// receives a 401 (token now inactive), and triggers a fresh OAuth login.
-		// defer cancel() is the cleanup path for a session that closes normally.
-		ctx, cancel := context.WithCancel(r.Context())
-		defer cancel()
-
-		ctx = WithTokenInfo(ctx, resp)
+		ctx := WithTokenInfo(r.Context(), resp)
 		ctx = WithAccessToken(ctx, token)
-		ctx = context.WithValue(ctx, invalidateTokenKey, func() {
-			// Mark the token as inactive in the cache rather than deleting it.
-			// Deleting causes re-introspection, but the SSO access token may still
-			// be valid even after the downstream Snowflake session expires (the two
-			// have independent TTLs). Re-introspection would return Active:true,
-			// middleware would let the request through, and Snowflake would reject
-			// it again. Storing Active:false forces a 401 on the next request,
-			// signalling Cursor to use the refresh_token to obtain a new access_token
-			// that starts a fresh Snowflake session.
-			m.cache.Store(token, &tokenCacheEntry{
-				response:  &IntrospectionResponse{Active: false},
-				expiresAt: time.Now().Add(m.cacheTTL),
-			})
-			cancel()
-		})
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -379,44 +344,14 @@ func SubjectOf(resp *IntrospectionResponse) string {
 // CheckRequestMatchesSession reports whether this request was sent by the same
 // caller who opened the session, and returns the request's own bearer token.
 //
-// The returned token is the one to act with. An MCP handler's context belongs
-// to the session, so the token stored there is whatever opened it; after a
-// refresh that is stale while the request carries a live one.
-//
-// A different token is accepted only when it resolves to the same subject,
-// which is what makes a refresh work. Returns ErrSessionUserMismatch
-// otherwise, and never returns a token alongside an error.
+// The session's context is used only for who opened it; the token always comes
+// from the request, since a refresh replaces it mid-session. Returns
+// ErrSessionUserMismatch otherwise, and never returns a token alongside an error.
 func CheckRequestMatchesSession(
 	ctx context.Context, requestHeader http.Header, identifier TokenIdentifier,
 ) (string, error) {
-	sessionToken, ok := AccessTokenFromContext(ctx)
-	if !ok || sessionToken == "" {
-		return "", ErrSessionUserMismatch
-	}
-	if requestHeader == nil {
-		return "", ErrSessionUserMismatch
-	}
-
-	requestToken, err := bearerTokenFromHeader(requestHeader.Get("Authorization"))
-	if err != nil {
-		return "", ErrSessionUserMismatch
-	}
-
-	// Same token needs no second opinion. Constant time because it compares a
-	// secret and is reachable by anyone who can reach the endpoint.
-	if subtle.ConstantTimeCompare([]byte(sessionToken), []byte(requestToken)) == 1 {
-		return requestToken, nil
-	}
-
-	// A different token is only acceptable if it belongs to the same person,
-	// which covers a refresh. Without an identifier there is no way to tell,
-	// so refuse.
-	if identifier == nil {
-		return "", ErrSessionUserMismatch
-	}
-
 	sessionInfo, ok := TokenInfoFromContext(ctx)
-	if !ok {
+	if !ok || identifier == nil || requestHeader == nil {
 		return "", ErrSessionUserMismatch
 	}
 	sessionSubject := SubjectOf(sessionInfo)
@@ -424,6 +359,10 @@ func CheckRequestMatchesSession(
 		return "", fmt.Errorf("%w: the session's token carries no subject", ErrSessionUserMismatch)
 	}
 
+	requestToken, err := bearerTokenFromHeader(requestHeader.Get("Authorization"))
+	if err != nil {
+		return "", ErrSessionUserMismatch
+	}
 	requestInfo, err := identifier.Identify(ctx, requestToken)
 	if err != nil {
 		return "", fmt.Errorf("%w: validating the request token: %w", ErrSessionUserMismatch, err)
