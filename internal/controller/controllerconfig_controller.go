@@ -86,6 +86,8 @@ var (
 	GlobalGoogleClient                     google.GoogleClient
 	controllerConfigSecretRef              string
 	controllerConfigNamespace              string
+	// Zero until a ControllerConfig sets concurrentSourceFiles.
+	concurrentSourceFilesCfg atomic.Int32
 
 	// What each shared client above was last built from, so a reconcile
 	// rebuilds it only when that input changes.
@@ -153,6 +155,11 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	dataStorageDirectory = config.Spec.DataStorageDirectory
 	controllerConfigSecretRef = config.Spec.SecretRef
 	controllerConfigNamespace = req.Namespace
+	var concurrentSourceFiles int32
+	if config.Spec.ConcurrentSourceFiles != nil {
+		concurrentSourceFiles = *config.Spec.ConcurrentSourceFiles
+	}
+	concurrentSourceFilesCfg.Store(concurrentSourceFiles)
 
 	// fetch operator-level secret for filestore + docling credentials
 	secret := &corev1.Secret{}

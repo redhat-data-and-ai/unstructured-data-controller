@@ -121,10 +121,11 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{}, r.handleError(ctx, sourceCrawlerCR, fmt.Errorf("failed to create source S3 client: %w", err))
 		}
 		source = &unstructured.S3BucketSource{
-			S3Client:  sourceS3Client,
-			Bucket:    sourceCrawlerConfig.S3Config.Bucket,
-			Prefix:    sourceCrawlerConfig.S3Config.Prefix,
-			OutputDir: outputDir,
+			S3Client:        sourceS3Client,
+			Bucket:          sourceCrawlerConfig.S3Config.Bucket,
+			Prefix:          sourceCrawlerConfig.S3Config.Prefix,
+			OutputDir:       outputDir,
+			ConcurrentFiles: concurrentSourceFiles(),
 		}
 
 	case operatorv1alpha1.TypeGoogleDrive:
@@ -239,6 +240,18 @@ func handleSQSWakeUp(ctx context.Context, sqsClient *sqs.Client, queueURL, bucke
 
 	// requeue immediately — the long poll inside DrainSQSQueue is the wait
 	return ctrl.Result{Requeue: true}
+}
+
+// defaultConcurrentSourceFiles is used until a ControllerConfig sets
+// concurrentSourceFiles; it matches Google Drive's concurrentDownloads default.
+const defaultConcurrentSourceFiles = 10
+
+// concurrentSourceFiles is how many files an S3 or Git crawl syncs at once.
+func concurrentSourceFiles() int {
+	if configured := concurrentSourceFilesCfg.Load(); configured > 0 {
+		return int(configured)
+	}
+	return defaultConcurrentSourceFiles
 }
 
 func (r *SourceCrawlerReconciler) buildGDriveSource(
@@ -472,15 +485,16 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 		}
 
 		gitSource := &unstructured.GitSource{
-			GitClient:   gitClient,
-			Filter:      filter,
-			FileFormats: repo.FileFormats,
-			OutputDir:   repoOutputDir,
-			CommitSHA:   currentHash,
-			RepoURL:     repo.Repo,
-			RepoSlug:    slug,
-			Revision:    revision,
-			Provider:    gitConfig.Provider,
+			GitClient:       gitClient,
+			Filter:          filter,
+			FileFormats:     repo.FileFormats,
+			OutputDir:       repoOutputDir,
+			CommitSHA:       currentHash,
+			RepoURL:         repo.Repo,
+			RepoSlug:        slug,
+			Revision:        revision,
+			Provider:        gitConfig.Provider,
+			ConcurrentFiles: concurrentSourceFiles(),
 		}
 
 		storedFiles, syncErr := gitSource.SyncFilesToFilestore(ctx, fs)

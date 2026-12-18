@@ -46,14 +46,51 @@ type DataSource interface {
 	SyncFilesToFilestore(ctx context.Context, fs *filestore.FileStore) ([]RawFileMetadata, error)
 }
 
+// storeAll calls storeOne for every item, at most limit at once (one when limit
+// is below 1). It returns the files stored and each failure keyed by file path.
+func storeAll[T any](
+	limit int, items []T, storeOne func(T) (stored *RawFileMetadata, filePath string, err error),
+) ([]RawFileMetadata, map[string]error) {
+	var mu sync.Mutex
+	storedFiles := []RawFileMetadata{}
+	errorList := map[string]error{}
+
+	slots := make(chan struct{}, max(limit, 1))
+	var workers sync.WaitGroup
+	for _, item := range items {
+		slots <- struct{}{}
+		workers.Go(func() {
+			defer func() { <-slots }()
+			stored, filePath, err := storeOne(item)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errorList[filePath] = err
+				return
+			}
+			if stored != nil {
+				storedFiles = append(storedFiles, *stored)
+			}
+		})
+	}
+	workers.Wait()
+	return storedFiles, errorList
+}
+
 type S3BucketSource struct {
 	S3Client  *s3.Client
 	Bucket    string
 	Prefix    string
 	OutputDir string
+	// ConcurrentFiles is the most objects synced at once; below 1 means one.
+	ConcurrentFiles int
 }
 
 func (s *S3BucketSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.FileStore) ([]RawFileMetadata, error) {
+	return s.sync(ctx, fs)
+}
+
+func (s *S3BucketSource) sync(ctx context.Context, store objectStore) ([]RawFileMetadata, error) {
 	logger := log.FromContext(ctx)
 	logger.Info("listing objects in prefix", "bucket", s.Bucket, "prefix", s.Prefix)
 	objects, err := awsclienthandler.ListObjectsInPrefix(ctx, s.S3Client, s.Bucket, s.Prefix)
@@ -61,8 +98,17 @@ func (s *S3BucketSource) SyncFilesToFilestore(ctx context.Context, fs *filestore
 		return nil, err
 	}
 
-	storedFiles := []RawFileMetadata{}
-	errorList := map[string]error{}
+	// One listing replaces an existence check per object and also finds what to delete.
+	localFiles, err := store.ListFilesInPath(ctx, s.outputPrefix())
+	if err != nil {
+		return nil, fmt.Errorf("listing filestore path %s: %w", s.outputPrefix(), err)
+	}
+	storedPaths := make(map[string]bool, len(localFiles))
+	for _, localFilePath := range localFiles {
+		storedPaths[localFilePath] = true
+	}
+
+	files := []RawFileMetadata{}
 	sourceFileMap := map[string]bool{}
 
 	for _, object := range objects {
@@ -83,26 +129,24 @@ func (s *S3BucketSource) SyncFilesToFilestore(ctx context.Context, fs *filestore
 			FileURL:    s.objectURL(ctx, *object.Key),
 			SourceType: "s3",
 		}
-		logger.Info("storing file", "file", file.FilePath)
 		sourceFileMap[file.FilePath] = true
+		files = append(files, file)
+	}
 
-		stored, err := s.storeFile(ctx, fs, &file)
+	storeObject := func(file RawFileMetadata) (*RawFileMetadata, string, error) {
+		logger.Info("storing file", "file", file.FilePath)
+		stored, err := s.storeFile(ctx, store, &file, storedPaths)
 		if err != nil {
 			logger.Error(err, "failed to store file", "file", file.FilePath)
-			errorList[file.FilePath] = err
-			continue
+			return nil, file.FilePath, err
 		}
-		if stored {
-			logger.Info("successfully stored file", "file", file.FilePath)
-			storedFiles = append(storedFiles, file)
+		if !stored {
+			return nil, file.FilePath, nil
 		}
+		logger.Info("successfully stored file", "file", file.FilePath)
+		return &file, file.FilePath, nil
 	}
-	// Listing all the file in the local s3 filestore
-	localFiles, err := fs.ListFilesInPath(ctx, s.outputPrefix())
-	if err != nil {
-		logger.Error(err, "failed to list files in filestore", "prefix", s.Prefix)
-		return nil, err
-	}
+	storedFiles, errorList := storeAll(s.ConcurrentFiles, files, storeObject)
 
 	// logic to delete files and its respective files if the file is removed from upstream bucket
 	for _, localFilePath := range localFiles {
@@ -113,7 +157,7 @@ func (s *S3BucketSource) SyncFilesToFilestore(ctx context.Context, fs *filestore
 
 		if _, exists := sourceFileMap[rawFilePath]; !exists {
 			logger.Info("file or its parent does not exist in the source, deleting from the filestore", "file", localFilePath)
-			if err := fs.Delete(ctx, localFilePath); err != nil {
+			if err := store.Delete(ctx, localFilePath); err != nil {
 				logger.Error(err, "failed to delete file from filestore", "file", localFilePath)
 				errorList[localFilePath] = err
 			} else {
@@ -135,35 +179,23 @@ func (s *S3BucketSource) SyncFilesToFilestore(ctx context.Context, fs *filestore
 
 // storeFile will store the given file to the filestore
 // it will make sure that the file is unique by comparing the object's ETag with the file's metadata
-func (s *S3BucketSource) storeFile(ctx context.Context, fs *filestore.FileStore, file *RawFileMetadata) (bool, error) {
+func (s *S3BucketSource) storeFile(
+	ctx context.Context, store objectStore, file *RawFileMetadata, storedPaths map[string]bool,
+) (bool, error) {
 	logger := log.FromContext(ctx)
 	logger.Info("storing file", "file", file.FilePath)
 
 	filePath := file.FilePath
 	metadataPath := MetadataPath(filePath)
 
-	// check if the file exists in the filestore
-
-	// for a file to exist in the filestore, both, the file and the metadata file must exist
-	fileExists, err := fs.Exists(ctx, filePath)
-	if err != nil {
-		logger.Error(err, "failed to check if file exists in filestore", "file", filePath)
-		return false, err
-	}
-
-	metadataExists, err := fs.Exists(ctx, metadataPath)
-	if err != nil {
-		logger.Error(err, "failed to check if metadata file exists in filestore", "file", metadataPath)
-		return false, err
-	}
-
 	contentChanged := true
-	if fileExists && metadataExists {
+	// for a file to exist in the filestore, both, the file and the metadata file must exist
+	if storedPaths[filePath] && storedPaths[metadataPath] {
 		logger.Info("file and metadata file exist in filestore, checking if they are the same", "file",
 			filePath, "metadataFile", metadataPath)
 
 		// then compare the metadata file's ETag with the object's ETag
-		metadata, err := fs.Retrieve(ctx, metadataPath)
+		metadata, err := store.Retrieve(ctx, metadataPath)
 		if err != nil {
 			logger.Error(err, "failed to retrieve metadata file from filestore", "file", metadataPath)
 			return false, err
@@ -200,7 +232,7 @@ func (s *S3BucketSource) storeFile(ctx context.Context, fs *filestore.FileStore,
 			logger.Error(err, "failed to read object from S3", "file", filePath)
 			return false, err
 		}
-		if err = fs.Store(ctx, filePath, data); err != nil {
+		if err = store.Store(ctx, filePath, data); err != nil {
 			logger.Error(err, "failed to store file in filestore", "file", filePath)
 			return false, err
 		}
@@ -211,7 +243,7 @@ func (s *S3BucketSource) storeFile(ctx context.Context, fs *filestore.FileStore,
 		logger.Error(err, "failed to marshal metadata file", "file", metadataPath)
 		return false, err
 	}
-	if err = fs.Store(ctx, metadataPath, metadataData); err != nil {
+	if err = store.Store(ctx, metadataPath, metadataData); err != nil {
 		logger.Error(err, "failed to store metadata file in filestore", "file", metadataPath)
 		return false, err
 	}
@@ -281,12 +313,13 @@ type DriveClient interface {
 	Close()
 }
 
-// objectStore is the part of the filestore GDriveSource uses.
+// objectStore is the part of the filestore the sources use.
 type objectStore interface {
 	Store(ctx context.Context, filePath string, data []byte) error
 	Retrieve(ctx context.Context, filePath string) ([]byte, error)
 	Exists(ctx context.Context, filePath string) (bool, error)
 	ListFilesInPath(ctx context.Context, prefix string) ([]string, error)
+	Delete(ctx context.Context, filePath string) error
 }
 
 var errAllRootsFailed = errors.New(

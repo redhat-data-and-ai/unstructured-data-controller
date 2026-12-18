@@ -246,6 +246,11 @@ func (in *ControllerConfigSpec) DeepCopyInto(out *ControllerConfigSpec) {
 		*out = new(string)
 		**out = **in
 	}
+	if in.ConcurrentSourceFiles != nil {
+		in, out := &in.ConcurrentSourceFiles, &out.ConcurrentSourceFiles
+		*out = new(int32)
+		**out = **in
+	}
 	if in.GoogleDriveConfig != nil {
 		in, out := &in.GoogleDriveConfig, &out.GoogleDriveConfig
 		*out = new(GoogleDriveControllerConfig)

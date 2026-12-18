@@ -43,6 +43,8 @@ type GitSource struct {
 	RepoSlug    string
 	Revision    string
 	Provider    v1alpha1.GitProvider
+	// ConcurrentFiles is the most files synced at once; below 1 means one.
+	ConcurrentFiles int
 }
 
 func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.FileStore) ([]RawFileMetadata, error) {
@@ -56,21 +58,39 @@ func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.File
 	}
 
 	logger.Info("discovered files from git repo", "count", len(entries))
+	return g.storeEntries(ctx, fs, entries)
+}
 
-	var storedFiles []RawFileMetadata
-	errorList := map[string]error{}
+// storeEntries stores the walked files, deletes stored files no longer in the
+// repo, and returns the files stored even when some failed.
+func (g *GitSource) storeEntries(
+	ctx context.Context, store objectStore, entries []gitclient.FileEntry,
+) ([]RawFileMetadata, error) {
+	logger := log.FromContext(ctx)
+
+	// One listing replaces an existence check per file and also finds what to delete.
+	localFiles, err := store.ListFilesInPath(ctx, g.OutputDir)
+	if err != nil {
+		return nil, fmt.Errorf("listing filestore path %s: %w", g.OutputDir, err)
+	}
+	storedPaths := make(map[string]bool, len(localFiles))
+	for _, localFilePath := range localFiles {
+		storedPaths[localFilePath] = true
+	}
+
 	sourceFileMap := map[string]bool{}
-
+	toStore := make([]gitclient.FileEntry, 0, len(entries))
 	for _, entry := range entries {
 		if int64(len(entry.Content)) > maxFileSize {
 			logger.Info("WARNING: skipping file exceeding max file size limit",
 				"path", entry.Path, "sizeMB", len(entry.Content)/(1<<20))
 			continue
 		}
+		sourceFileMap[path.Join(g.OutputDir, entry.Path)] = true
+		toStore = append(toStore, entry)
+	}
 
-		storagePath := path.Join(g.OutputDir, entry.Path)
-		sourceFileMap[storagePath] = true
-
+	storeEntry := func(entry gitclient.FileEntry) (*RawFileMetadata, string, error) {
 		file := RawFileMetadata{
 			FilePath:   path.Join(g.RepoSlug, entry.Path),
 			UID:        entry.Hash,
@@ -78,34 +98,29 @@ func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.File
 			FileURL:    g.fileURL(entry.Path),
 			SourceType: "git",
 		}
-
-		stored, err := g.storeFile(ctx, fs, storagePath, &file, entry.Content)
+		stored, err := g.storeFile(ctx, store, path.Join(g.OutputDir, entry.Path), &file, entry.Content, storedPaths)
 		if err != nil {
 			logger.Error(err, "failed to store git file", "path", entry.Path)
-			errorList[entry.Path] = err
-			continue
+			return nil, entry.Path, err
 		}
-		if stored {
-			logger.Info("stored git file", "path", entry.Path)
-			storedFiles = append(storedFiles, file)
+		if !stored {
+			return nil, entry.Path, nil
 		}
+		logger.Info("stored git file", "path", entry.Path)
+		return &file, entry.Path, nil
 	}
+	storedFiles, errorList := storeAll(g.ConcurrentFiles, toStore, storeEntry)
 
-	localFiles, err := fs.ListFilesInPath(ctx, g.OutputDir)
-	if err != nil {
-		logger.Error(err, "failed to list files in filestore for gc", "outputDir", g.OutputDir)
-	} else {
-		for _, localFilePath := range localFiles {
-			rawFilePath := localFilePath
-			if trimmed, ok := strings.CutSuffix(localFilePath, ".json"); ok {
-				rawFilePath = trimmed
-			}
-			if _, exists := sourceFileMap[rawFilePath]; !exists {
-				logger.Info("file no longer in git repo, deleting from filestore", "file", localFilePath)
-				if err := fs.Delete(ctx, localFilePath); err != nil {
-					logger.Error(err, "failed to delete file from filestore", "file", localFilePath)
-					errorList[localFilePath] = err
-				}
+	for _, localFilePath := range localFiles {
+		rawFilePath := localFilePath
+		if trimmed, ok := strings.CutSuffix(localFilePath, ".json"); ok {
+			rawFilePath = trimmed
+		}
+		if _, exists := sourceFileMap[rawFilePath]; !exists {
+			logger.Info("file no longer in git repo, deleting from filestore", "file", localFilePath)
+			if err := store.Delete(ctx, localFilePath); err != nil {
+				logger.Error(err, "failed to delete file from filestore", "file", localFilePath)
+				errorList[localFilePath] = err
 			}
 		}
 	}
@@ -138,24 +153,15 @@ func (g *GitSource) fileURL(filePath string) string {
 }
 
 func (*GitSource) storeFile(
-	ctx context.Context, fs *filestore.FileStore, storagePath string, file *RawFileMetadata, content []byte,
+	ctx context.Context, store objectStore, storagePath string, file *RawFileMetadata, content []byte,
+	storedPaths map[string]bool,
 ) (bool, error) {
 	logger := log.FromContext(ctx)
 	metadataPath := MetadataPath(storagePath)
 
-	fileExists, err := fs.Exists(ctx, storagePath)
-	if err != nil {
-		return false, err
-	}
-
-	metadataExists, err := fs.Exists(ctx, metadataPath)
-	if err != nil {
-		return false, err
-	}
-
 	contentChanged := true
-	if fileExists && metadataExists {
-		metadata, err := fs.Retrieve(ctx, metadataPath)
+	if storedPaths[storagePath] && storedPaths[metadataPath] {
+		metadata, err := store.Retrieve(ctx, metadataPath)
 		if err != nil {
 			return false, err
 		}
@@ -173,7 +179,7 @@ func (*GitSource) storeFile(
 	}
 
 	if contentChanged {
-		if err := fs.Store(ctx, storagePath, content); err != nil {
+		if err := store.Store(ctx, storagePath, content); err != nil {
 			return false, fmt.Errorf("failed to store file %s: %w", storagePath, err)
 		}
 	}
@@ -182,7 +188,7 @@ func (*GitSource) storeFile(
 	if err != nil {
 		return false, fmt.Errorf("failed to marshal metadata for %s: %w", storagePath, err)
 	}
-	if err := fs.Store(ctx, metadataPath, metadataData); err != nil {
+	if err := store.Store(ctx, metadataPath, metadataData); err != nil {
 		return false, fmt.Errorf("failed to store metadata for %s: %w", storagePath, err)
 	}
 

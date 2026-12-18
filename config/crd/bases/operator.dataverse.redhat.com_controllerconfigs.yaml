@@ -51,6 +51,13 @@ spec:
                   deprecated
                   Deprecated: This field is no longer used and will be removed in a future release.
                 type: string
+              concurrentSourceFiles:
+                description: |-
+                  concurrentSourceFiles is how many files an S3 or Git source crawl syncs at
+                  once. Defaults to 10. Google Drive uses googleDriveConfig.concurrentDownloads.
+                format: int32
+                minimum: 1
+                type: integer
               dataStorageBucket:
                 description: data storage
                 type: string

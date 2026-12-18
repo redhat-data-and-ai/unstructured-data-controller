@@ -109,7 +109,9 @@ type memStore struct {
 	storeErr error
 	// failPrefix limits storeErr to paths under it, when set.
 	failPrefix string
+	listErr    error
 	stores     int
+	deletes    int
 }
 
 func newMemStore() *memStore { return &memStore{files: map[string][]byte{}} }
@@ -145,6 +147,9 @@ func (m *memStore) Exists(_ context.Context, filePath string) (bool, error) {
 func (m *memStore) ListFilesInPath(_ context.Context, prefix string) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
 	var paths []string
 	for filePath := range m.files {
 		if strings.HasPrefix(filePath, prefix) {
@@ -153,6 +158,17 @@ func (m *memStore) ListFilesInPath(_ context.Context, prefix string) ([]string, 
 	}
 	slices.Sort(paths)
 	return paths, nil
+}
+
+func (m *memStore) Delete(_ context.Context, filePath string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.files[filePath]; !ok {
+		return fmt.Errorf("file does not exist: %s", filePath)
+	}
+	delete(m.files, filePath)
+	m.deletes++
+	return nil
 }
 
 func (m *memStore) storeCount() int {

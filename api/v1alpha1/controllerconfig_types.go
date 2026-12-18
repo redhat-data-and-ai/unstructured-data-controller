@@ -30,6 +30,7 @@ import (
 //	  maxConcurrentDoclingTasks: 5
 //	  maxConcurrentLangchainTasks: 3
 //	  unstructuredDataPipelineResyncInterval: 300  # seconds
+//	  concurrentSourceFiles: 10              # optional, files synced at once by S3 and Git crawls
 //	  ldapConfig:                            # optional, required for googleDrive source type
 //	    server: "ldap://ldap.example.com:389"
 //	    baseUserDN: "ou=People,dc=example,dc=com"
@@ -105,6 +106,12 @@ type ControllerConfigSpec struct {
 	// gemini
 	// +optional
 	GeminiEndpoint string `json:"geminiEndpoint,omitempty"`
+
+	// concurrentSourceFiles is how many files an S3 or Git source crawl syncs at
+	// once. Defaults to 10. Google Drive uses googleDriveConfig.concurrentDownloads.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	ConcurrentSourceFiles *int32 `json:"concurrentSourceFiles,omitempty"`
 
 	// google drive
 	// +optional
