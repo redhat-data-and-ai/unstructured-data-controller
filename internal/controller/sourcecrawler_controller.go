@@ -55,12 +55,18 @@ const (
 	SourceCrawlerControllerName  = "SourceCrawler"
 	defaultCrawlerResyncInterval = 2 * time.Minute
 	defaultGitPollInterval       = 5 * time.Minute
+	// defaultConcurrentSourceFiles is used until a ControllerConfig sets
+	// concurrentSourceFiles; it matches Google Drive's concurrentDownloads default.
+	defaultConcurrentSourceFiles = 10
 )
 
 // SourceCrawlerReconciler reconciles a SourceCrawler object
 type SourceCrawlerReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// FilePool is shared by every S3 and Git crawl in the manager. Nil means
+	// each crawl syncs one file at a time.
+	FilePool *unstructured.FilePool
 }
 
 // +kubebuilder:rbac:groups=operator.dataverse.redhat.com,namespace=unstructured-controller-namespace,resources=sourcecrawlers,verbs=get;list;watch;create;update;patch;delete
@@ -136,6 +142,7 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			Prefix:    sourceCrawlerConfig.S3Config.Prefix,
 			OutputDir: outputDir,
 			Progress:  updateFilesProcessed,
+			FilePool:  r.filePool(),
 		}
 
 	case operatorv1alpha1.TypeGoogleDrive:
@@ -315,6 +322,23 @@ func handleSQSWakeUp(ctx context.Context, sqsClient *sqs.Client, queueURL, bucke
 	return ctrl.Result{Requeue: true}
 }
 
+// filePool returns the shared pool, resized to the configured limit so a
+// ControllerConfig change applies from the next crawl.
+func (r *SourceCrawlerReconciler) filePool() *unstructured.FilePool {
+	if r.FilePool != nil {
+		r.FilePool.SetLimit(concurrentSourceFiles())
+	}
+	return r.FilePool
+}
+
+// concurrentSourceFiles is how many files all S3 and Git crawls sync at once.
+func concurrentSourceFiles() int {
+	if configured := concurrentSourceFilesCfg.Load(); configured > 0 {
+		return int(configured)
+	}
+	return defaultConcurrentSourceFiles
+}
+
 func (r *SourceCrawlerReconciler) buildGDriveSource(
 	ctx context.Context,
 	sourceCrawlerCR *operatorv1alpha1.SourceCrawler,
@@ -483,6 +507,7 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 		}
 	}
 
+	filePool := r.filePool()
 	prevStatusMap := make(map[string]operatorv1alpha1.GitRepoStatus)
 	for _, rs := range sourceCrawlerCR.Status.GitRepoStatus {
 		prevStatusMap[rs.Repo] = rs
@@ -516,8 +541,11 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 
 		configHash := gitRepoConfigHash(repo)
 		prevRepo := prevStatusMap[repo.Repo]
-		if currentHash == prevRepo.CommitSHA && configHash == prevRepo.ConfigHash {
-			files, listErr := fs.ListFilesInPath(ctx, repoOutputDir)
+		if prevRepo.Error != "" {
+			logger.Info("previous git sync failed, retrying", "repo", repo.Repo, "revision", revision)
+		}
+		if gitRepoSynced(prevRepo, currentHash, configHash) {
+			files, listErr := fs.ListFilesInPath(ctx, unstructured.DirPrefix(repoOutputDir))
 			if listErr == nil && len(files) > 0 {
 				logger.Info("git HEAD and config unchanged, skipping clone", "repo", repo.Repo, "revision", revision, "hash", currentHash)
 				repoStatus = append(repoStatus, operatorv1alpha1.GitRepoStatus{
@@ -556,6 +584,7 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 			Revision:    revision,
 			Provider:    gitConfig.Provider,
 			Progress:    progress,
+			FilePool:    filePool,
 		}
 
 		storedFiles, syncErr := gitSource.SyncFilesToFilestore(ctx, fs)
@@ -584,6 +613,12 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 	}
 
 	return repoStatus, nil
+}
+
+// gitRepoSynced reports whether the last sync stored this commit and config
+// without error. A failed sync records the commit too, so it must be retried.
+func gitRepoSynced(prev operatorv1alpha1.GitRepoStatus, commitSHA, configHash string) bool {
+	return prev.Error == "" && prev.CommitSHA == commitSHA && prev.ConfigHash == configHash
 }
 
 func gitRepoConfigHash(repo operatorv1alpha1.GitRepo) string {

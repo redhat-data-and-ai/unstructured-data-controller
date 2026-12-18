@@ -15,6 +15,8 @@ spec:
   # Optional: how many stored files a running crawl waits for before reporting
   # them, so later stages can start before the crawl ends. Minimum 10.
   # sourceCrawlerFilesPerStatusUpdate: 15
+  # Optional: files all S3 and Git crawls sync at once, 1 to 100. Defaults to 10.
+  # concurrentSourceFiles: 10
   # Required when any DocumentProcessor sets pipeline: vlm. Credential is
   # VLM_PIPELINE_API_KEY. Distinct from vlmAPIURL, which is for picture
   # description.
