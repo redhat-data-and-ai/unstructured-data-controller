@@ -18,7 +18,6 @@ package auth
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -345,44 +344,14 @@ func SubjectOf(resp *IntrospectionResponse) string {
 // CheckRequestMatchesSession reports whether this request was sent by the same
 // caller who opened the session, and returns the request's own bearer token.
 //
-// The returned token is the one to act with. An MCP handler's context belongs
-// to the session, so the token stored there is whatever opened it; after a
-// refresh that is stale while the request carries a live one.
-//
-// A different token is accepted only when it resolves to the same subject,
-// which is what makes a refresh work. Returns ErrSessionUserMismatch
-// otherwise, and never returns a token alongside an error.
+// The session's context is used only for who opened it; the token always comes
+// from the request, since a refresh replaces it mid-session. Returns
+// ErrSessionUserMismatch otherwise, and never returns a token alongside an error.
 func CheckRequestMatchesSession(
 	ctx context.Context, requestHeader http.Header, identifier TokenIdentifier,
 ) (string, error) {
-	sessionToken, ok := AccessTokenFromContext(ctx)
-	if !ok || sessionToken == "" {
-		return "", ErrSessionUserMismatch
-	}
-	if requestHeader == nil {
-		return "", ErrSessionUserMismatch
-	}
-
-	requestToken, err := bearerTokenFromHeader(requestHeader.Get("Authorization"))
-	if err != nil {
-		return "", ErrSessionUserMismatch
-	}
-
-	// Same token needs no second opinion. Constant time because it compares a
-	// secret and is reachable by anyone who can reach the endpoint.
-	if subtle.ConstantTimeCompare([]byte(sessionToken), []byte(requestToken)) == 1 {
-		return requestToken, nil
-	}
-
-	// A different token is only acceptable if it belongs to the same person,
-	// which covers a refresh. Without an identifier there is no way to tell,
-	// so refuse.
-	if identifier == nil {
-		return "", ErrSessionUserMismatch
-	}
-
 	sessionInfo, ok := TokenInfoFromContext(ctx)
-	if !ok {
+	if !ok || identifier == nil || requestHeader == nil {
 		return "", ErrSessionUserMismatch
 	}
 	sessionSubject := SubjectOf(sessionInfo)
@@ -390,6 +359,10 @@ func CheckRequestMatchesSession(
 		return "", fmt.Errorf("%w: the session's token carries no subject", ErrSessionUserMismatch)
 	}
 
+	requestToken, err := bearerTokenFromHeader(requestHeader.Get("Authorization"))
+	if err != nil {
+		return "", ErrSessionUserMismatch
+	}
 	requestInfo, err := identifier.Identify(ctx, requestToken)
 	if err != nil {
 		return "", fmt.Errorf("%w: validating the request token: %w", ErrSessionUserMismatch, err)
