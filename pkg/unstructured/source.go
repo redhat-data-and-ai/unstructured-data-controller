@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"golang.org/x/sync/errgroup"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -47,10 +48,11 @@ type DataSource interface {
 }
 
 type S3BucketSource struct {
-	S3Client  *s3.Client
-	Bucket    string
-	Prefix    string
-	OutputDir string
+	S3Client       *s3.Client
+	Bucket         string
+	Prefix         string
+	OutputDir      string
+	DownloadBudget *DownloadBudget
 }
 
 func (s *S3BucketSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.FileStore) ([]RawFileMetadata, error) {
@@ -86,7 +88,7 @@ func (s *S3BucketSource) SyncFilesToFilestore(ctx context.Context, fs *filestore
 		logger.Info("storing file", "file", file.FilePath)
 		sourceFileMap[file.FilePath] = true
 
-		stored, err := s.storeFile(ctx, fs, &file)
+		stored, err := s.storeFile(ctx, fs, &file, aws.ToInt64(object.Size))
 		if err != nil {
 			logger.Error(err, "failed to store file", "file", file.FilePath)
 			errorList[file.FilePath] = err
@@ -135,7 +137,10 @@ func (s *S3BucketSource) SyncFilesToFilestore(ctx context.Context, fs *filestore
 
 // storeFile will store the given file to the filestore
 // it will make sure that the file is unique by comparing the object's ETag with the file's metadata
-func (s *S3BucketSource) storeFile(ctx context.Context, fs *filestore.FileStore, file *RawFileMetadata) (bool, error) {
+// size is the object's listed size, reserved from the download budget while its content is in memory
+func (s *S3BucketSource) storeFile(
+	ctx context.Context, fs *filestore.FileStore, file *RawFileMetadata, size int64,
+) (bool, error) {
 	logger := log.FromContext(ctx)
 	logger.Info("storing file", "file", file.FilePath)
 
@@ -187,6 +192,12 @@ func (s *S3BucketSource) storeFile(ctx context.Context, fs *filestore.FileStore,
 	}
 
 	if contentChanged {
+		release, err := s.DownloadBudget.Reserve(ctx, size)
+		if err != nil {
+			return false, fmt.Errorf("waiting for the download budget: %w", err)
+		}
+		defer release()
+
 		// fetch from S3 using the original key
 		s3Key := s.s3Key(filePath)
 		objectOutput, err := awsclienthandler.GetObject(ctx, s.S3Client, s.Bucket, s3Key)
@@ -309,6 +320,7 @@ type GDriveSource struct {
 	ConcurrentFolders   int
 	ConcurrentDownloads int
 	OutputDir           string
+	DownloadBudget      *DownloadBudget
 	FailedRootFolders   []FailedRootFolder
 	// MetadataWritten counts the item records and permission files the last
 	// sync wrote.
@@ -496,7 +508,8 @@ func (g *GDriveSource) crawlRoots(ctx context.Context) *driveCrawl {
 
 // syncItem stores one crawled item's content, permissions and record. It
 // returns the file's metadata if its content is stored, how many files it
-// wrote, and an error only for a filestore failure.
+// wrote, and an error only for a filestore failure or a crawl cancelled while
+// a download waits for the budget.
 func (g *GDriveSource) syncItem(
 	ctx context.Context, store objectStore, item gdrive.CrawlRecord, deniedRoot bool,
 ) (*RawFileMetadata, int, error) {
@@ -589,7 +602,8 @@ func (g *GDriveSource) syncItem(
 
 // syncContent downloads a file whose stored copy is missing or out of date,
 // and updates record with the outcome. It returns the file's metadata if its
-// current content is stored, and an error only for a filestore failure.
+// current content is stored, and an error only for a filestore failure or a
+// crawl cancelled while the download waits for the budget.
 func (g *GDriveSource) syncContent(
 	ctx context.Context, store objectStore, item gdrive.CrawlRecord, record *DriveItemRecord,
 ) (*RawFileMetadata, error) {
@@ -619,6 +633,17 @@ func (g *GDriveSource) syncContent(
 		logger.V(1).Info("gdrive file unchanged, skipping download")
 		return &record.RawFileMetadata, nil
 	}
+
+	// Only a download of the file's own bytes is bounded by the size Drive reports.
+	reservation := g.sizeLimit
+	if item.FileSize > 0 && !google.Exported(item.MimeType) {
+		reservation = item.FileSize
+	}
+	release, err := g.DownloadBudget.Reserve(ctx, reservation)
+	if err != nil {
+		return nil, fmt.Errorf("waiting to download %s: %w", item.FileID, err)
+	}
+	defer release()
 
 	data, err := g.download(ctx, item.FileID)
 	if err != nil {

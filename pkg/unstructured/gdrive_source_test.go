@@ -49,6 +49,8 @@ type fakeDriveClient struct {
 	permissions    map[string][]gdrive.Permission
 	permissionErrs map[string]error
 	downloads      []string
+	// onDownload, when set, runs as each download starts.
+	onDownload func()
 }
 
 func newFakeDriveClient() *fakeDriveClient {
@@ -74,6 +76,9 @@ func (f *fakeDriveClient) CrawlFolder(
 func (f *fakeDriveClient) DownloadFile(_ context.Context, fileID string, _ int) (io.ReadCloser, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.onDownload != nil {
+		f.onDownload()
+	}
 	f.downloads = append(f.downloads, fileID)
 	if err := f.downloadErrs[fileID]; err != nil {
 		return nil, err
@@ -110,6 +115,8 @@ type memStore struct {
 	// failPrefix limits storeErr to paths under it, when set.
 	failPrefix string
 	stores     int
+	// onStore, when set, runs as each path is stored.
+	onStore func(filePath string)
 }
 
 func newMemStore() *memStore { return &memStore{files: map[string][]byte{}} }
@@ -117,6 +124,9 @@ func newMemStore() *memStore { return &memStore{files: map[string][]byte{}} }
 func (m *memStore) Store(_ context.Context, filePath string, data []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.onStore != nil {
+		m.onStore(filePath)
+	}
 	if m.storeErr != nil && strings.HasPrefix(filePath, m.failPrefix) {
 		return m.storeErr
 	}
@@ -1332,5 +1342,79 @@ func TestGDriveSyncRefetchesAnUploadedXLSXStoredAsPDF(t *testing.T) {
 
 	if client.downloadCount() != 1 {
 		t.Errorf("downloads = %d, want 1: refetched once, then unchanged", client.downloadCount())
+	}
+}
+
+// A download holds its share of the budget from before it starts until its
+// content is stored.
+func TestGDriveSyncReservesTheBudgetUntilTheContentIsStored(t *testing.T) {
+	const sizeLimit = 60
+	tests := []struct {
+		name     string
+		mimeType string
+		size     int64
+		want     int64
+	}{
+		{"an uploaded file reserves the size Drive reports", "application/pdf", 40, 40},
+		{"a file without a size reserves the size limit", "application/pdf", 0, sizeLimit},
+		{"a native file is exported, so it reserves the size limit", "application/vnd.google-apps.document", 40, sizeLimit},
+		{"an uploaded Office file is exported too",
+			"application/vnd.openxmlformats-officedocument.wordprocessingml.document", 40, sizeLimit},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			item := fileRecord("doc1", "doc1", tt.mimeType, t1)
+			item.FileSize = tt.size
+			client := newFakeDriveClient()
+			client.content["doc1"] = []byte("content")
+			client.crawls["root"] = crawlOf(rootRecord("root"), item)
+			store := newMemStore()
+			source := newTestSource(client, newClock())
+			source.sizeLimit = sizeLimit
+			source.DownloadBudget = newBudget(100)
+			var whileDownloading, whileStoring int64
+			client.onDownload = func() { whileDownloading = reserved(source.DownloadBudget) }
+			store.onStore = func(filePath string) {
+				if filePath == driveContentPath(testOutputDir, item) {
+					whileStoring = reserved(source.DownloadBudget)
+				}
+			}
+
+			runSync(t, source, store)
+
+			if whileDownloading != tt.want || whileStoring != tt.want {
+				t.Errorf("reserved %d while downloading and %d while storing, want %d",
+					whileDownloading, whileStoring, tt.want)
+			}
+			if left := reserved(source.DownloadBudget); left != 0 {
+				t.Errorf("%d bytes still reserved after the sync", left)
+			}
+		})
+	}
+}
+
+// A crawl cancelled while a download waits for the budget gives the download
+// up rather than starting it.
+func TestGDriveSyncGivesUpADownloadWhenTheCrawlIsCancelledWhileItWaits(t *testing.T) {
+	client := newFakeDriveClient()
+	client.content["doc1"] = []byte("pdf")
+	client.crawls["root"] = crawlOf(rootRecord("root"), fileRecord("doc1", "a.pdf", "application/pdf", t1))
+	source := newTestSource(client, newClock())
+	source.DownloadBudget = newBudget(10)
+	release, err := source.DownloadBudget.Reserve(t.Context(), 10)
+	if err != nil {
+		t.Fatalf("spending the budget: %v", err)
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+
+	_, err = source.sync(ctx, newMemStore())
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("sync returned %v, want the context's error", err)
+	}
+	if client.downloadCount() != 0 {
+		t.Error("the file was downloaded without a reservation")
 	}
 }
