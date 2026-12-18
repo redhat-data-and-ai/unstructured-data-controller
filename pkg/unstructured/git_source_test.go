@@ -154,6 +154,54 @@ func TestGitStoreEntriesHonoursConcurrencyLimit(t *testing.T) {
 			require.NoError(t, err)
 			assert.Len(t, stored, len(entries))
 			assert.Equal(t, tt.wantPeak, store.peak.Load())
+			assert.Zero(t, store.violations.Load(), "files started past the limit")
 		})
 	}
+}
+
+// A repo named "docs" must not treat the files of a repo named "docs-v2" as
+// its own and delete them.
+func TestGitStoreEntriesLeavesASiblingRepoAlone(t *testing.T) {
+	store := newMemStore()
+	sibling := newGitTestSource()
+	sibling.OutputDir, sibling.RepoSlug = "pipelines/p/stages/crawl/docs-v2", "docs-v2"
+	_, err := sibling.storeEntries(context.Background(), store, twoGitEntries())
+	require.NoError(t, err)
+	source := newGitTestSource()
+	source.OutputDir, source.RepoSlug = "pipelines/p/stages/crawl/docs", "docs"
+
+	stored, err := source.storeEntries(context.Background(), store, twoGitEntries()[:1])
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"docs/docs/a.md"}, filePaths(stored))
+	for _, name := range []string{"docs/a.md", "docs/b.md"} {
+		assert.Contains(t, store.files, sibling.OutputDir+"/"+name)
+		assert.Contains(t, store.files, MetadataPath(sibling.OutputDir+"/"+name))
+	}
+}
+
+func TestGitStoreEntriesStopsWhenCancelled(t *testing.T) {
+	names := []string{"a", "b", "c", "d", "e", "f"}
+	entries := make([]gitclient.FileEntry, 0, len(names))
+	for _, name := range names {
+		entries = append(entries, gitclient.FileEntry{Path: name + ".md", Hash: name, Content: []byte(name)})
+	}
+	source := newGitTestSource()
+	source.ConcurrentFiles = 2
+	store := newHeldStore(t)
+	stalePath := testGitOutputDir + "/removed.md"
+	store.files[stalePath] = []byte("removed from the repo")
+
+	var stored []RawFileMetadata
+	err := syncUntilCancelled(t, store, source.ConcurrentFiles, func(ctx context.Context) error {
+		var err error
+		stored, err = source.storeEntries(ctx, store, entries)
+		return err
+	})
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "syncing "+testGitOutputDir+" stopped")
+	assert.Len(t, stored, source.ConcurrentFiles, "the files already started are still reported")
+	assert.Len(t, store.files, 1+2*source.ConcurrentFiles, "only the files already started are written")
+	assert.Contains(t, store.files, stalePath, "a cancelled sync must not delete")
 }

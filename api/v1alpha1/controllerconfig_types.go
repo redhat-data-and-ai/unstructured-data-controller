@@ -108,8 +108,9 @@ type ControllerConfigSpec struct {
 	GeminiEndpoint string `json:"geminiEndpoint,omitempty"`
 
 	// concurrentSourceFiles is how many files an S3 or Git source crawl syncs at
-	// once. Defaults to 10. Each file in flight is held in memory, up to 128 MB,
-	// hence the maximum. Google Drive uses googleDriveConfig.concurrentDownloads.
+	// once. Defaults to 10. S3 memory is bounded separately by a 2 GiB download
+	// budget shared by all crawls. A Git crawl holds the whole matching tree in
+	// memory whatever this value is. Google Drive uses googleDriveConfig.concurrentDownloads.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=100
 	// +optional

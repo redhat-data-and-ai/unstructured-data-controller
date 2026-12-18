@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/semaphore"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -57,7 +58,14 @@ const (
 	// defaultConcurrentSourceFiles is used until a ControllerConfig sets
 	// concurrentSourceFiles; it matches Google Drive's concurrentDownloads default.
 	defaultConcurrentSourceFiles = 10
+	// s3DownloadBudgetBytes is the most object content all S3 crawls hold in
+	// memory at once, well inside the manager's memory limit.
+	s3DownloadBudgetBytes = 2 << 30
 )
+
+// s3DownloadBudget is shared by every S3 crawl, so concurrent reconciles
+// cannot add up to more than s3DownloadBudgetBytes between them.
+var s3DownloadBudget = semaphore.NewWeighted(s3DownloadBudgetBytes)
 
 // SourceCrawlerReconciler reconciles a SourceCrawler object
 type SourceCrawlerReconciler struct {
@@ -129,6 +137,7 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			Prefix:          sourceCrawlerConfig.S3Config.Prefix,
 			OutputDir:       outputDir,
 			ConcurrentFiles: concurrentSourceFiles(),
+			DownloadBudget:  s3DownloadBudget,
 		}
 
 	case operatorv1alpha1.TypeGoogleDrive:
@@ -458,7 +467,7 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 			logger.Info("previous git sync failed, retrying", "repo", repo.Repo, "revision", revision)
 		}
 		if gitRepoSynced(prevRepo, currentHash, configHash) {
-			files, listErr := fs.ListFilesInPath(ctx, repoOutputDir)
+			files, listErr := fs.ListFilesInPath(ctx, unstructured.DirPrefix(repoOutputDir))
 			if listErr == nil && len(files) > 0 {
 				logger.Info("git HEAD and config unchanged, skipping clone", "repo", repo.Repo, "revision", revision, "hash", currentHash)
 				repoStatus = append(repoStatus, operatorv1alpha1.GitRepoStatus{

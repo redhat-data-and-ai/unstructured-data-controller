@@ -19,7 +19,6 @@ package unstructured
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"path"
@@ -69,9 +68,9 @@ func (g *GitSource) storeEntries(
 	logger := log.FromContext(ctx)
 
 	// One listing replaces an existence check per file and also finds what to delete.
-	localFiles, err := store.ListFilesInPath(ctx, g.OutputDir)
+	localFiles, err := store.ListFilesInPath(ctx, DirPrefix(g.OutputDir))
 	if err != nil {
-		return nil, fmt.Errorf("listing filestore path %s: %w", g.OutputDir, err)
+		return nil, fmt.Errorf("listing filestore path %s: %w", DirPrefix(g.OutputDir), err)
 	}
 	storedPaths := make(map[string]bool, len(localFiles))
 	for _, localFilePath := range localFiles {
@@ -90,7 +89,7 @@ func (g *GitSource) storeEntries(
 		toStore = append(toStore, entry)
 	}
 
-	storeEntry := func(entry gitclient.FileEntry) (*RawFileMetadata, string, error) {
+	storeEntry := func(entry gitclient.FileEntry) (*RawFileMetadata, error) {
 		file := RawFileMetadata{
 			FilePath:   path.Join(g.RepoSlug, entry.Path),
 			UID:        entry.Hash,
@@ -101,15 +100,19 @@ func (g *GitSource) storeEntries(
 		stored, err := g.storeFile(ctx, store, path.Join(g.OutputDir, entry.Path), &file, entry.Content, storedPaths)
 		if err != nil {
 			logger.Error(err, "failed to store git file", "path", entry.Path)
-			return nil, entry.Path, err
+			return nil, err
 		}
 		if !stored {
-			return nil, entry.Path, nil
+			return nil, nil
 		}
 		logger.Info("stored git file", "path", entry.Path)
-		return &file, entry.Path, nil
+		return &file, nil
 	}
-	storedFiles, errorList := storeAll(g.ConcurrentFiles, toStore, storeEntry)
+	entryPath := func(entry gitclient.FileEntry) string { return entry.Path }
+	storedFiles, errorList := storeAll(ctx, g.ConcurrentFiles, toStore, entryPath, storeEntry)
+	if ctx.Err() != nil {
+		return storedFiles, stoppedError(ctx, g.OutputDir, errorList)
+	}
 
 	for _, localFilePath := range localFiles {
 		rawFilePath := localFilePath
@@ -125,15 +128,17 @@ func (g *GitSource) storeEntries(
 		}
 	}
 
-	errorMessage := ""
-	for filePath, err := range errorList {
-		errorMessage += fmt.Sprintf("file: %s, error: %v\n", filePath, err)
-	}
-	if len(errorMessage) > 0 {
-		return storedFiles, errors.New(errorMessage)
+	if err := errorListError(errorList); err != nil {
+		return storedFiles, err
 	}
 
 	return storedFiles, nil
+}
+
+// DirPrefix returns dir ending in exactly one slash, so listing it does not
+// also match a sibling such as "docs-v2" for "docs".
+func DirPrefix(dir string) string {
+	return strings.TrimSuffix(dir, "/") + "/"
 }
 
 // fileURL links to a file on its host, or is empty for a host whose link
