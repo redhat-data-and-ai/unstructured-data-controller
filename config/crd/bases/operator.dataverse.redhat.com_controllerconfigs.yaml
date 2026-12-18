@@ -57,7 +57,7 @@ spec:
                   once. Defaults to 10. Each file in flight is held in memory, up to 128 MB,
                   hence the maximum. Google Drive uses googleDriveConfig.concurrentDownloads.
                 format: int32
-                maximum: 32
+                maximum: 100
                 minimum: 1
                 type: integer
               dataStorageBucket:

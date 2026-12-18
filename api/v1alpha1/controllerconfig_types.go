@@ -111,7 +111,7 @@ type ControllerConfigSpec struct {
 	// once. Defaults to 10. Each file in flight is held in memory, up to 128 MB,
 	// hence the maximum. Google Drive uses googleDriveConfig.concurrentDownloads.
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=32
+	// +kubebuilder:validation:Maximum=100
 	// +optional
 	ConcurrentSourceFiles *int32 `json:"concurrentSourceFiles,omitempty"`
 
