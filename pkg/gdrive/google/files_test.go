@@ -163,6 +163,28 @@ func TestStoredExtension(t *testing.T) {
 	}
 }
 
+func TestExported(t *testing.T) {
+	tests := []struct {
+		name     string
+		mimeType string
+		want     bool
+	}{
+		{"a Doc", "application/vnd.google-apps.document", true},
+		{"a Sheet", sheetsMimeType, true},
+		{"an uploaded .docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", true},
+		{"an uploaded .ods", "application/vnd.oasis.opendocument.spreadsheet", true},
+		{"an uploaded PDF", "application/pdf", false},
+		{"an uploaded CSV, which the editors do not export", "text/csv", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Exported(tt.mimeType); got != tt.want {
+				t.Errorf("Exported = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 // exportFileID is the one file exportServer knows.
 const exportFileID = "f1"
 

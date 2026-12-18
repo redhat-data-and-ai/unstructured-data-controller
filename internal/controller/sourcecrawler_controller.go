@@ -59,7 +59,8 @@ const (
 // SourceCrawlerReconciler reconciles a SourceCrawler object
 type SourceCrawlerReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme         *runtime.Scheme
+	DownloadBudget *unstructured.DownloadBudget
 }
 
 // +kubebuilder:rbac:groups=operator.dataverse.redhat.com,namespace=unstructured-controller-namespace,resources=sourcecrawlers,verbs=get;list;watch;create;update;patch;delete
@@ -121,10 +122,11 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{}, r.handleError(ctx, sourceCrawlerCR, fmt.Errorf("failed to create source S3 client: %w", err))
 		}
 		source = &unstructured.S3BucketSource{
-			S3Client:  sourceS3Client,
-			Bucket:    sourceCrawlerConfig.S3Config.Bucket,
-			Prefix:    sourceCrawlerConfig.S3Config.Prefix,
-			OutputDir: outputDir,
+			S3Client:       sourceS3Client,
+			Bucket:         sourceCrawlerConfig.S3Config.Bucket,
+			Prefix:         sourceCrawlerConfig.S3Config.Prefix,
+			OutputDir:      outputDir,
+			DownloadBudget: r.DownloadBudget,
 		}
 
 	case operatorv1alpha1.TypeGoogleDrive:
@@ -328,6 +330,7 @@ func (r *SourceCrawlerReconciler) buildGDriveSource(
 		ConcurrentFolders:   concurrentFolders,
 		ConcurrentDownloads: concurrentDownloads,
 		OutputDir:           outputDir,
+		DownloadBudget:      r.DownloadBudget,
 	}, nil
 }
 

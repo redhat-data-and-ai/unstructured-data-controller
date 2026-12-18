@@ -112,6 +112,13 @@ func Downloadable(mimeType string) bool {
 	return !strings.HasPrefix(mimeType, googleAppsMimePrefix)
 }
 
+// Exported reports whether DownloadFile may return an export of a file of
+// this MIME type rather than its own bytes.
+func Exported(mimeType string) bool {
+	_, native := googleWorkspaceExportURLs[mimeType]
+	return native || workspaceCompatibleFormats[mimeType]
+}
+
 // GetFilePermissions retrieves all permissions for a given file
 // ID from the Drive API with retry support.
 func (c *Client) GetFilePermissions(

@@ -43,6 +43,7 @@ import (
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/internal/controller"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/unstructured"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -267,9 +268,16 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "VectorEmbeddingsGenerator")
 		os.Exit(1)
 	}
+	downloadBudget, err := unstructured.NewDownloadBudget("/sys/fs/cgroup/memory.max")
+	if err != nil {
+		setupLog.Info("source downloads are not bounded by a memory budget", "reason", err.Error())
+	} else {
+		setupLog.Info("source downloads share a memory budget", "bytes", downloadBudget.Size())
+	}
 	if err := (&controller.SourceCrawlerReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:         mgr.GetClient(),
+		Scheme:         mgr.GetScheme(),
+		DownloadBudget: downloadBudget,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "SourceCrawler")
 		os.Exit(1)
