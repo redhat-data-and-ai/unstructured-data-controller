@@ -155,11 +155,11 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	dataStorageDirectory = config.Spec.DataStorageDirectory
 	controllerConfigSecretRef = config.Spec.SecretRef
 	controllerConfigNamespace = req.Namespace
-	var concurrentSourceFiles int32
+	var configuredSourceFiles int32
 	if config.Spec.ConcurrentSourceFiles != nil {
-		concurrentSourceFiles = *config.Spec.ConcurrentSourceFiles
+		configuredSourceFiles = *config.Spec.ConcurrentSourceFiles
 	}
-	concurrentSourceFilesCfg.Store(concurrentSourceFiles)
+	concurrentSourceFilesCfg.Store(configuredSourceFiles)
 
 	// fetch operator-level secret for filestore + docling credentials
 	secret := &corev1.Secret{}

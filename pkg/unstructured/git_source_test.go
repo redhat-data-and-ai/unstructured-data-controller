@@ -147,14 +147,13 @@ func TestGitStoreEntriesHonoursConcurrencyLimit(t *testing.T) {
 			}
 			source := newGitTestSource()
 			source.ConcurrentFiles = tt.limit
-			store := &trackingStore{memStore: newMemStore()}
+			store := newTrackingStore(tt.wantPeak)
 
 			stored, err := source.storeEntries(context.Background(), store, entries)
 
 			require.NoError(t, err)
 			assert.Len(t, stored, len(entries))
-			assert.LessOrEqual(t, store.peak.Load(), tt.maxPeak)
-			assert.GreaterOrEqual(t, store.peak.Load(), tt.minPeak)
+			assert.Equal(t, tt.wantPeak, store.peak.Load())
 		})
 	}
 }

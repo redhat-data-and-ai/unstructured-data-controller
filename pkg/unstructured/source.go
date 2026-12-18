@@ -48,6 +48,7 @@ type DataSource interface {
 
 // storeAll calls storeOne for every item, at most limit at once (one when limit
 // is below 1). It returns the files stored and each failure keyed by file path.
+// Not errgroup: one file failing must not stop the rest, so there is no first error to return.
 func storeAll[T any](
 	limit int, items []T, storeOne func(T) (stored *RawFileMetadata, filePath string, err error),
 ) ([]RawFileMetadata, map[string]error) {

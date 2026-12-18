@@ -54,8 +54,10 @@ spec:
               concurrentSourceFiles:
                 description: |-
                   concurrentSourceFiles is how many files an S3 or Git source crawl syncs at
-                  once. Defaults to 10. Google Drive uses googleDriveConfig.concurrentDownloads.
+                  once. Defaults to 10. Each file in flight is held in memory, up to 128 MB,
+                  hence the maximum. Google Drive uses googleDriveConfig.concurrentDownloads.
                 format: int32
+                maximum: 32
                 minimum: 1
                 type: integer
               dataStorageBucket:

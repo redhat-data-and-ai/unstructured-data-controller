@@ -54,6 +54,9 @@ const (
 	SourceCrawlerControllerName  = "SourceCrawler"
 	defaultCrawlerResyncInterval = 2 * time.Minute
 	defaultGitPollInterval       = 5 * time.Minute
+	// defaultConcurrentSourceFiles is used until a ControllerConfig sets
+	// concurrentSourceFiles; it matches Google Drive's concurrentDownloads default.
+	defaultConcurrentSourceFiles = 10
 )
 
 // SourceCrawlerReconciler reconciles a SourceCrawler object
@@ -241,10 +244,6 @@ func handleSQSWakeUp(ctx context.Context, sqsClient *sqs.Client, queueURL, bucke
 	// requeue immediately — the long poll inside DrainSQSQueue is the wait
 	return ctrl.Result{Requeue: true}
 }
-
-// defaultConcurrentSourceFiles is used until a ControllerConfig sets
-// concurrentSourceFiles; it matches Google Drive's concurrentDownloads default.
-const defaultConcurrentSourceFiles = 10
 
 // concurrentSourceFiles is how many files an S3 or Git crawl syncs at once.
 func concurrentSourceFiles() int {
@@ -455,7 +454,10 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 
 		configHash := gitRepoConfigHash(repo)
 		prevRepo := prevStatusMap[repo.Repo]
-		if currentHash == prevRepo.CommitSHA && configHash == prevRepo.ConfigHash {
+		if prevRepo.Error != "" {
+			logger.Info("previous git sync failed, retrying", "repo", repo.Repo, "revision", revision)
+		}
+		if gitRepoSynced(prevRepo, currentHash, configHash) {
 			files, listErr := fs.ListFilesInPath(ctx, repoOutputDir)
 			if listErr == nil && len(files) > 0 {
 				logger.Info("git HEAD and config unchanged, skipping clone", "repo", repo.Repo, "revision", revision, "hash", currentHash)
@@ -524,6 +526,12 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 	}
 
 	return allStoredFiles, repoStatus, nil
+}
+
+// gitRepoSynced reports whether the last sync stored this commit and config
+// without error. A failed sync records the commit too, so it must be retried.
+func gitRepoSynced(prev operatorv1alpha1.GitRepoStatus, commitSHA, configHash string) bool {
+	return prev.Error == "" && prev.CommitSHA == commitSHA && prev.ConfigHash == configHash
 }
 
 func gitRepoConfigHash(repo operatorv1alpha1.GitRepo) string {

@@ -321,11 +321,20 @@ func TestS3SyncFailsWhenFilestoreCannotBeListed(t *testing.T) {
 	assert.Zero(t, bucket.getCount(), "nothing must be downloaded without knowing what is stored")
 }
 
-// trackingStore records the most Store calls in flight at once.
+// trackingStore records the most Store calls in flight at once. Each call is
+// held until want calls are in flight, so a working limit is always reached
+// regardless of scheduling.
 type trackingStore struct {
 	*memStore
+	want     int32
 	inFlight atomic.Int32
 	peak     atomic.Int32
+	reached  chan struct{}
+	release  sync.Once
+}
+
+func newTrackingStore(want int32) *trackingStore {
+	return &trackingStore{memStore: newMemStore(), want: want, reached: make(chan struct{})}
 }
 
 func (t *trackingStore) Store(ctx context.Context, filePath string, data []byte) error {
@@ -337,22 +346,28 @@ func (t *trackingStore) Store(ctx context.Context, filePath string, data []byte)
 			break
 		}
 	}
-	// Long enough for the other workers to start while this one is busy.
-	time.Sleep(20 * time.Millisecond)
+	if current >= t.want {
+		t.release.Do(func() { close(t.reached) })
+	}
+	select {
+	case <-t.reached:
+	case <-time.After(5 * time.Second):
+		// want calls never overlapped; let the rest finish so the peak assertion reports it.
+		t.release.Do(func() { close(t.reached) })
+	}
 	return t.memStore.Store(ctx, filePath, data)
 }
 
-// concurrencyTests are shared by the S3 and Git sources: each limit caps how
-// many files are written at once, and a limit below one still syncs.
+// concurrencyTests are shared by the S3 and Git sources: each limit is the
+// most files written at once, and a limit below one still syncs.
 var concurrencyTests = []struct {
-	name    string
-	limit   int
-	maxPeak int32
-	minPeak int32
+	name     string
+	limit    int
+	wantPeak int32
 }{
-	{name: "unset limit syncs one file at a time", limit: 0, maxPeak: 1, minPeak: 1},
-	{name: "limit of one syncs one file at a time", limit: 1, maxPeak: 1, minPeak: 1},
-	{name: "limit of four syncs files in parallel", limit: 4, maxPeak: 4, minPeak: 2},
+	{name: "unset limit syncs one file at a time", limit: 0, wantPeak: 1},
+	{name: "limit of one syncs one file at a time", limit: 1, wantPeak: 1},
+	{name: "limit of four syncs four files at once", limit: 4, wantPeak: 4},
 }
 
 func TestS3SyncHonoursConcurrencyLimit(t *testing.T) {
@@ -364,14 +379,13 @@ func TestS3SyncHonoursConcurrencyLimit(t *testing.T) {
 			}
 			source, _, _ := newS3TestSource(t, objects)
 			source.ConcurrentFiles = tt.limit
-			store := &trackingStore{memStore: newMemStore()}
+			store := newTrackingStore(tt.wantPeak)
 
 			stored, err := source.sync(context.Background(), store)
 
 			require.NoError(t, err)
 			assert.Len(t, stored, len(objects))
-			assert.LessOrEqual(t, store.peak.Load(), tt.maxPeak)
-			assert.GreaterOrEqual(t, store.peak.Load(), tt.minPeak)
+			assert.Equal(t, tt.wantPeak, store.peak.Load())
 		})
 	}
 }

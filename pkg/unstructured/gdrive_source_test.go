@@ -111,7 +111,6 @@ type memStore struct {
 	failPrefix string
 	listErr    error
 	stores     int
-	deletes    int
 }
 
 func newMemStore() *memStore { return &memStore{files: map[string][]byte{}} }
@@ -167,7 +166,6 @@ func (m *memStore) Delete(_ context.Context, filePath string) error {
 		return fmt.Errorf("file does not exist: %s", filePath)
 	}
 	delete(m.files, filePath)
-	m.deletes++
 	return nil
 }
 
