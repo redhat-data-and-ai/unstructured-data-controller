@@ -43,6 +43,7 @@ import (
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/internal/controller"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/unstructured"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -270,6 +271,8 @@ func main() {
 	if err := (&controller.SourceCrawlerReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
+		// The reconciler sets the limit from the ControllerConfig before each crawl.
+		FilePool: unstructured.NewFilePool(1),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "SourceCrawler")
 		os.Exit(1)

@@ -51,6 +51,16 @@ spec:
                   deprecated
                   Deprecated: This field is no longer used and will be removed in a future release.
                 type: string
+              concurrentSourceFiles:
+                description: |-
+                  concurrentSourceFiles is the total number of files all S3 and Git source
+                  crawls in the manager sync at once. Defaults to 10; a change applies from
+                  the next crawl. A Git crawl holds the whole matching tree in memory whatever
+                  this value is. Google Drive uses googleDriveConfig.concurrentDownloads.
+                format: int32
+                maximum: 100
+                minimum: 1
+                type: integer
               dataStorageBucket:
                 description: data storage
                 type: string
