@@ -21,7 +21,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
-	"io"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -36,7 +36,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/semaphore"
 )
 
 const (
@@ -176,7 +175,8 @@ func newS3TestSource(t *testing.T, objects map[string]fakeS3Object) (*S3BucketSo
 		RetryMaxAttempts: 1,
 	})
 	source := &S3BucketSource{
-		S3Client: client, Bucket: testS3Bucket, Prefix: testS3Prefix, OutputDir: testS3OutputDir, ConcurrentFiles: 4,
+		S3Client: client, Bucket: testS3Bucket, Prefix: testS3Prefix, OutputDir: testS3OutputDir,
+		FilePool: NewFilePool(4),
 	}
 	return source, bucket, server.URL
 }
@@ -384,16 +384,17 @@ func (t *trackingStore) Store(ctx context.Context, filePath string, data []byte)
 	return t.memStore.Store(ctx, filePath, data)
 }
 
-// concurrencyTests are shared by the S3 and Git sources: each limit is the
-// most files written at once, and a limit below one still syncs.
+// concurrencyTests are shared by the S3 and Git sources: each pool is the
+// most files written at once, and no pool still syncs one at a time.
 var concurrencyTests = []struct {
 	name     string
-	limit    int
+	pool     func() *FilePool
 	wantPeak int32
 }{
-	{name: "unset limit syncs one file at a time", limit: 0, wantPeak: 1},
-	{name: "limit of one syncs one file at a time", limit: 1, wantPeak: 1},
-	{name: "limit of four syncs four files at once", limit: 4, wantPeak: 4},
+	{name: "no pool syncs one file at a time", pool: func() *FilePool { return nil }, wantPeak: 1},
+	{name: "limit of zero syncs one file at a time", pool: func() *FilePool { return NewFilePool(0) }, wantPeak: 1},
+	{name: "limit of one syncs one file at a time", pool: func() *FilePool { return NewFilePool(1) }, wantPeak: 1},
+	{name: "limit of four syncs four files at once", pool: func() *FilePool { return NewFilePool(4) }, wantPeak: 4},
 }
 
 func TestS3SyncHonoursConcurrencyLimit(t *testing.T) {
@@ -404,7 +405,7 @@ func TestS3SyncHonoursConcurrencyLimit(t *testing.T) {
 				objects["docs/"+name+".md"] = fakeS3Object{body: name, etag: `"` + name + `"`}
 			}
 			source, _, _ := newS3TestSource(t, objects)
-			source.ConcurrentFiles = tt.limit
+			source.FilePool = tt.pool()
 			store := newTrackingStore(tt.wantPeak)
 
 			stored, err := source.sync(context.Background(), store)
@@ -413,109 +414,6 @@ func TestS3SyncHonoursConcurrencyLimit(t *testing.T) {
 			assert.Len(t, stored, len(objects))
 			assert.Equal(t, tt.wantPeak, store.peak.Load())
 			assert.Zero(t, store.violations.Load(), "files started past the limit")
-		})
-	}
-}
-
-// The budget, not the file limit, holds downloads back here: six objects of
-// 4 bytes fit two at a time in 10.
-func TestS3SyncHonoursDownloadBudget(t *testing.T) {
-	objects := map[string]fakeS3Object{}
-	for _, name := range []string{"a", "b", "c", "d", "e", "f"} {
-		objects["docs/"+name+".md"] = fakeS3Object{body: strings.Repeat(name, 4), etag: `"` + name + `"`}
-	}
-	source, _, _ := newS3TestSource(t, objects)
-	source.ConcurrentFiles = len(objects)
-	budget := semaphore.NewWeighted(10)
-	source.DownloadBudget = budget
-	store := newTrackingStore(2)
-
-	stored, err := source.sync(context.Background(), store)
-
-	require.NoError(t, err)
-	assert.Len(t, stored, len(objects))
-	assert.Equal(t, int32(2), store.peak.Load())
-	assert.Zero(t, store.violations.Load(), "downloads started past the budget")
-	assert.True(t, budget.TryAcquire(10), "every download must give its share back")
-}
-
-// A metadata-only rewrite downloads nothing, so it must not wait for the budget.
-func TestS3SyncRewritesMetadataWithoutTheDownloadBudget(t *testing.T) {
-	source, bucket, _ := newS3TestSource(t, map[string]fakeS3Object{"docs/a.md": {body: "alpha", etag: `"etag-a"`}})
-	budget := semaphore.NewWeighted(10)
-	require.True(t, budget.TryAcquire(10))
-	source.DownloadBudget = budget
-	store := newMemStore()
-	filePath := testS3OutputDir + "a.md"
-	older, err := json.Marshal(RawFileMetadata{FilePath: filePath, UID: `"etag-a"`})
-	require.NoError(t, err)
-	store.files[filePath] = []byte("alpha")
-	store.files[MetadataPath(filePath)] = older
-	// Bounds the test if the rewrite does wait for the exhausted budget.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	stored, err := source.sync(ctx, store)
-
-	require.NoError(t, err)
-	assert.Equal(t, []string{filePath}, filePaths(stored))
-	assert.Zero(t, bucket.getCount())
-}
-
-// The listed size can be stale, so the download itself is capped.
-func TestS3SyncRejectsABodyLargerThanTheLimit(t *testing.T) {
-	source, _, _ := newS3TestSource(t, map[string]fakeS3Object{
-		"docs/a.md":   {body: "alpha", etag: `"etag-a"`},
-		"docs/big.md": {body: "0123456789", etag: `"etag-big"`, size: 1},
-	})
-	source.sizeLimit = 8
-	store := newMemStore()
-
-	stored, err := source.sync(context.Background(), store)
-
-	require.ErrorContains(t, err,
-		"file: "+testS3OutputDir+"big.md, error: reading object docs/big.md: "+errTooLarge.Error())
-	assert.Nil(t, stored)
-	assert.NotContains(t, store.files, testS3OutputDir+"big.md")
-	assert.Equal(t, "alpha", string(store.files[testS3OutputDir+"a.md"]))
-}
-
-// countingReader counts the bytes read through it.
-type countingReader struct {
-	reader io.Reader
-	read   int
-}
-
-func (c *countingReader) Read(p []byte) (int, error) {
-	n, err := c.reader.Read(p)
-	c.read += n
-	return n, err
-}
-
-func TestReadCapped(t *testing.T) {
-	tests := []struct {
-		name     string
-		body     string
-		wantData string
-		wantErr  error
-	}{
-		{name: "a body at the limit is read whole", body: "12345678", wantData: "12345678"},
-		{name: "a body past the limit is refused", body: strings.Repeat("x", 1<<20), wantErr: errTooLarge},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			reader := &countingReader{reader: strings.NewReader(tt.body)}
-
-			data, err := readCapped(reader, 8)
-
-			if tt.wantErr != nil {
-				require.ErrorIs(t, err, tt.wantErr)
-				assert.Nil(t, data)
-			} else {
-				require.NoError(t, err)
-				assert.Equal(t, tt.wantData, string(data))
-			}
-			assert.LessOrEqual(t, reader.read, 9, "nothing past the limit may be read into memory")
 		})
 	}
 }
@@ -622,12 +520,13 @@ func TestS3SyncStopsWhenCancelled(t *testing.T) {
 		objects["docs/"+name+".md"] = fakeS3Object{body: name, etag: `"` + name + `"`}
 	}
 	source, bucket, _ := newS3TestSource(t, objects)
-	source.ConcurrentFiles = 2
+	const held = 2
+	source.FilePool = NewFilePool(held)
 	store := newHeldStore(t)
 	stalePath := testS3OutputDir + "removed.md"
 	store.files[stalePath] = []byte("removed upstream")
 
-	err := syncUntilCancelled(t, store, source.ConcurrentFiles, func(ctx context.Context) error {
+	err := syncUntilCancelled(t, store, held, func(ctx context.Context) error {
 		stored, err := source.sync(ctx, store)
 		assert.Nil(t, stored)
 		return err
@@ -635,7 +534,7 @@ func TestS3SyncStopsWhenCancelled(t *testing.T) {
 
 	require.ErrorIs(t, err, context.Canceled)
 	require.ErrorContains(t, err, "syncing "+testS3OutputDir+" stopped")
-	assert.Equal(t, source.ConcurrentFiles, bucket.getCount(), "only the objects already started are downloaded")
+	assert.Equal(t, held, bucket.getCount(), "only the objects already started are downloaded")
 	assert.Contains(t, store.files, stalePath, "a cancelled crawl must not delete")
 }
 
@@ -652,8 +551,9 @@ func TestStoreAllStartsNothingOnceCancelled(t *testing.T) {
 	done := make(chan result, 1)
 
 	go func() {
-		stored, errorList := storeAll(ctx, 4, []string{"a", "b", "c"}, func(item string) string { return item },
-			func(string) (*RawFileMetadata, error) {
+		stored, errorList := storeAll(ctx, NewFilePool(4), 0, []string{"a", "b", "c"},
+			func(item string) string { return item },
+			func(context.Context, string) (*RawFileMetadata, error) {
 				calls.Add(1)
 				return &RawFileMetadata{}, nil
 			})
@@ -672,9 +572,9 @@ func TestStoreAllStartsNothingOnceCancelled(t *testing.T) {
 
 // A panicking file is that file's failure, not the manager's crash.
 func TestStoreAllRecordsAPanicAsTheFileError(t *testing.T) {
-	stored, errorList := storeAll(context.Background(), 2, []string{"a", "b", "c"},
+	stored, errorList := storeAll(context.Background(), NewFilePool(2), 0, []string{"a", "b", "c"},
 		func(item string) string { return item },
-		func(item string) (*RawFileMetadata, error) {
+		func(_ context.Context, item string) (*RawFileMetadata, error) {
 			if item == "b" {
 				panic("nil map write")
 			}
@@ -684,4 +584,39 @@ func TestStoreAllRecordsAPanicAsTheFileError(t *testing.T) {
 	assert.Equal(t, []string{"a", "c"}, filePaths(stored))
 	require.Len(t, errorList, 1)
 	assert.EqualError(t, errorList["b"], "panic while storing file: nil map write")
+}
+
+// A file that stalls fails on its own timeout and gives its slot to the rest.
+func TestStoreAllTimesOutAStalledFile(t *testing.T) {
+	pool := NewFilePool(1)
+	type result struct {
+		stored    []RawFileMetadata
+		errorList map[string]error
+	}
+	done := make(chan result, 1)
+
+	go func() {
+		stored, errorList := storeAll(context.Background(), pool, 50*time.Millisecond, []string{"a", "stalled", "c"},
+			func(item string) string { return item },
+			func(ctx context.Context, item string) (*RawFileMetadata, error) {
+				if item == "stalled" {
+					<-ctx.Done()
+					return nil, fmt.Errorf("transfer of %s: %w", item, ctx.Err())
+				}
+				return &RawFileMetadata{FilePath: item}, nil
+			})
+		done <- result{stored, errorList}
+	}()
+
+	var got result
+	select {
+	case got = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a stalled file held up the sync")
+	}
+	assert.Equal(t, []string{"a", "c"}, filePaths(got.stored))
+	require.Len(t, got.errorList, 1)
+	require.ErrorIs(t, got.errorList["stalled"], context.DeadlineExceeded)
+	held, _ := poolState(pool)
+	assert.Zero(t, held, "every slot must be given back")
 }

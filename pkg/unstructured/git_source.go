@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -42,8 +43,12 @@ type GitSource struct {
 	RepoSlug    string
 	Revision    string
 	Provider    v1alpha1.GitProvider
-	// ConcurrentFiles is the most files synced at once; below 1 means one.
-	ConcurrentFiles int
+	// FilePool is shared with every other crawl and bounds the files they sync
+	// at once between them. Nil means one file at a time.
+	FilePool *FilePool
+
+	// fileTimeout is defaultFileTimeout unless a test lowers it.
+	fileTimeout time.Duration
 }
 
 func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.FileStore) ([]RawFileMetadata, error) {
@@ -89,7 +94,7 @@ func (g *GitSource) storeEntries(
 		toStore = append(toStore, entry)
 	}
 
-	storeEntry := func(entry gitclient.FileEntry) (*RawFileMetadata, error) {
+	storeEntry := func(fileCtx context.Context, entry gitclient.FileEntry) (*RawFileMetadata, error) {
 		file := RawFileMetadata{
 			FilePath:   path.Join(g.RepoSlug, entry.Path),
 			UID:        entry.Hash,
@@ -97,7 +102,7 @@ func (g *GitSource) storeEntries(
 			FileURL:    g.fileURL(entry.Path),
 			SourceType: "git",
 		}
-		stored, err := g.storeFile(ctx, store, path.Join(g.OutputDir, entry.Path), &file, entry.Content, storedPaths)
+		stored, err := g.storeFile(fileCtx, store, path.Join(g.OutputDir, entry.Path), &file, entry.Content, storedPaths)
 		if err != nil {
 			logger.Error(err, "failed to store git file", "path", entry.Path)
 			return nil, err
@@ -109,7 +114,7 @@ func (g *GitSource) storeEntries(
 		return &file, nil
 	}
 	entryPath := func(entry gitclient.FileEntry) string { return entry.Path }
-	storedFiles, errorList := storeAll(ctx, g.ConcurrentFiles, toStore, entryPath, storeEntry)
+	storedFiles, errorList := storeAll(ctx, g.FilePool, g.fileTimeout, toStore, entryPath, storeEntry)
 	if ctx.Err() != nil {
 		return storedFiles, stoppedError(ctx, g.OutputDir, errorList)
 	}

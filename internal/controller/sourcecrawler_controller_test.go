@@ -17,11 +17,15 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/unstructured"
 )
 
 // A repo is skipped only when its last sync stored this commit and config
@@ -62,4 +66,41 @@ func TestGitRepoSynced(t *testing.T) {
 			assert.Equal(t, tt.want, gitRepoSynced(tt.prev, commitSHA, configHash))
 		})
 	}
+}
+
+// Each crawl resizes the shared pool, so a ControllerConfig change applies
+// from the next crawl without a restart.
+func TestFilePoolTakesTheConfiguredLimit(t *testing.T) {
+	saved := concurrentSourceFilesCfg.Load()
+	t.Cleanup(func() { concurrentSourceFilesCfg.Store(saved) })
+	pool := unstructured.NewFilePool(1)
+	reconciler := &SourceCrawlerReconciler{FilePool: pool}
+	// acquireNext reports whether one more slot is free, waiting briefly for it.
+	acquireNext := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		return pool.Acquire(ctx)
+	}
+
+	concurrentSourceFilesCfg.Store(3)
+	assert.Same(t, pool, reconciler.filePool())
+	for range 3 {
+		require.NoError(t, acquireNext())
+	}
+	require.ErrorIs(t, acquireNext(), context.DeadlineExceeded, "the configured limit of 3 is reached")
+
+	concurrentSourceFilesCfg.Store(4)
+	reconciler.filePool()
+	require.NoError(t, acquireNext(), "the raised limit applies at once")
+
+	concurrentSourceFilesCfg.Store(0)
+	reconciler.filePool()
+	for range defaultConcurrentSourceFiles - 4 {
+		require.NoError(t, acquireNext(), "an unset value falls back to the default")
+	}
+	require.ErrorIs(t, acquireNext(), context.DeadlineExceeded, "the default limit is reached")
+}
+
+func TestFilePoolIsOptional(t *testing.T) {
+	assert.Nil(t, (&SourceCrawlerReconciler{}).filePool())
 }

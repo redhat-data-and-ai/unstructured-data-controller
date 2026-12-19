@@ -25,7 +25,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/sync/semaphore"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -58,19 +57,15 @@ const (
 	// defaultConcurrentSourceFiles is used until a ControllerConfig sets
 	// concurrentSourceFiles; it matches Google Drive's concurrentDownloads default.
 	defaultConcurrentSourceFiles = 10
-	// s3DownloadBudgetBytes is the most object content all S3 crawls hold in
-	// memory at once, well inside the manager's memory limit.
-	s3DownloadBudgetBytes = 2 << 30
 )
-
-// s3DownloadBudget is shared by every S3 crawl, so concurrent reconciles
-// cannot add up to more than s3DownloadBudgetBytes between them.
-var s3DownloadBudget = semaphore.NewWeighted(s3DownloadBudgetBytes)
 
 // SourceCrawlerReconciler reconciles a SourceCrawler object
 type SourceCrawlerReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// FilePool is shared by every S3 and Git crawl in the manager. Nil means
+	// each crawl syncs one file at a time.
+	FilePool *unstructured.FilePool
 }
 
 // +kubebuilder:rbac:groups=operator.dataverse.redhat.com,namespace=unstructured-controller-namespace,resources=sourcecrawlers,verbs=get;list;watch;create;update;patch;delete
@@ -132,12 +127,11 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{}, r.handleError(ctx, sourceCrawlerCR, fmt.Errorf("failed to create source S3 client: %w", err))
 		}
 		source = &unstructured.S3BucketSource{
-			S3Client:        sourceS3Client,
-			Bucket:          sourceCrawlerConfig.S3Config.Bucket,
-			Prefix:          sourceCrawlerConfig.S3Config.Prefix,
-			OutputDir:       outputDir,
-			ConcurrentFiles: concurrentSourceFiles(),
-			DownloadBudget:  s3DownloadBudget,
+			S3Client:  sourceS3Client,
+			Bucket:    sourceCrawlerConfig.S3Config.Bucket,
+			Prefix:    sourceCrawlerConfig.S3Config.Prefix,
+			OutputDir: outputDir,
+			FilePool:  r.filePool(),
 		}
 
 	case operatorv1alpha1.TypeGoogleDrive:
@@ -254,7 +248,16 @@ func handleSQSWakeUp(ctx context.Context, sqsClient *sqs.Client, queueURL, bucke
 	return ctrl.Result{Requeue: true}
 }
 
-// concurrentSourceFiles is how many files an S3 or Git crawl syncs at once.
+// filePool returns the shared pool, resized to the configured limit so a
+// ControllerConfig change applies from the next crawl.
+func (r *SourceCrawlerReconciler) filePool() *unstructured.FilePool {
+	if r.FilePool != nil {
+		r.FilePool.SetLimit(concurrentSourceFiles())
+	}
+	return r.FilePool
+}
+
+// concurrentSourceFiles is how many files all S3 and Git crawls sync at once.
 func concurrentSourceFiles() int {
 	if configured := concurrentSourceFilesCfg.Load(); configured > 0 {
 		return int(configured)
@@ -429,6 +432,7 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 		}
 	}
 
+	filePool := r.filePool()
 	prevStatusMap := make(map[string]operatorv1alpha1.GitRepoStatus)
 	for _, rs := range sourceCrawlerCR.Status.GitRepoStatus {
 		prevStatusMap[rs.Repo] = rs
@@ -496,16 +500,16 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 		}
 
 		gitSource := &unstructured.GitSource{
-			GitClient:       gitClient,
-			Filter:          filter,
-			FileFormats:     repo.FileFormats,
-			OutputDir:       repoOutputDir,
-			CommitSHA:       currentHash,
-			RepoURL:         repo.Repo,
-			RepoSlug:        slug,
-			Revision:        revision,
-			Provider:        gitConfig.Provider,
-			ConcurrentFiles: concurrentSourceFiles(),
+			GitClient:   gitClient,
+			Filter:      filter,
+			FileFormats: repo.FileFormats,
+			OutputDir:   repoOutputDir,
+			CommitSHA:   currentHash,
+			RepoURL:     repo.Repo,
+			RepoSlug:    slug,
+			Revision:    revision,
+			Provider:    gitConfig.Provider,
+			FilePool:    filePool,
 		}
 
 		storedFiles, syncErr := gitSource.SyncFilesToFilestore(ctx, fs)

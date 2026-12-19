@@ -19,6 +19,7 @@ package unstructured
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -32,12 +33,12 @@ const testGitOutputDir = "pipelines/p/stages/crawl/repo"
 
 func newGitTestSource() *GitSource {
 	return &GitSource{
-		OutputDir:       testGitOutputDir,
-		RepoURL:         "https://gitlab.example.com/group/repo.git",
-		RepoSlug:        "repo",
-		Revision:        "main",
-		Provider:        v1alpha1.GitProviderGitLab,
-		ConcurrentFiles: 4,
+		OutputDir: testGitOutputDir,
+		RepoURL:   "https://gitlab.example.com/group/repo.git",
+		RepoSlug:  "repo",
+		Revision:  "main",
+		Provider:  v1alpha1.GitProviderGitLab,
+		FilePool:  NewFilePool(4),
 	}
 }
 
@@ -146,7 +147,7 @@ func TestGitStoreEntriesHonoursConcurrencyLimit(t *testing.T) {
 				entries = append(entries, gitclient.FileEntry{Path: name + ".md", Hash: name, Content: []byte(name)})
 			}
 			source := newGitTestSource()
-			source.ConcurrentFiles = tt.limit
+			source.FilePool = tt.pool()
 			store := newTrackingStore(tt.wantPeak)
 
 			stored, err := source.storeEntries(context.Background(), store, entries)
@@ -187,13 +188,14 @@ func TestGitStoreEntriesStopsWhenCancelled(t *testing.T) {
 		entries = append(entries, gitclient.FileEntry{Path: name + ".md", Hash: name, Content: []byte(name)})
 	}
 	source := newGitTestSource()
-	source.ConcurrentFiles = 2
+	const held = 2
+	source.FilePool = NewFilePool(held)
 	store := newHeldStore(t)
 	stalePath := testGitOutputDir + "/removed.md"
 	store.files[stalePath] = []byte("removed from the repo")
 
 	var stored []RawFileMetadata
-	err := syncUntilCancelled(t, store, source.ConcurrentFiles, func(ctx context.Context) error {
+	err := syncUntilCancelled(t, store, held, func(ctx context.Context) error {
 		var err error
 		stored, err = source.storeEntries(ctx, store, entries)
 		return err
@@ -201,7 +203,33 @@ func TestGitStoreEntriesStopsWhenCancelled(t *testing.T) {
 
 	require.ErrorIs(t, err, context.Canceled)
 	require.ErrorContains(t, err, "syncing "+testGitOutputDir+" stopped")
-	assert.Len(t, stored, source.ConcurrentFiles, "the files already started are still reported")
-	assert.Len(t, store.files, 1+2*source.ConcurrentFiles, "only the files already started are written")
+	assert.Len(t, stored, held, "the files already started are still reported")
+	assert.Len(t, store.files, 1+2*held, "only the files already started are written")
 	assert.Contains(t, store.files, stalePath, "a cancelled sync must not delete")
+}
+
+// The pool bounds every crawl together, so two repos syncing at once share
+// its limit rather than getting one each.
+func TestGitStoreEntriesSharingAPoolStayWithinItsLimit(t *testing.T) {
+	const limit = 3
+	pool := NewFilePool(limit)
+	store := newTrackingStore(limit)
+	entries := make([]gitclient.FileEntry, 0, 6)
+	for _, name := range []string{"a", "b", "c", "d", "e", "f"} {
+		entries = append(entries, gitclient.FileEntry{Path: name + ".md", Hash: name, Content: []byte(name)})
+	}
+	var syncs sync.WaitGroup
+	for _, repo := range []string{"docs", "handbook"} {
+		source := newGitTestSource()
+		source.OutputDir, source.RepoSlug, source.FilePool = "pipelines/p/stages/crawl/"+repo, repo, pool
+		syncs.Go(func() {
+			stored, err := source.storeEntries(context.Background(), store, entries)
+			assert.NoError(t, err)
+			assert.Len(t, stored, len(entries))
+		})
+	}
+	syncs.Wait()
+
+	assert.Equal(t, int32(limit), store.peak.Load())
+	assert.Zero(t, store.violations.Load(), "files started past the shared limit")
 }

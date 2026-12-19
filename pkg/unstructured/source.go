@@ -32,7 +32,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/sync/semaphore"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/awsclienthandler"
@@ -48,33 +47,41 @@ type DataSource interface {
 	SyncFilesToFilestore(ctx context.Context, fs *filestore.FileStore) ([]RawFileMetadata, error)
 }
 
-// storeAll calls storeOne for every item, at most limit at once (one when limit
-// is below 1). It returns the files stored and each failure, a panic included,
+// defaultFileTimeout bounds one file's sync, long enough to move a maxFileSize
+// file, so a stalled transfer fails that file and frees its slot.
+const defaultFileTimeout = 10 * time.Minute
+
+// storeAll calls storeOne for every item, each holding a slot of pool (one at
+// a time when pool is nil) and limited to timeout (defaultFileTimeout when
+// zero). It returns the files stored and each failure, a panic included,
 // keyed by filePath(item). Once ctx is done it starts no more and waits for
 // those already running.
 // Not errgroup: one file failing must not stop the rest, so there is no first error to return.
 func storeAll[T any](
-	ctx context.Context, limit int, items []T, filePath func(T) string,
-	storeOne func(T) (stored *RawFileMetadata, err error),
+	ctx context.Context, pool *FilePool, timeout time.Duration, items []T, filePath func(T) string,
+	storeOne func(context.Context, T) (stored *RawFileMetadata, err error),
 ) ([]RawFileMetadata, map[string]error) {
+	if pool == nil {
+		pool = NewFilePool(1)
+	}
+	if timeout <= 0 {
+		timeout = defaultFileTimeout
+	}
 	var mu sync.Mutex
 	storedFiles := []RawFileMetadata{}
 	errorList := map[string]error{}
 
-	slots := make(chan struct{}, max(limit, 1))
 	var workers sync.WaitGroup
 	for _, item := range items {
-		select {
-		case slots <- struct{}{}:
-		case <-ctx.Done():
-		}
-		// select picks either case when both are ready, so check before starting.
-		if ctx.Err() != nil {
+		// Fails only once ctx is done.
+		if err := pool.Acquire(ctx); err != nil {
 			break
 		}
 		workers.Go(func() {
-			defer func() { <-slots }()
-			stored, err := storeRecovering(storeOne, item)
+			defer pool.Release()
+			fileCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			stored, err := storeRecovering(fileCtx, storeOne, item)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -93,14 +100,14 @@ func storeAll[T any](
 // storeRecovering calls storeOne, turning a panic into an error: workers run
 // outside controller-runtime's panic recovery, so one would crash the manager.
 func storeRecovering[T any](
-	storeOne func(T) (*RawFileMetadata, error), item T,
+	ctx context.Context, storeOne func(context.Context, T) (*RawFileMetadata, error), item T,
 ) (stored *RawFileMetadata, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			stored, err = nil, fmt.Errorf("panic while storing file: %v", recovered)
 		}
 	}()
-	return storeOne(item)
+	return storeOne(ctx, item)
 }
 
 // errorListError reports every failure in errorList, or nil for none.
@@ -126,20 +133,17 @@ type S3BucketSource struct {
 	Bucket    string
 	Prefix    string
 	OutputDir string
-	// ConcurrentFiles is the most objects synced at once; below 1 means one.
-	ConcurrentFiles int
-	// DownloadBudget, when set, bounds the bytes of object content held in
-	// memory at once, across every crawl sharing it. Nil means unbounded.
-	DownloadBudget *semaphore.Weighted
+	// FilePool is shared with every other crawl and bounds the files they sync
+	// at once between them. Nil means one file at a time.
+	FilePool *FilePool
 
-	// sizeLimit is maxFileSize unless a test lowers it.
-	sizeLimit int64
+	// fileTimeout is defaultFileTimeout unless a test lowers it.
+	fileTimeout time.Duration
 }
 
 // s3Object is a listed object to sync and the file it is stored as.
 type s3Object struct {
 	key  string
-	size int64
 	file RawFileMetadata
 }
 
@@ -178,12 +182,12 @@ func (s *S3BucketSource) sync(ctx context.Context, store objectStore) ([]RawFile
 			continue
 		}
 		size := aws.ToInt64(object.Size)
-		if size > s.maxSize() {
+		if size > maxFileSize {
 			logger.Info("WARNING: skipping file exceeding max file size limit",
 				"key", key, "sizeMB", size/(1<<20))
 			continue
 		}
-		listed := s3Object{key: key, size: size, file: RawFileMetadata{
+		listed := s3Object{key: key, file: RawFileMetadata{
 			FilePath:   s.filestorePath(key),
 			UID:        aws.ToString(object.ETag),
 			FileName:   path.Base(key),
@@ -207,9 +211,9 @@ func (s *S3BucketSource) sync(ctx context.Context, store objectStore) ([]RawFile
 			"key", key, "keptKey", toStore[index].key, "file", listed.file.FilePath)
 	}
 
-	storeObject := func(object s3Object) (*RawFileMetadata, error) {
+	storeObject := func(fileCtx context.Context, object s3Object) (*RawFileMetadata, error) {
 		logger.Info("storing file", "file", object.file.FilePath)
-		stored, err := s.storeFile(ctx, store, object, storedPaths)
+		stored, err := s.storeFile(fileCtx, store, object, storedPaths)
 		if err != nil {
 			logger.Error(err, "failed to store file", "file", object.file.FilePath)
 			return nil, err
@@ -221,7 +225,7 @@ func (s *S3BucketSource) sync(ctx context.Context, store objectStore) ([]RawFile
 		return &object.file, nil
 	}
 	objectPath := func(object s3Object) string { return object.file.FilePath }
-	storedFiles, errorList := storeAll(ctx, s.ConcurrentFiles, toStore, objectPath, storeObject)
+	storedFiles, errorList := storeAll(ctx, s.FilePool, s.fileTimeout, toStore, objectPath, storeObject)
 	if ctx.Err() != nil {
 		return nil, stoppedError(ctx, s.outputPrefix(), errorList)
 	}
@@ -294,7 +298,20 @@ func (s *S3BucketSource) storeFile(
 	}
 
 	if contentChanged {
-		if err := s.storeContent(ctx, store, object); err != nil {
+		// fetch from S3 using the listed key, which filePath may not map back to
+		objectOutput, err := awsclienthandler.GetObject(ctx, s.S3Client, s.Bucket, object.key)
+		if err != nil {
+			logger.Error(err, "failed to get object from S3", "file", filePath)
+			return false, err
+		}
+
+		data, err := io.ReadAll(objectOutput.Body)
+		if err != nil {
+			logger.Error(err, "failed to read object from S3", "file", filePath)
+			return false, err
+		}
+		if err = store.Store(ctx, filePath, data); err != nil {
+			logger.Error(err, "failed to store file in filestore", "file", filePath)
 			return false, err
 		}
 	}
@@ -311,53 +328,6 @@ func (s *S3BucketSource) storeFile(
 
 	logger.Info("successfully stored file and metadata file in filestore", "file", filePath, "metadataFile", metadataPath)
 	return true, nil
-}
-
-// storeContent downloads the object and stores it at its filestore path,
-// holding its listed size of DownloadBudget until the content is stored.
-func (s *S3BucketSource) storeContent(ctx context.Context, store objectStore, object s3Object) error {
-	if s.DownloadBudget != nil {
-		// At least 1 so an object listed as empty still waits its turn.
-		weight := min(max(object.size, 1), s.maxSize())
-		if err := s.DownloadBudget.Acquire(ctx, weight); err != nil {
-			return fmt.Errorf("waiting for download budget for %s: %w", object.key, err)
-		}
-		defer s.DownloadBudget.Release(weight)
-	}
-
-	objectOutput, err := awsclienthandler.GetObject(ctx, s.S3Client, s.Bucket, object.key)
-	if err != nil {
-		return fmt.Errorf("getting object %s: %w", object.key, err)
-	}
-	// Capped by the read itself, since the listed size may be stale.
-	data, err := readCapped(objectOutput.Body, s.maxSize())
-	if err = errors.Join(err, objectOutput.Body.Close()); err != nil {
-		return fmt.Errorf("reading object %s: %w", object.key, err)
-	}
-	if err := store.Store(ctx, object.file.FilePath, data); err != nil {
-		return fmt.Errorf("storing object %s: %w", object.key, err)
-	}
-	return nil
-}
-
-// readCapped reads reader to the end, or fails with errTooLarge having read
-// no more than limit+1 bytes.
-func readCapped(reader io.Reader, limit int64) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, errTooLarge
-	}
-	return data, nil
-}
-
-func (s *S3BucketSource) maxSize() int64 {
-	if s.sizeLimit > 0 {
-		return s.sizeLimit
-	}
-	return maxFileSize
 }
 
 // objectURL links to an object the way the S3 client addresses it, using the
