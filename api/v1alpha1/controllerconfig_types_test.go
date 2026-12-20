@@ -16,31 +16,28 @@ limitations under the License.
 
 package v1alpha1
 
-import (
-	"testing"
-	"time"
-)
+import "testing"
 
 // Objects built in Go skip the API server, so an unset field must read as the
 // documented default.
-func TestSourceCrawlerProgressInterval(t *testing.T) {
-	ten, sixHundred := int32(10), int32(600)
+func TestSourceCrawlerProgressBatchSize(t *testing.T) {
+	ten, fiveHundred := int32(10), int32(500)
 
 	tests := []struct {
-		name    string
-		seconds *int32
-		want    time.Duration
+		name  string
+		files *int32
+		want  int64
 	}{
-		{name: "an unset field reads as five minutes", seconds: nil, want: 5 * time.Minute},
-		{name: "the minimum is used as is", seconds: &ten, want: 10 * time.Second},
-		{name: "a set field is converted from seconds", seconds: &sixHundred, want: 10 * time.Minute},
+		{name: "an unset field reads as 100", files: nil, want: 100},
+		{name: "the minimum is used as is", files: &ten, want: 10},
+		{name: "a set field is used", files: &fiveHundred, want: 500},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			spec := ControllerConfigSpec{SourceCrawlerProgressIntervalSeconds: tt.seconds}
-			if got := spec.SourceCrawlerProgressInterval(); got != tt.want {
-				t.Errorf("SourceCrawlerProgressInterval() = %v, want %v", got, tt.want)
+			spec := ControllerConfigSpec{SourceCrawlerProgressEveryNFiles: tt.files}
+			if got := spec.SourceCrawlerProgressBatchSize(); got != tt.want {
+				t.Errorf("SourceCrawlerProgressBatchSize() = %d, want %d", got, tt.want)
 			}
 		})
 	}

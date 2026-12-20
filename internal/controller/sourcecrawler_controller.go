@@ -109,14 +109,14 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	sourceCrawlerConfig := sourceCrawlerCR.Spec.SourceCrawlerConfig
 	outputDir := unstructured.StagePath(parentPipeline, sourceCrawlerCR.Spec.StageName)
 
-	progressInterval, err := r.progressInterval(ctx, req.Namespace)
+	progressBatchSize, err := r.progressBatchSize(ctx, req.Namespace)
 	if err != nil {
 		return ctrl.Result{}, r.handleError(ctx, sourceCrawlerCR, err)
 	}
-	// Flushes patch sourceCrawlerCR from another goroutine during the sync.
-	// That is safe only because nothing else touches sourceCrawlerCR until
-	// progress.during has returned.
-	progress := newCrawlProgress(logger, r.filesProcessedFlush(ctx, sourceCrawlerCR))
+	// Flushes patch sourceCrawlerCR from inside the sync, on Drive's worker
+	// goroutines too. That is safe only because nothing else touches
+	// sourceCrawlerCR until the sync has returned.
+	progress := newCrawlProgress(logger, progressBatchSize, r.filesProcessedFlush(ctx, sourceCrawlerCR))
 
 	var source unstructured.DataSource
 	switch sourceCrawlerConfig.Type {
@@ -153,10 +153,8 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		source = gdriveSource
 
 	case operatorv1alpha1.TypeGit:
-		var repoStatus []operatorv1alpha1.GitRepoStatus
-		unreportedCount := progress.during(progressInterval, func() {
-			repoStatus, err = r.buildAndSyncGitRepos(ctx, sourceCrawlerCR, sourceCrawlerConfig.GitConfig, outputDir, fs, progress.add)
-		})
+		repoStatus, err := r.buildAndSyncGitRepos(ctx, sourceCrawlerCR, sourceCrawlerConfig.GitConfig, outputDir, fs, progress.add)
+		unreportedCount := progress.unflushed()
 		if err != nil {
 			if patchErr := controllerutils.StatusPatch(ctx, r.Client, sourceCrawlerCR, func() {
 				sourceCrawlerCR.Status.FilesProcessed += unreportedCount
@@ -190,13 +188,11 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, r.handleError(ctx, sourceCrawlerCR, fmt.Errorf("unsupported source type: %s", sourceCrawlerConfig.Type))
 	}
 
-	var storedFiles []unstructured.RawFileMetadata
+	storedFiles, err := source.SyncFilesToFilestore(ctx, fs)
 	// Only what the flushes during the sync have not already added to status.
 	// Taken from the reporter, not storedFiles: S3 returns no files on error
 	// even when it stored some.
-	unreportedCount := progress.during(progressInterval, func() {
-		storedFiles, err = source.SyncFilesToFilestore(ctx, fs)
-	})
+	unreportedCount := progress.unflushed()
 
 	var gdriveStatus []operatorv1alpha1.GDriveFolderStatus
 	if gds, ok := source.(*unstructured.GDriveSource); ok {
@@ -261,18 +257,18 @@ func (r *SourceCrawlerReconciler) filesProcessedFlush(
 	}
 }
 
-// progressInterval returns how often a running crawl reports progress, read
-// from the ControllerConfig in namespace rather than a package variable so it
-// cannot race the ControllerConfig reconciler.
-func (r *SourceCrawlerReconciler) progressInterval(ctx context.Context, namespace string) (time.Duration, error) {
+// progressBatchSize returns how many stored files a running crawl reports at
+// a time, read from the ControllerConfig in namespace rather than a package
+// variable so it cannot race the ControllerConfig reconciler.
+func (r *SourceCrawlerReconciler) progressBatchSize(ctx context.Context, namespace string) (int64, error) {
 	controllerConfigCR := &operatorv1alpha1.ControllerConfig{}
 	if err := r.Get(ctx, types.NamespacedName{
 		Name:      operatorv1alpha1.ControllerConfigName,
 		Namespace: namespace,
 	}, controllerConfigCR); err != nil {
-		return 0, fmt.Errorf("getting ControllerConfig for the crawl progress interval: %w", err)
+		return 0, fmt.Errorf("getting ControllerConfig for the crawl progress batch size: %w", err)
 	}
-	return controllerConfigCR.Spec.SourceCrawlerProgressInterval(), nil
+	return controllerConfigCR.Spec.SourceCrawlerProgressBatchSize(), nil
 }
 
 func handleSQSWakeUp(ctx context.Context, sqsClient *sqs.Client, queueURL, bucket, prefix string) ctrl.Result {

@@ -17,8 +17,6 @@ limitations under the License.
 package v1alpha1
 
 import (
-	"time"
-
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -32,7 +30,7 @@ import (
 //	  maxConcurrentDoclingTasks: 5
 //	  maxConcurrentLangchainTasks: 3
 //	  unstructuredDataPipelineResyncInterval: 300  # seconds
-//	  sourceCrawlerProgressIntervalSeconds: 300    # optional, defaults to 300
+//	  sourceCrawlerProgressEveryNFiles: 100        # optional, defaults to 100
 //	  ldapConfig:                            # optional, required for googleDrive source type
 //	    server: "ldap://ldap.example.com:389"
 //	    baseUserDN: "ou=People,dc=example,dc=com"
@@ -121,12 +119,12 @@ type ControllerConfigSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	UnstructuredDataPipelineResyncInterval *int `json:"unstructuredDataPipelineResyncInterval,omitempty"`
 
-	// SourceCrawlerProgressIntervalSeconds is how often a running crawl adds the
-	// files it has stored to the SourceCrawler's status.filesProcessed. At least
-	// 10, so a typo cannot patch status every second. Defaults to 300.
+	// SourceCrawlerProgressEveryNFiles is how many stored files a running crawl
+	// waits for before adding them to the SourceCrawler's status.filesProcessed.
+	// At least 10, so a typo cannot patch status for every file. Defaults to 100.
 	// +kubebuilder:validation:Minimum=10
 	// +optional
-	SourceCrawlerProgressIntervalSeconds *int32 `json:"sourceCrawlerProgressIntervalSeconds,omitempty"`
+	SourceCrawlerProgressEveryNFiles *int32 `json:"sourceCrawlerProgressEveryNFiles,omitempty"`
 
 	// deprecated
 	// Deprecated: This field is no longer used and will be removed in a future release.
@@ -199,17 +197,17 @@ type GoogleDriveAccount struct {
 	Email string `json:"email"`
 }
 
-// DefaultSourceCrawlerProgressInterval is used when
-// SourceCrawlerProgressIntervalSeconds is not set.
-const DefaultSourceCrawlerProgressInterval = 5 * time.Minute
+// DefaultSourceCrawlerProgressEveryNFiles is used when
+// SourceCrawlerProgressEveryNFiles is not set.
+const DefaultSourceCrawlerProgressEveryNFiles = 100
 
-// SourceCrawlerProgressInterval returns SourceCrawlerProgressIntervalSeconds as
-// a duration, or DefaultSourceCrawlerProgressInterval when it is not set.
-func (s *ControllerConfigSpec) SourceCrawlerProgressInterval() time.Duration {
-	if s.SourceCrawlerProgressIntervalSeconds == nil {
-		return DefaultSourceCrawlerProgressInterval
+// SourceCrawlerProgressBatchSize returns SourceCrawlerProgressEveryNFiles, or
+// DefaultSourceCrawlerProgressEveryNFiles when it is not set.
+func (s *ControllerConfigSpec) SourceCrawlerProgressBatchSize() int64 {
+	if s.SourceCrawlerProgressEveryNFiles == nil {
+		return DefaultSourceCrawlerProgressEveryNFiles
 	}
-	return time.Duration(*s.SourceCrawlerProgressIntervalSeconds) * time.Second
+	return int64(*s.SourceCrawlerProgressEveryNFiles)
 }
 
 // DeclaredAccount returns the account a controller-level credentials source

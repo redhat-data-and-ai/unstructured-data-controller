@@ -21,7 +21,6 @@ import (
 	"errors"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -58,79 +57,101 @@ func (f *flushRecorder) recorded() []int64 {
 	return append([]int64(nil), f.flushes...)
 }
 
-// startTestCrawlProgress starts a crawlProgress that flushes on each send to
-// the returned channel. A send returns once the previous tick is handled.
-func startTestCrawlProgress(recorder *flushRecorder) (*crawlProgress, chan<- time.Time) {
-	progress := newCrawlProgress(logr.Discard(), recorder.flush)
-	ticks := make(chan time.Time)
-	progress.start(ticks)
-	return progress, ticks
+// newTestCrawlProgress returns a crawlProgress that flushes every 10 items.
+func newTestCrawlProgress(recorder *flushRecorder) *crawlProgress {
+	return newCrawlProgress(logr.Discard(), 10, recorder.flush)
 }
 
-func TestCrawlProgressWithoutATickNeverFlushes(t *testing.T) {
+func TestCrawlProgressBelowTheBatchSizeNeverFlushes(t *testing.T) {
 	recorder := &flushRecorder{}
-	progress, _ := startTestCrawlProgress(recorder)
+	progress := newTestCrawlProgress(recorder)
 
-	progress.add(3)
-	progress.add(2)
+	progress.add(4)
+	progress.add(5)
 
-	assert.Equal(t, int64(5), progress.stop(), "a crawl shorter than the interval leaves everything to the final patch")
-	assert.Empty(t, recorder.recorded())
+	assert.Empty(t, recorder.recorded(), "a crawl smaller than one batch leaves everything to the final patch")
+	assert.Equal(t, int64(9), progress.unflushed())
 }
 
-func TestCrawlProgressFlushesPendingOnATickWithoutAnotherAdd(t *testing.T) {
+func TestCrawlProgressFlushesWhenABatchIsReached(t *testing.T) {
 	recorder := &flushRecorder{}
-	progress, ticks := startTestCrawlProgress(recorder)
+	progress := newTestCrawlProgress(recorder)
 
-	progress.add(3)
-	progress.add(2)
-	ticks <- time.Time{}
+	for range 10 {
+		progress.add(1)
+	}
 
-	assert.Equal(t, int64(0), progress.stop())
-	assert.Equal(t, []int64{5}, recorder.recorded())
+	assert.Equal(t, []int64{10}, recorder.recorded())
+	assert.Equal(t, int64(0), progress.unflushed())
 }
 
-func TestCrawlProgressEachTickFlushesOnlyWhatIsNew(t *testing.T) {
+func TestCrawlProgressFlushesEachBatchAndLeavesTheTail(t *testing.T) {
 	recorder := &flushRecorder{}
-	progress, ticks := startTestCrawlProgress(recorder)
+	progress := newTestCrawlProgress(recorder)
 
-	progress.add(1)
-	ticks <- time.Time{}
-	ticks <- time.Time{}
-	progress.add(3)
-	ticks <- time.Time{}
+	for range 25 {
+		progress.add(1)
+	}
 
-	assert.Equal(t, int64(0), progress.stop())
-	assert.Equal(t, []int64{1, 3}, recorder.recorded(), "a tick with nothing new must not patch")
+	assert.Equal(t, []int64{10, 10}, recorder.recorded())
+	assert.Equal(t, int64(5), progress.unflushed())
 }
 
-func TestCrawlProgressRetriesAFailedFlushOnTheNextTick(t *testing.T) {
+// Drive reports metadata writes with the file, so one call can cross a batch.
+func TestCrawlProgressFlushesEverythingPendingWhenOneAddCrossesABatch(t *testing.T) {
+	recorder := &flushRecorder{}
+	progress := newTestCrawlProgress(recorder)
+
+	progress.add(8)
+	progress.add(5)
+	progress.add(6)
+
+	assert.Equal(t, []int64{13}, recorder.recorded())
+	assert.Equal(t, int64(6), progress.unflushed())
+}
+
+func TestCrawlProgressRetriesAFailedFlushAfterAnotherBatch(t *testing.T) {
 	recorder := &flushRecorder{failures: 1}
-	progress, ticks := startTestCrawlProgress(recorder)
+	progress := newTestCrawlProgress(recorder)
 
-	progress.add(2)
-	ticks <- time.Time{}
+	for range 10 {
+		progress.add(1)
+	}
+	for range 9 {
+		progress.add(1)
+	}
+
+	assert.Empty(t, recorder.recorded(), "a failed flush must not be retried on every stored file")
+	assert.Equal(t, int64(19), progress.unflushed())
+
 	progress.add(1)
-	ticks <- time.Time{}
 
-	assert.Equal(t, int64(0), progress.stop())
-	assert.Equal(t, []int64{3}, recorder.recorded())
+	assert.Equal(t, []int64{20}, recorder.recorded())
+	assert.Equal(t, int64(0), progress.unflushed())
 }
 
 func TestCrawlProgressLeavesAFailedFlushForTheFinalPatch(t *testing.T) {
 	recorder := &flushRecorder{failures: 1}
-	progress, ticks := startTestCrawlProgress(recorder)
+	progress := newTestCrawlProgress(recorder)
 
-	progress.add(2)
-	ticks <- time.Time{}
+	progress.add(12)
 
-	assert.Equal(t, int64(2), progress.stop())
+	assert.Empty(t, recorder.recorded())
+	assert.Equal(t, int64(12), progress.unflushed())
+}
+
+func TestCrawlProgressDoesNotFlushForZero(t *testing.T) {
+	recorder := &flushRecorder{}
+	progress := newTestCrawlProgress(recorder)
+
+	progress.add(0)
+
 	assert.Empty(t, recorder.recorded())
 }
 
 func TestCrawlProgressCountsConcurrentAdds(t *testing.T) {
 	recorder := &flushRecorder{}
-	progress, ticks := startTestCrawlProgress(recorder)
+	progress := newTestCrawlProgress(recorder)
 
 	var workers sync.WaitGroup
 	for range 8 {
@@ -140,43 +161,14 @@ func TestCrawlProgressCountsConcurrentAdds(t *testing.T) {
 			}
 		})
 	}
-	for range 20 {
-		ticks <- time.Time{}
-	}
 	workers.Wait()
-	unflushed := progress.stop()
 
 	var flushed int64
 	for _, count := range recorder.recorded() {
 		flushed += count
 	}
-	assert.Equal(t, int64(800), flushed+unflushed)
-}
-
-func TestCrawlProgressDuring(t *testing.T) {
-	t.Run("a run shorter than the interval returns everything", func(t *testing.T) {
-		recorder := &flushRecorder{}
-		progress := newCrawlProgress(logr.Discard(), recorder.flush)
-
-		unflushed := progress.during(time.Hour, func() { progress.add(3) })
-
-		assert.Equal(t, int64(3), unflushed)
-		assert.Empty(t, recorder.recorded())
-	})
-
-	t.Run("a run longer than the interval flushes while it runs", func(t *testing.T) {
-		recorder := &flushRecorder{}
-		progress := newCrawlProgress(logr.Discard(), recorder.flush)
-
-		unflushed := progress.during(time.Millisecond, func() {
-			progress.add(2)
-			require.Eventually(t, func() bool { return len(recorder.recorded()) == 1 },
-				5*time.Second, time.Millisecond)
-		})
-
-		assert.Equal(t, int64(0), unflushed)
-		assert.Equal(t, []int64{2}, recorder.recorded())
-	})
+	assert.Equal(t, int64(800), flushed+progress.unflushed())
+	assert.Len(t, recorder.recorded(), 80, "one flush per batch")
 }
 
 // controllerConfigGetter answers Get for a ControllerConfig and nothing else.
@@ -194,41 +186,41 @@ func (g controllerConfigGetter) Get(_ context.Context, key client.ObjectKey, obj
 	return nil
 }
 
-func TestSourceCrawlerProgressInterval(t *testing.T) {
-	thirty := int32(30)
-	controllerConfig := func(seconds *int32) *operatorv1alpha1.ControllerConfig {
+func TestSourceCrawlerProgressBatchSize(t *testing.T) {
+	fiveHundred := int32(500)
+	controllerConfig := func(files *int32) *operatorv1alpha1.ControllerConfig {
 		config := &operatorv1alpha1.ControllerConfig{}
 		config.Name = operatorv1alpha1.ControllerConfigName
 		config.Namespace = "pipelines"
-		config.Spec.SourceCrawlerProgressIntervalSeconds = seconds
+		config.Spec.SourceCrawlerProgressEveryNFiles = files
 		return config
 	}
 
 	tests := []struct {
 		name   string
 		config *operatorv1alpha1.ControllerConfig
-		want   time.Duration
+		want   int64
 	}{
-		{"an unset field gives the default", controllerConfig(nil), operatorv1alpha1.DefaultSourceCrawlerProgressInterval},
-		{"a set field is used", controllerConfig(&thirty), 30 * time.Second},
+		{"an unset field gives the default", controllerConfig(nil), operatorv1alpha1.DefaultSourceCrawlerProgressEveryNFiles},
+		{"a set field is used", controllerConfig(&fiveHundred), 500},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			reconciler := &SourceCrawlerReconciler{Client: controllerConfigGetter{config: test.config}}
 
-			interval, err := reconciler.progressInterval(t.Context(), "pipelines")
+			batchSize, err := reconciler.progressBatchSize(t.Context(), "pipelines")
 
 			require.NoError(t, err)
-			assert.Equal(t, test.want, interval)
+			assert.Equal(t, test.want, batchSize)
 		})
 	}
 
 	t.Run("a missing ControllerConfig is an error", func(t *testing.T) {
 		reconciler := &SourceCrawlerReconciler{Client: controllerConfigGetter{}}
 
-		_, err := reconciler.progressInterval(t.Context(), "pipelines")
+		_, err := reconciler.progressBatchSize(t.Context(), "pipelines")
 
-		require.ErrorContains(t, err, "getting ControllerConfig for the crawl progress interval")
+		require.ErrorContains(t, err, "getting ControllerConfig for the crawl progress batch size")
 		assert.True(t, apierrors.IsNotFound(err))
 	})
 }
@@ -278,13 +270,10 @@ func TestFilesProcessedFlushFailureIsNotCountedTwiceByTheFinalPatch(t *testing.T
 	sourceCrawlerCR := &operatorv1alpha1.SourceCrawler{}
 	sourceCrawlerCR.Status.FilesProcessed = 10
 	reconciler := &SourceCrawlerReconciler{Client: statusPatchClient{writer: statusWriter}}
-	progress := newCrawlProgress(logr.Discard(), reconciler.filesProcessedFlush(t.Context(), sourceCrawlerCR))
-	ticks := make(chan time.Time)
-	progress.start(ticks)
+	progress := newCrawlProgress(logr.Discard(), 2, reconciler.filesProcessedFlush(t.Context(), sourceCrawlerCR))
 
 	progress.add(2)
-	ticks <- time.Time{}
-	unflushed := progress.stop()
+	unflushed := progress.unflushed()
 
 	require.Equal(t, int64(10), sourceCrawlerCR.Status.FilesProcessed,
 		"a failed flush must leave the in-memory counter as it was")
