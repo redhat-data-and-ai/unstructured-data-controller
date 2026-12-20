@@ -28,7 +28,7 @@ func TestSourceCrawlerFilesPerUpdate(t *testing.T) {
 		files *int32
 		want  int64
 	}{
-		{name: "an unset field reads as 100", files: nil, want: 100},
+		{name: "an unset field reads as 15", files: nil, want: 15},
 		{name: "the minimum is used as is", files: &ten, want: 10},
 		{name: "a set field is used", files: &fiveHundred, want: 500},
 	}
