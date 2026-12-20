@@ -148,7 +148,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if key == "" {
 		var contents strings.Builder
 		for objectKey, body := range f.objects {
-			fmt.Fprintf(&contents, `<Contents><Key>%s</Key><ETag>"etag-%s"</ETag><Size>%d</Size></Contents>`,
+			_, _ = fmt.Fprintf(&contents, `<Contents><Key>%s</Key><ETag>"etag-%s"</ETag><Size>%d</Size></Contents>`,
 				objectKey, body, len(body))
 		}
 		w.Header().Set("Content-Type", "application/xml")
