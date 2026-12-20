@@ -122,7 +122,8 @@ type ControllerConfigSpec struct {
 	UnstructuredDataPipelineResyncInterval *int `json:"unstructuredDataPipelineResyncInterval,omitempty"`
 
 	// SourceCrawlerProgressIntervalSeconds is how often a running crawl adds the
-	// files it has stored to the SourceCrawler's status.filesProcessed. Defaults to 300.
+	// files it has stored to the SourceCrawler's status.filesProcessed. At least
+	// 10, so a typo cannot patch status every second. Defaults to 300.
 	// +kubebuilder:validation:Minimum=10
 	// +optional
 	SourceCrawlerProgressIntervalSeconds *int32 `json:"sourceCrawlerProgressIntervalSeconds,omitempty"`

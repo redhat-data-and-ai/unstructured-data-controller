@@ -34,36 +34,19 @@ import (
 	"github.com/redhat-data-and-ai/unstructured-data-controller/internal/controller/controllerutils"
 )
 
-// manualClock only moves when a test advances it.
-type manualClock struct {
-	mu  sync.Mutex
-	now time.Time
-}
-
-func (c *manualClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-func (c *manualClock) advance(step time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.now = c.now.Add(step)
-}
-
-// flushRecorder records each flush and fails while err is set.
+// flushRecorder records each flush, failing the first failures calls.
 type flushRecorder struct {
-	mu      sync.Mutex
-	flushes []int64
-	err     error
+	mu       sync.Mutex
+	flushes  []int64
+	failures int
 }
 
 func (f *flushRecorder) flush(count int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.err != nil {
-		return f.err
+	if f.failures > 0 {
+		f.failures--
+		return errors.New("api server unavailable")
 	}
 	f.flushes = append(f.flushes, count)
 	return nil
@@ -75,107 +58,125 @@ func (f *flushRecorder) recorded() []int64 {
 	return append([]int64(nil), f.flushes...)
 }
 
-func newTestCrawlProgress(interval time.Duration) (*crawlProgress, *manualClock, *flushRecorder) {
-	clock := &manualClock{now: time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)}
+// startTestCrawlProgress starts a crawlProgress that flushes on each send to
+// the returned channel. A send returns once the previous tick is handled.
+func startTestCrawlProgress(recorder *flushRecorder) (*crawlProgress, chan<- time.Time) {
+	progress := newCrawlProgress(logr.Discard(), recorder.flush)
+	ticks := make(chan time.Time)
+	progress.start(ticks)
+	return progress, ticks
+}
+
+func TestCrawlProgressWithoutATickNeverFlushes(t *testing.T) {
 	recorder := &flushRecorder{}
-	return newCrawlProgress(logr.Discard(), interval, clock.Now, recorder.flush), clock, recorder
-}
-
-func TestCrawlProgressShorterThanTheIntervalNeverFlushes(t *testing.T) {
-	progress, clock, recorder := newTestCrawlProgress(time.Minute)
+	progress, _ := startTestCrawlProgress(recorder)
 
 	progress.add(3)
-	clock.advance(59 * time.Second)
 	progress.add(2)
 
-	assert.Empty(t, recorder.recorded(), "a crawl shorter than the interval must leave the patch to the end")
-	assert.Equal(t, int64(5), progress.unflushed())
+	assert.Equal(t, int64(5), progress.stop(), "a crawl shorter than the interval leaves everything to the final patch")
+	assert.Empty(t, recorder.recorded())
 }
 
-func TestCrawlProgressFlushesEverythingPendingOnceTheIntervalPasses(t *testing.T) {
-	progress, clock, recorder := newTestCrawlProgress(time.Minute)
+func TestCrawlProgressFlushesPendingOnATickWithoutAnotherAdd(t *testing.T) {
+	recorder := &flushRecorder{}
+	progress, ticks := startTestCrawlProgress(recorder)
 
 	progress.add(3)
-	clock.advance(time.Minute)
 	progress.add(2)
+	ticks <- time.Time{}
 
+	assert.Equal(t, int64(0), progress.stop())
 	assert.Equal(t, []int64{5}, recorder.recorded())
-	assert.Equal(t, int64(0), progress.unflushed())
 }
 
-func TestCrawlProgressFlushesAtMostOncePerInterval(t *testing.T) {
-	progress, clock, recorder := newTestCrawlProgress(time.Minute)
+func TestCrawlProgressEachTickFlushesOnlyWhatIsNew(t *testing.T) {
+	recorder := &flushRecorder{}
+	progress, ticks := startTestCrawlProgress(recorder)
 
-	clock.advance(time.Minute)
 	progress.add(1)
-	progress.add(1)
-	clock.advance(30 * time.Second)
-	progress.add(1)
-	clock.advance(30 * time.Second)
-	progress.add(1)
+	ticks <- time.Time{}
+	ticks <- time.Time{}
+	progress.add(3)
+	ticks <- time.Time{}
 
-	assert.Equal(t, []int64{1, 3}, recorder.recorded())
-	assert.Equal(t, int64(0), progress.unflushed())
+	assert.Equal(t, int64(0), progress.stop())
+	assert.Equal(t, []int64{1, 3}, recorder.recorded(), "a tick with nothing new must not patch")
 }
 
-func TestCrawlProgressLeavesTheTailForTheFinalPatch(t *testing.T) {
-	progress, clock, recorder := newTestCrawlProgress(time.Minute)
+func TestCrawlProgressRetriesAFailedFlushOnTheNextTick(t *testing.T) {
+	recorder := &flushRecorder{failures: 1}
+	progress, ticks := startTestCrawlProgress(recorder)
 
-	clock.advance(time.Minute)
-	progress.add(4)
-	progress.add(6)
-
-	assert.Equal(t, []int64{4}, recorder.recorded())
-	assert.Equal(t, int64(6), progress.unflushed())
-}
-
-func TestCrawlProgressKeepsAFailedFlushPendingAndRetriesAfterTheInterval(t *testing.T) {
-	progress, clock, recorder := newTestCrawlProgress(time.Minute)
-	recorder.err = errors.New("api server unavailable")
-
-	clock.advance(time.Minute)
 	progress.add(2)
-	recorder.err = nil
+	ticks <- time.Time{}
 	progress.add(1)
+	ticks <- time.Time{}
 
-	assert.Empty(t, recorder.recorded(), "a failed flush must not be retried before the interval passes")
-	assert.Equal(t, int64(3), progress.unflushed())
-
-	clock.advance(time.Minute)
-	progress.add(1)
-
-	assert.Equal(t, []int64{4}, recorder.recorded())
-	assert.Equal(t, int64(0), progress.unflushed())
+	assert.Equal(t, int64(0), progress.stop())
+	assert.Equal(t, []int64{3}, recorder.recorded())
 }
 
-func TestCrawlProgressDoesNotFlushWithNothingPending(t *testing.T) {
-	progress, clock, recorder := newTestCrawlProgress(time.Minute)
+func TestCrawlProgressLeavesAFailedFlushForTheFinalPatch(t *testing.T) {
+	recorder := &flushRecorder{failures: 1}
+	progress, ticks := startTestCrawlProgress(recorder)
 
-	clock.advance(time.Minute)
-	progress.add(0)
+	progress.add(2)
+	ticks <- time.Time{}
 
+	assert.Equal(t, int64(2), progress.stop())
 	assert.Empty(t, recorder.recorded())
 }
 
 func TestCrawlProgressCountsConcurrentAdds(t *testing.T) {
-	progress, clock, recorder := newTestCrawlProgress(time.Millisecond)
+	recorder := &flushRecorder{}
+	progress, ticks := startTestCrawlProgress(recorder)
 
 	var workers sync.WaitGroup
 	for range 8 {
 		workers.Go(func() {
 			for range 100 {
-				clock.advance(time.Millisecond)
 				progress.add(1)
 			}
 		})
 	}
+	for range 20 {
+		ticks <- time.Time{}
+	}
 	workers.Wait()
+	unflushed := progress.stop()
 
 	var flushed int64
 	for _, count := range recorder.recorded() {
 		flushed += count
 	}
-	assert.Equal(t, int64(800), flushed+progress.unflushed())
+	assert.Equal(t, int64(800), flushed+unflushed)
+}
+
+func TestCrawlProgressDuring(t *testing.T) {
+	t.Run("a run shorter than the interval returns everything", func(t *testing.T) {
+		recorder := &flushRecorder{}
+		progress := newCrawlProgress(logr.Discard(), recorder.flush)
+
+		unflushed := progress.during(time.Hour, func() { progress.add(3) })
+
+		assert.Equal(t, int64(3), unflushed)
+		assert.Empty(t, recorder.recorded())
+	})
+
+	t.Run("a run longer than the interval flushes while it runs", func(t *testing.T) {
+		recorder := &flushRecorder{}
+		progress := newCrawlProgress(logr.Discard(), recorder.flush)
+
+		unflushed := progress.during(time.Millisecond, func() {
+			progress.add(2)
+			require.Eventually(t, func() bool { return len(recorder.recorded()) == 1 },
+				5*time.Second, time.Millisecond)
+		})
+
+		assert.Equal(t, int64(0), unflushed)
+		assert.Equal(t, []int64{2}, recorder.recorded())
+	})
 }
 
 // controllerConfigGetter answers Get for a ControllerConfig and nothing else.
@@ -277,20 +278,21 @@ func TestFilesProcessedFlushFailureIsNotCountedTwiceByTheFinalPatch(t *testing.T
 	sourceCrawlerCR := &operatorv1alpha1.SourceCrawler{}
 	sourceCrawlerCR.Status.FilesProcessed = 10
 	reconciler := &SourceCrawlerReconciler{Client: statusPatchClient{writer: statusWriter}}
-	clock := &manualClock{now: time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)}
-	progress := newCrawlProgress(logr.Discard(), time.Minute, clock.Now,
-		reconciler.filesProcessedFlush(t.Context(), sourceCrawlerCR))
+	progress := newCrawlProgress(logr.Discard(), reconciler.filesProcessedFlush(t.Context(), sourceCrawlerCR))
+	ticks := make(chan time.Time)
+	progress.start(ticks)
 
-	clock.advance(time.Minute)
 	progress.add(2)
+	ticks <- time.Time{}
+	unflushed := progress.stop()
 
 	require.Equal(t, int64(10), sourceCrawlerCR.Status.FilesProcessed,
 		"a failed flush must leave the in-memory counter as it was")
-	require.Equal(t, int64(2), progress.unflushed())
+	require.Equal(t, int64(2), unflushed)
 
 	statusWriter.err = nil
 	err := controllerutils.StatusPatch(t.Context(), reconciler.Client, sourceCrawlerCR, func() {
-		sourceCrawlerCR.Status.FilesProcessed += progress.unflushed()
+		sourceCrawlerCR.Status.FilesProcessed += unflushed
 	})
 
 	require.NoError(t, err)

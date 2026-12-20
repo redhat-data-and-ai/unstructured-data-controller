@@ -421,7 +421,6 @@ func (g *GDriveSource) sync(ctx context.Context, store objectStore) ([]RawFileMe
 				itemsWritten++
 			}
 			mu.Unlock()
-			// Outside the lock: reporting may patch status over the network.
 			g.Progress.report(itemsWritten)
 			return nil
 		})

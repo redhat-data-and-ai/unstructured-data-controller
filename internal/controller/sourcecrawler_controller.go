@@ -113,10 +113,10 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err != nil {
 		return ctrl.Result{}, r.handleError(ctx, sourceCrawlerCR, err)
 	}
-	// Flushes patch sourceCrawlerCR from inside the sync, on Drive's worker
-	// goroutines too. That is safe only because nothing else touches
-	// sourceCrawlerCR until the sync has returned.
-	progress := newCrawlProgress(logger, progressInterval, time.Now, r.filesProcessedFlush(ctx, sourceCrawlerCR))
+	// Flushes patch sourceCrawlerCR from another goroutine during the sync.
+	// That is safe only because nothing else touches sourceCrawlerCR until
+	// progress.during has returned.
+	progress := newCrawlProgress(logger, r.filesProcessedFlush(ctx, sourceCrawlerCR))
 
 	var source unstructured.DataSource
 	switch sourceCrawlerConfig.Type {
@@ -153,10 +153,13 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		source = gdriveSource
 
 	case operatorv1alpha1.TypeGit:
-		repoStatus, err := r.buildAndSyncGitRepos(ctx, sourceCrawlerCR, sourceCrawlerConfig.GitConfig, outputDir, fs, progress.add)
+		var repoStatus []operatorv1alpha1.GitRepoStatus
+		unreportedCount := progress.during(progressInterval, func() {
+			repoStatus, err = r.buildAndSyncGitRepos(ctx, sourceCrawlerCR, sourceCrawlerConfig.GitConfig, outputDir, fs, progress.add)
+		})
 		if err != nil {
 			if patchErr := controllerutils.StatusPatch(ctx, r.Client, sourceCrawlerCR, func() {
-				sourceCrawlerCR.Status.FilesProcessed += progress.unflushed()
+				sourceCrawlerCR.Status.FilesProcessed += unreportedCount
 				sourceCrawlerCR.Status.GitRepoStatus = repoStatus
 			}); patchErr != nil {
 				logger.Error(patchErr, "failed to update SourceCrawler CR status with git repo status")
@@ -166,7 +169,7 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 		successMessage := fmt.Sprintf("successfully reconciled source crawler: %s", sourceCrawlerCR.Name)
 		if err := controllerutils.StatusPatch(ctx, r.Client, sourceCrawlerCR, func() {
-			sourceCrawlerCR.Status.FilesProcessed += progress.unflushed()
+			sourceCrawlerCR.Status.FilesProcessed += unreportedCount
 			sourceCrawlerCR.Status.GitRepoStatus = repoStatus
 			sourceCrawlerCR.UpdateStatus(successMessage, nil)
 		}); err != nil {
@@ -187,10 +190,13 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, r.handleError(ctx, sourceCrawlerCR, fmt.Errorf("unsupported source type: %s", sourceCrawlerConfig.Type))
 	}
 
-	storedFiles, err := source.SyncFilesToFilestore(ctx, fs)
-	// From the reporter, not storedFiles: S3 returns no files on error even
-	// when it stored some.
-	storedCount := progress.unflushed()
+	var storedFiles []unstructured.RawFileMetadata
+	// Only what the flushes during the sync have not already added to status.
+	// Taken from the reporter, not storedFiles: S3 returns no files on error
+	// even when it stored some.
+	unreportedCount := progress.during(progressInterval, func() {
+		storedFiles, err = source.SyncFilesToFilestore(ctx, fs)
+	})
 
 	var gdriveStatus []operatorv1alpha1.GDriveFolderStatus
 	if gds, ok := source.(*unstructured.GDriveSource); ok {
@@ -199,7 +205,7 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	if err != nil {
 		if patchErr := controllerutils.StatusPatch(ctx, r.Client, sourceCrawlerCR, func() {
-			sourceCrawlerCR.Status.FilesProcessed += storedCount
+			sourceCrawlerCR.Status.FilesProcessed += unreportedCount
 			sourceCrawlerCR.Status.GDriveStatus = gdriveStatus
 		}); patchErr != nil {
 			logger.Error(patchErr, "failed to update SourceCrawler CR status with gdrive status")
@@ -210,7 +216,7 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	successMessage := fmt.Sprintf("successfully reconciled source crawler: %s", sourceCrawlerCR.Name)
 	if err := controllerutils.StatusPatch(ctx, r.Client, sourceCrawlerCR, func() {
-		sourceCrawlerCR.Status.FilesProcessed += storedCount
+		sourceCrawlerCR.Status.FilesProcessed += unreportedCount
 		sourceCrawlerCR.Status.GDriveStatus = gdriveStatus
 		sourceCrawlerCR.UpdateStatus(successMessage, nil)
 	}); err != nil {

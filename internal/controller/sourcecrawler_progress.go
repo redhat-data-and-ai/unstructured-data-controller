@@ -23,63 +23,88 @@ import (
 	"github.com/go-logr/logr"
 )
 
-// crawlProgress counts what a running crawl has stored and flushes it to
-// status.filesProcessed at most once per interval, so a crawl shorter than the
-// interval patches only once, at its end. It is safe for concurrent use.
+// crawlProgress counts what a running crawl has stored and, while started,
+// flushes it to status.filesProcessed on every tick from a single goroutine.
+// add is safe for concurrent use.
 type crawlProgress struct {
-	interval time.Duration
 	// flush adds count to status.filesProcessed.
 	flush  func(count int64) error
-	now    func() time.Time
 	logger logr.Logger
 
 	mu sync.Mutex
 	// total is everything reported; flushed is the part already in status.
 	total   int64
 	flushed int64
-	// lastAttempt starts at the crawl's start. Failed flushes move it too, so
-	// an unreachable API server is not retried on every stored file.
-	lastAttempt time.Time
+
+	quit chan struct{}
+	done chan struct{}
 }
 
-func newCrawlProgress(
-	logger logr.Logger, interval time.Duration, now func() time.Time, flush func(count int64) error,
-) *crawlProgress {
-	return &crawlProgress{interval: interval, flush: flush, now: now, logger: logger, lastAttempt: now()}
+func newCrawlProgress(logger logr.Logger, flush func(count int64) error) *crawlProgress {
+	return &crawlProgress{flush: flush, logger: logger}
 }
 
-// add records count more stored items, flushing if one is due. It matches
-// unstructured.ProgressFunc.
+// add records count more stored items. It matches unstructured.ProgressFunc.
 func (p *crawlProgress) add(count int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.total += int64(count)
+}
 
+// during calls run while flushing every interval, and returns what is left for
+// the final status patch. A run shorter than the interval never flushes.
+func (p *crawlProgress) during(interval time.Duration, run func()) int64 {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	p.start(ticker.C)
+	run()
+	return p.stop()
+}
+
+// start flushes pending progress on every tick until stop is called.
+func (p *crawlProgress) start(ticks <-chan time.Time) {
+	p.quit = make(chan struct{})
+	p.done = make(chan struct{})
+	go func() {
+		defer close(p.done)
+		for {
+			select {
+			case <-ticks:
+				p.flushPending()
+			case <-p.quit:
+				return
+			}
+		}
+	}()
+}
+
+// stop ends the flushing goroutine, waiting out a flush in progress so the
+// caller can patch the object again, and returns what is still unflushed.
+func (p *crawlProgress) stop() int64 {
+	close(p.quit)
+	<-p.done
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.total - p.flushed
+}
+
+func (p *crawlProgress) flushPending() {
+	p.mu.Lock()
 	pending := p.total - p.flushed
+	p.mu.Unlock()
 	if pending <= 0 {
 		return
 	}
-	now := p.now()
-	if now.Sub(p.lastAttempt) < p.interval {
-		return
-	}
-	p.lastAttempt = now
-	// Held across the flush: StatusPatch has no conflict check, so concurrent
-	// patches of one object would overwrite each other's counts.
+	// Not under mu, so adds from the sync never wait on the API server.
 	if err := p.flush(pending); err != nil {
-		// Not returned: the amount stays pending for the next flush or the
+		// Not returned: the amount stays pending for the next tick or the
 		// final status patch.
 		p.logger.Error(err, "failed to report crawl progress", "pending", pending)
 		return
 	}
-	p.flushed += pending
-	p.logger.Info("reported crawl progress", "added", pending, "storedThisCrawl", p.total)
-}
-
-// unflushed returns what has been reported but not yet flushed, for the final
-// status patch to add.
-func (p *crawlProgress) unflushed() int64 {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.total - p.flushed
+	p.flushed += pending
+	total := p.total
+	p.mu.Unlock()
+	p.logger.Info("reported crawl progress", "added", pending, "storedThisCrawl", total)
 }
