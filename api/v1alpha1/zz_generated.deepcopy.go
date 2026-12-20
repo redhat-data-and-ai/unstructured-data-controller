@@ -261,8 +261,8 @@ func (in *ControllerConfigSpec) DeepCopyInto(out *ControllerConfigSpec) {
 		*out = new(int)
 		**out = **in
 	}
-	if in.SourceCrawlerProgressEveryNFiles != nil {
-		in, out := &in.SourceCrawlerProgressEveryNFiles, &out.SourceCrawlerProgressEveryNFiles
+	if in.SourceCrawlerFilesPerStatusUpdate != nil {
+		in, out := &in.SourceCrawlerFilesPerStatusUpdate, &out.SourceCrawlerFilesPerStatusUpdate
 		*out = new(int32)
 		**out = **in
 	}

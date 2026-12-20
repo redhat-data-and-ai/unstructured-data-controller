@@ -20,7 +20,7 @@ import "testing"
 
 // Objects built in Go skip the API server, so an unset field must read as the
 // documented default.
-func TestSourceCrawlerProgressBatchSize(t *testing.T) {
+func TestSourceCrawlerFilesPerUpdate(t *testing.T) {
 	ten, fiveHundred := int32(10), int32(500)
 
 	tests := []struct {
@@ -35,9 +35,9 @@ func TestSourceCrawlerProgressBatchSize(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			spec := ControllerConfigSpec{SourceCrawlerProgressEveryNFiles: tt.files}
-			if got := spec.SourceCrawlerProgressBatchSize(); got != tt.want {
-				t.Errorf("SourceCrawlerProgressBatchSize() = %d, want %d", got, tt.want)
+			spec := ControllerConfigSpec{SourceCrawlerFilesPerStatusUpdate: tt.files}
+			if got := spec.SourceCrawlerFilesPerUpdate(); got != tt.want {
+				t.Errorf("SourceCrawlerFilesPerUpdate() = %d, want %d", got, tt.want)
 			}
 		})
 	}

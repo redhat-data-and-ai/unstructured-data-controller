@@ -187,9 +187,9 @@ spec:
                   warehouse:
                     type: string
                 type: object
-              sourceCrawlerProgressEveryNFiles:
+              sourceCrawlerFilesPerStatusUpdate:
                 description: |-
-                  SourceCrawlerProgressEveryNFiles is how many stored files a running crawl
+                  SourceCrawlerFilesPerStatusUpdate is how many stored files a running crawl
                   waits for before adding them to the SourceCrawler's status.filesProcessed.
                   At least 10, so a typo cannot patch status for every file. Defaults to 100.
                 format: int32

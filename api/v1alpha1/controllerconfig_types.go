@@ -30,7 +30,7 @@ import (
 //	  maxConcurrentDoclingTasks: 5
 //	  maxConcurrentLangchainTasks: 3
 //	  unstructuredDataPipelineResyncInterval: 300  # seconds
-//	  sourceCrawlerProgressEveryNFiles: 100        # optional, defaults to 100
+//	  sourceCrawlerFilesPerStatusUpdate: 100       # optional, defaults to 100
 //	  ldapConfig:                            # optional, required for googleDrive source type
 //	    server: "ldap://ldap.example.com:389"
 //	    baseUserDN: "ou=People,dc=example,dc=com"
@@ -119,12 +119,12 @@ type ControllerConfigSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	UnstructuredDataPipelineResyncInterval *int `json:"unstructuredDataPipelineResyncInterval,omitempty"`
 
-	// SourceCrawlerProgressEveryNFiles is how many stored files a running crawl
+	// SourceCrawlerFilesPerStatusUpdate is how many stored files a running crawl
 	// waits for before adding them to the SourceCrawler's status.filesProcessed.
 	// At least 10, so a typo cannot patch status for every file. Defaults to 100.
 	// +kubebuilder:validation:Minimum=10
 	// +optional
-	SourceCrawlerProgressEveryNFiles *int32 `json:"sourceCrawlerProgressEveryNFiles,omitempty"`
+	SourceCrawlerFilesPerStatusUpdate *int32 `json:"sourceCrawlerFilesPerStatusUpdate,omitempty"`
 
 	// deprecated
 	// Deprecated: This field is no longer used and will be removed in a future release.
@@ -197,17 +197,17 @@ type GoogleDriveAccount struct {
 	Email string `json:"email"`
 }
 
-// DefaultSourceCrawlerProgressEveryNFiles is used when
-// SourceCrawlerProgressEveryNFiles is not set.
-const DefaultSourceCrawlerProgressEveryNFiles = 100
+// DefaultSourceCrawlerFilesPerStatusUpdate is used when
+// SourceCrawlerFilesPerStatusUpdate is not set.
+const DefaultSourceCrawlerFilesPerStatusUpdate = 100
 
-// SourceCrawlerProgressBatchSize returns SourceCrawlerProgressEveryNFiles, or
-// DefaultSourceCrawlerProgressEveryNFiles when it is not set.
-func (s *ControllerConfigSpec) SourceCrawlerProgressBatchSize() int64 {
-	if s.SourceCrawlerProgressEveryNFiles == nil {
-		return DefaultSourceCrawlerProgressEveryNFiles
+// SourceCrawlerFilesPerUpdate returns SourceCrawlerFilesPerStatusUpdate, or
+// DefaultSourceCrawlerFilesPerStatusUpdate when it is not set.
+func (s *ControllerConfigSpec) SourceCrawlerFilesPerUpdate() int64 {
+	if s.SourceCrawlerFilesPerStatusUpdate == nil {
+		return DefaultSourceCrawlerFilesPerStatusUpdate
 	}
-	return int64(*s.SourceCrawlerProgressEveryNFiles)
+	return int64(*s.SourceCrawlerFilesPerStatusUpdate)
 }
 
 // DeclaredAccount returns the account a controller-level credentials source
