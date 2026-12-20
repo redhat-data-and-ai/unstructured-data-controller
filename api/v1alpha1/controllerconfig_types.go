@@ -17,6 +17,8 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"time"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -30,6 +32,7 @@ import (
 //	  maxConcurrentDoclingTasks: 5
 //	  maxConcurrentLangchainTasks: 3
 //	  unstructuredDataPipelineResyncInterval: 300  # seconds
+//	  sourceCrawlerProgressIntervalSeconds: 300    # optional, defaults to 300
 //	  ldapConfig:                            # optional, required for googleDrive source type
 //	    server: "ldap://ldap.example.com:389"
 //	    baseUserDN: "ou=People,dc=example,dc=com"
@@ -118,6 +121,12 @@ type ControllerConfigSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	UnstructuredDataPipelineResyncInterval *int `json:"unstructuredDataPipelineResyncInterval,omitempty"`
 
+	// SourceCrawlerProgressIntervalSeconds is how often a running crawl adds the
+	// files it has stored to the SourceCrawler's status.filesProcessed. Defaults to 300.
+	// +kubebuilder:validation:Minimum=10
+	// +optional
+	SourceCrawlerProgressIntervalSeconds *int32 `json:"sourceCrawlerProgressIntervalSeconds,omitempty"`
+
 	// deprecated
 	// Deprecated: This field is no longer used and will be removed in a future release.
 	// +optional
@@ -187,6 +196,19 @@ type GoogleDriveAccount struct {
 	// account is refused, which catches a key or token minted for the wrong one.
 	// +kubebuilder:validation:MinLength=3
 	Email string `json:"email"`
+}
+
+// DefaultSourceCrawlerProgressInterval is used when
+// SourceCrawlerProgressIntervalSeconds is not set.
+const DefaultSourceCrawlerProgressInterval = 5 * time.Minute
+
+// SourceCrawlerProgressInterval returns SourceCrawlerProgressIntervalSeconds as
+// a duration, or DefaultSourceCrawlerProgressInterval when it is not set.
+func (s *ControllerConfigSpec) SourceCrawlerProgressInterval() time.Duration {
+	if s.SourceCrawlerProgressIntervalSeconds == nil {
+		return DefaultSourceCrawlerProgressInterval
+	}
+	return time.Duration(*s.SourceCrawlerProgressIntervalSeconds) * time.Second
 }
 
 // DeclaredAccount returns the account a controller-level credentials source

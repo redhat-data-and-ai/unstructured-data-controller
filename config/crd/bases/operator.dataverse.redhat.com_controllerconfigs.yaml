@@ -187,6 +187,13 @@ spec:
                   warehouse:
                     type: string
                 type: object
+              sourceCrawlerProgressIntervalSeconds:
+                description: |-
+                  SourceCrawlerProgressIntervalSeconds is how often a running crawl adds the
+                  files it has stored to the SourceCrawler's status.filesProcessed. Defaults to 300.
+                format: int32
+                minimum: 10
+                type: integer
               unstructuredDataPipelineResyncInterval:
                 description: pipeline
                 minimum: 1

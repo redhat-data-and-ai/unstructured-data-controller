@@ -46,14 +46,39 @@ type DataSource interface {
 	SyncFilesToFilestore(ctx context.Context, fs *filestore.FileStore) ([]RawFileMetadata, error)
 }
 
+// ProgressFunc is told how many more items a running sync has written to the
+// filestore. A source may call it from several goroutines at once.
+type ProgressFunc func(count int)
+
+// report calls f, doing nothing when f is nil or there is nothing to report.
+func (f ProgressFunc) report(count int) {
+	if f == nil || count <= 0 {
+		return
+	}
+	f(count)
+}
+
+// pruningStore is an objectStore that a source mirroring upstream deletions
+// can also delete from.
+type pruningStore interface {
+	objectStore
+	Delete(ctx context.Context, filePath string) error
+}
+
 type S3BucketSource struct {
 	S3Client  *s3.Client
 	Bucket    string
 	Prefix    string
 	OutputDir string
+	// Progress, when set, is called each time a file is stored.
+	Progress ProgressFunc
 }
 
 func (s *S3BucketSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.FileStore) ([]RawFileMetadata, error) {
+	return s.sync(ctx, fs)
+}
+
+func (s *S3BucketSource) sync(ctx context.Context, fs pruningStore) ([]RawFileMetadata, error) {
 	logger := log.FromContext(ctx)
 	logger.Info("listing objects in prefix", "bucket", s.Bucket, "prefix", s.Prefix)
 	objects, err := awsclienthandler.ListObjectsInPrefix(ctx, s.S3Client, s.Bucket, s.Prefix)
@@ -95,6 +120,7 @@ func (s *S3BucketSource) SyncFilesToFilestore(ctx context.Context, fs *filestore
 		if stored {
 			logger.Info("successfully stored file", "file", file.FilePath)
 			storedFiles = append(storedFiles, file)
+			s.Progress.report(1)
 		}
 	}
 	// Listing all the file in the local s3 filestore
@@ -135,7 +161,7 @@ func (s *S3BucketSource) SyncFilesToFilestore(ctx context.Context, fs *filestore
 
 // storeFile will store the given file to the filestore
 // it will make sure that the file is unique by comparing the object's ETag with the file's metadata
-func (s *S3BucketSource) storeFile(ctx context.Context, fs *filestore.FileStore, file *RawFileMetadata) (bool, error) {
+func (s *S3BucketSource) storeFile(ctx context.Context, fs objectStore, file *RawFileMetadata) (bool, error) {
 	logger := log.FromContext(ctx)
 	logger.Info("storing file", "file", file.FilePath)
 
@@ -313,6 +339,9 @@ type GDriveSource struct {
 	// MetadataWritten counts the item records and permission files the last
 	// sync wrote.
 	MetadataWritten int
+	// Progress, when set, is called as each item is synced, with the counts
+	// that go into the returned files and MetadataWritten.
+	Progress ProgressFunc
 
 	// now is time.Now unless a test replaces it.
 	now func() time.Time
@@ -381,15 +410,19 @@ func (g *GDriveSource) sync(ctx context.Context, store objectStore) ([]RawFileMe
 		itemGroup.Go(func() error {
 			deniedRoot := crawl.deniedRoots[item.FileID] && item.Status != gdrive.StatusSuccessful
 			stored, written, err := g.syncItem(ctx, store, item, deniedRoot)
+			itemsWritten := written
 			mu.Lock()
-			defer mu.Unlock()
 			g.MetadataWritten += written
 			if err != nil {
 				errs = append(errs, err)
 			}
 			if stored != nil {
 				storedFiles = append(storedFiles, *stored)
+				itemsWritten++
 			}
+			mu.Unlock()
+			// Outside the lock: reporting may patch status over the network.
+			g.Progress.report(itemsWritten)
 			return nil
 		})
 	}
@@ -397,6 +430,7 @@ func (g *GDriveSource) sync(ctx context.Context, store objectStore) ([]RawFileMe
 
 	written, err := g.markAbsentItems(ctx, store, crawl, storedPaths)
 	g.MetadataWritten += written
+	g.Progress.report(written)
 	if err != nil {
 		errs = append(errs, err)
 	}

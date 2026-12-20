@@ -43,6 +43,8 @@ type GitSource struct {
 	RepoSlug    string
 	Revision    string
 	Provider    v1alpha1.GitProvider
+	// Progress, when set, is called each time a file is stored.
+	Progress ProgressFunc
 }
 
 func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.FileStore) ([]RawFileMetadata, error) {
@@ -56,6 +58,16 @@ func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.File
 	}
 
 	logger.Info("discovered files from git repo", "count", len(entries))
+
+	return g.storeEntries(ctx, fs, entries)
+}
+
+// storeEntries stores entries, deletes stored files no longer among them, and
+// returns the files whose content or metadata was written.
+func (g *GitSource) storeEntries(
+	ctx context.Context, fs pruningStore, entries []gitclient.FileEntry,
+) ([]RawFileMetadata, error) {
+	logger := log.FromContext(ctx)
 
 	var storedFiles []RawFileMetadata
 	errorList := map[string]error{}
@@ -88,6 +100,7 @@ func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.File
 		if stored {
 			logger.Info("stored git file", "path", entry.Path)
 			storedFiles = append(storedFiles, file)
+			g.Progress.report(1)
 		}
 	}
 
@@ -138,7 +151,7 @@ func (g *GitSource) fileURL(filePath string) string {
 }
 
 func (*GitSource) storeFile(
-	ctx context.Context, fs *filestore.FileStore, storagePath string, file *RawFileMetadata, content []byte,
+	ctx context.Context, fs objectStore, storagePath string, file *RawFileMetadata, content []byte,
 ) (bool, error) {
 	logger := log.FromContext(ctx)
 	metadataPath := MetadataPath(storagePath)

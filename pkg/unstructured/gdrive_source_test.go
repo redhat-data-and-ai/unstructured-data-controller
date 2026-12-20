@@ -155,6 +155,13 @@ func (m *memStore) ListFilesInPath(_ context.Context, prefix string) ([]string, 
 	return paths, nil
 }
 
+func (m *memStore) Delete(_ context.Context, filePath string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.files, filePath)
+	return nil
+}
+
 func (m *memStore) storeCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()

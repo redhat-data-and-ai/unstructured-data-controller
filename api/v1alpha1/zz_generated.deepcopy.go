@@ -261,6 +261,11 @@ func (in *ControllerConfigSpec) DeepCopyInto(out *ControllerConfigSpec) {
 		*out = new(int)
 		**out = **in
 	}
+	if in.SourceCrawlerProgressIntervalSeconds != nil {
+		in, out := &in.SourceCrawlerProgressIntervalSeconds, &out.SourceCrawlerProgressIntervalSeconds
+		*out = new(int32)
+		**out = **in
+	}
 	if in.SnowflakeConfig != nil {
 		in, out := &in.SnowflakeConfig, &out.SnowflakeConfig
 		*out = new(SnowflakeConfig)

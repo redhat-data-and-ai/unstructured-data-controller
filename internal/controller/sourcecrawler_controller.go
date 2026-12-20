@@ -109,6 +109,19 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	sourceCrawlerConfig := sourceCrawlerCR.Spec.SourceCrawlerConfig
 	outputDir := unstructured.StagePath(parentPipeline, sourceCrawlerCR.Spec.StageName)
 
+	progressInterval, err := r.progressInterval(ctx, req.Namespace)
+	if err != nil {
+		return ctrl.Result{}, r.handleError(ctx, sourceCrawlerCR, err)
+	}
+	// Flushes patch sourceCrawlerCR from inside the sync, on Drive's worker
+	// goroutines too. That is safe only because nothing else touches
+	// sourceCrawlerCR until the sync has returned.
+	progress := newCrawlProgress(logger, progressInterval, time.Now, func(count int64) error {
+		return controllerutils.StatusPatch(ctx, r.Client, sourceCrawlerCR, func() {
+			sourceCrawlerCR.Status.FilesProcessed += count
+		})
+	})
+
 	var source unstructured.DataSource
 	switch sourceCrawlerConfig.Type {
 	case operatorv1alpha1.TypeS3:
@@ -125,6 +138,7 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			Bucket:    sourceCrawlerConfig.S3Config.Bucket,
 			Prefix:    sourceCrawlerConfig.S3Config.Prefix,
 			OutputDir: outputDir,
+			Progress:  progress.add,
 		}
 
 	case operatorv1alpha1.TypeGoogleDrive:
@@ -136,12 +150,17 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// re-establishment becomes a performance bottleneck, switch to caching
 		// the Google client per pipeline (keyed by secret resourceVersion).
 		defer gdriveSource.Close()
+		// Item records change without any file content changing, and the
+		// DestinationSyncer only wakes when FilesProcessed moves, so Drive
+		// reports metadata writes as well as files.
+		gdriveSource.Progress = progress.add
 		source = gdriveSource
 
 	case operatorv1alpha1.TypeGit:
-		storedFiles, repoStatus, err := r.buildAndSyncGitRepos(ctx, sourceCrawlerCR, sourceCrawlerConfig.GitConfig, outputDir, fs)
+		repoStatus, err := r.buildAndSyncGitRepos(ctx, sourceCrawlerCR, sourceCrawlerConfig.GitConfig, outputDir, fs, progress.add)
 		if err != nil {
 			if patchErr := controllerutils.StatusPatch(ctx, r.Client, sourceCrawlerCR, func() {
+				sourceCrawlerCR.Status.FilesProcessed += progress.unflushed()
 				sourceCrawlerCR.Status.GitRepoStatus = repoStatus
 			}); patchErr != nil {
 				logger.Error(patchErr, "failed to update SourceCrawler CR status with git repo status")
@@ -151,7 +170,7 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 		successMessage := fmt.Sprintf("successfully reconciled source crawler: %s", sourceCrawlerCR.Name)
 		if err := controllerutils.StatusPatch(ctx, r.Client, sourceCrawlerCR, func() {
-			sourceCrawlerCR.Status.FilesProcessed += int64(len(storedFiles))
+			sourceCrawlerCR.Status.FilesProcessed += progress.unflushed()
 			sourceCrawlerCR.Status.GitRepoStatus = repoStatus
 			sourceCrawlerCR.UpdateStatus(successMessage, nil)
 		}); err != nil {
@@ -173,14 +192,13 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	storedFiles, err := source.SyncFilesToFilestore(ctx, fs)
-	storedCount := int64(len(storedFiles))
+	// From the reporter, not storedFiles: S3 returns no files on error even
+	// when it stored some.
+	storedCount := progress.unflushed()
 
 	var gdriveStatus []operatorv1alpha1.GDriveFolderStatus
 	if gds, ok := source.(*unstructured.GDriveSource); ok {
 		gdriveStatus = buildGDriveStatus(gds, sourceCrawlerConfig.GoogleDriveConfig)
-		// Item records change without any file content changing, and the
-		// DestinationSyncer only wakes when FilesProcessed moves.
-		storedCount += int64(gds.MetadataWritten)
 	}
 
 	if err != nil {
@@ -220,6 +238,20 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 	}
 	return ctrl.Result{RequeueAfter: defaultCrawlerResyncInterval}, nil
+}
+
+// progressInterval returns how often a running crawl reports progress, read
+// from the ControllerConfig in namespace rather than a package variable so it
+// cannot race the ControllerConfig reconciler.
+func (r *SourceCrawlerReconciler) progressInterval(ctx context.Context, namespace string) (time.Duration, error) {
+	controllerConfigCR := &operatorv1alpha1.ControllerConfig{}
+	if err := r.Get(ctx, types.NamespacedName{
+		Name:      operatorv1alpha1.ControllerConfigName,
+		Namespace: namespace,
+	}, controllerConfigCR); err != nil {
+		return 0, fmt.Errorf("getting ControllerConfig for the crawl progress interval: %w", err)
+	}
+	return controllerConfigCR.Spec.SourceCrawlerProgressInterval(), nil
 }
 
 func handleSQSWakeUp(ctx context.Context, sqsClient *sqs.Client, queueURL, bucket, prefix string) ctrl.Result {
@@ -386,11 +418,12 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 	gitConfig *operatorv1alpha1.GitConfig,
 	outputDir string,
 	fs *filestore.FileStore,
-) ([]unstructured.RawFileMetadata, []operatorv1alpha1.GitRepoStatus, error) {
+	progress unstructured.ProgressFunc,
+) ([]operatorv1alpha1.GitRepoStatus, error) {
 	logger := log.FromContext(ctx)
 
 	if gitConfig == nil {
-		return nil, nil, errors.New("gitConfig is required when source type is git")
+		return nil, errors.New("gitConfig is required when source type is git")
 	}
 
 	var token string
@@ -403,7 +436,7 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 			token, err = controllerutils.GitTokenFromSecret(
 				ctx, r.Client, controllerConfigSecretRef, controllerConfigNamespace, gitConfig.Provider)
 			if err != nil {
-				return nil, nil, fmt.Errorf("failed to get git credentials from both pipeline and controller config secrets: %w", err)
+				return nil, fmt.Errorf("failed to get git credentials from both pipeline and controller config secrets: %w", err)
 			}
 		}
 	}
@@ -413,7 +446,6 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 		prevStatusMap[rs.Repo] = rs
 	}
 
-	var allStoredFiles []unstructured.RawFileMetadata
 	repoStatus := make([]operatorv1alpha1.GitRepoStatus, 0, len(gitConfig.Repos))
 	var repoErrors []string
 
@@ -481,10 +513,10 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 			RepoSlug:    slug,
 			Revision:    revision,
 			Provider:    gitConfig.Provider,
+			Progress:    progress,
 		}
 
 		storedFiles, syncErr := gitSource.SyncFilesToFilestore(ctx, fs)
-		allStoredFiles = append(allStoredFiles, storedFiles...)
 		if syncErr != nil {
 			logger.Error(syncErr, "partial sync failure for git repo", "repo", repo.Repo, "filesStored", len(storedFiles))
 			repoStatus = append(repoStatus, operatorv1alpha1.GitRepoStatus{
@@ -506,10 +538,10 @@ func (r *SourceCrawlerReconciler) buildAndSyncGitRepos(
 	}
 
 	if len(repoErrors) == len(gitConfig.Repos) {
-		return allStoredFiles, repoStatus, fmt.Errorf("all git repos failed: %s", strings.Join(repoErrors, "; "))
+		return repoStatus, fmt.Errorf("all git repos failed: %s", strings.Join(repoErrors, "; "))
 	}
 
-	return allStoredFiles, repoStatus, nil
+	return repoStatus, nil
 }
 
 func gitRepoConfigHash(repo operatorv1alpha1.GitRepo) string {
