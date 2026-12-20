@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
+	"github.com/redhat-data-and-ai/unstructured-data-controller/internal/controller/controllerutils"
 )
 
 // manualClock only moves when a test advances it.
@@ -229,4 +230,69 @@ func TestSourceCrawlerProgressInterval(t *testing.T) {
 		require.ErrorContains(t, err, "getting ControllerConfig for the crawl progress interval")
 		assert.True(t, apierrors.IsNotFound(err))
 	})
+}
+
+// statusPatchClient serves Status() from its statusPatchRecorder.
+type statusPatchClient struct {
+	client.Client
+	writer *statusPatchRecorder
+}
+
+func (c statusPatchClient) Status() client.SubResourceWriter { return c.writer }
+
+// statusPatchRecorder records the filesProcessed each status patch would
+// persist, and fails patches while err is set.
+type statusPatchRecorder struct {
+	client.SubResourceWriter
+	err       error
+	persisted []int64
+}
+
+func (s *statusPatchRecorder) Patch(
+	_ context.Context, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption,
+) error {
+	if s.err != nil {
+		return s.err
+	}
+	// A merge patch carries the absolute value, so this is what the server stores.
+	s.persisted = append(s.persisted, obj.(*operatorv1alpha1.SourceCrawler).Status.FilesProcessed)
+	return nil
+}
+
+func TestFilesProcessedFlushAddsTheCountWhenThePatchSucceeds(t *testing.T) {
+	statusWriter := &statusPatchRecorder{}
+	sourceCrawlerCR := &operatorv1alpha1.SourceCrawler{}
+	sourceCrawlerCR.Status.FilesProcessed = 10
+	reconciler := &SourceCrawlerReconciler{Client: statusPatchClient{writer: statusWriter}}
+
+	err := reconciler.filesProcessedFlush(t.Context(), sourceCrawlerCR)(3)
+
+	require.NoError(t, err)
+	assert.Equal(t, []int64{13}, statusWriter.persisted)
+	assert.Equal(t, int64(13), sourceCrawlerCR.Status.FilesProcessed)
+}
+
+func TestFilesProcessedFlushFailureIsNotCountedTwiceByTheFinalPatch(t *testing.T) {
+	statusWriter := &statusPatchRecorder{err: errors.New("api server unavailable")}
+	sourceCrawlerCR := &operatorv1alpha1.SourceCrawler{}
+	sourceCrawlerCR.Status.FilesProcessed = 10
+	reconciler := &SourceCrawlerReconciler{Client: statusPatchClient{writer: statusWriter}}
+	clock := &manualClock{now: time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)}
+	progress := newCrawlProgress(logr.Discard(), time.Minute, clock.Now,
+		reconciler.filesProcessedFlush(t.Context(), sourceCrawlerCR))
+
+	clock.advance(time.Minute)
+	progress.add(2)
+
+	require.Equal(t, int64(10), sourceCrawlerCR.Status.FilesProcessed,
+		"a failed flush must leave the in-memory counter as it was")
+	require.Equal(t, int64(2), progress.unflushed())
+
+	statusWriter.err = nil
+	err := controllerutils.StatusPatch(t.Context(), reconciler.Client, sourceCrawlerCR, func() {
+		sourceCrawlerCR.Status.FilesProcessed += progress.unflushed()
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, []int64{12}, statusWriter.persisted)
 }

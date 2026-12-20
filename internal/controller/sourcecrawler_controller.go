@@ -116,11 +116,7 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Flushes patch sourceCrawlerCR from inside the sync, on Drive's worker
 	// goroutines too. That is safe only because nothing else touches
 	// sourceCrawlerCR until the sync has returned.
-	progress := newCrawlProgress(logger, progressInterval, time.Now, func(count int64) error {
-		return controllerutils.StatusPatch(ctx, r.Client, sourceCrawlerCR, func() {
-			sourceCrawlerCR.Status.FilesProcessed += count
-		})
-	})
+	progress := newCrawlProgress(logger, progressInterval, time.Now, r.filesProcessedFlush(ctx, sourceCrawlerCR))
 
 	var source unstructured.DataSource
 	switch sourceCrawlerConfig.Type {
@@ -238,6 +234,25 @@ func (r *SourceCrawlerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 	}
 	return ctrl.Result{RequeueAfter: defaultCrawlerResyncInterval}, nil
+}
+
+// filesProcessedFlush returns a crawlProgress flush that adds count to
+// sourceCrawlerCR's status.filesProcessed.
+func (r *SourceCrawlerReconciler) filesProcessedFlush(
+	ctx context.Context, sourceCrawlerCR *operatorv1alpha1.SourceCrawler,
+) func(count int64) error {
+	return func(count int64) error {
+		before := sourceCrawlerCR.Status.FilesProcessed
+		if err := controllerutils.StatusPatch(ctx, r.Client, sourceCrawlerCR, func() {
+			sourceCrawlerCR.Status.FilesProcessed += count
+		}); err != nil {
+			// StatusPatch keeps its mutation when the patch fails. count stays
+			// pending, so leaving it would make the final patch add it twice.
+			sourceCrawlerCR.Status.FilesProcessed = before
+			return err
+		}
+		return nil
+	}
 }
 
 // progressInterval returns how often a running crawl reports progress, read
