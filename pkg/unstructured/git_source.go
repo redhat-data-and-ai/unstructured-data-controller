@@ -47,7 +47,8 @@ type GitSource struct {
 	Progress ProgressFunc
 
 	// FilePool is shared with every other crawl and bounds the files they sync
-	// at once between them. Nil means one file at a time.
+	// at once between them, though each crawl can always sync one. Nil means
+	// one file at a time.
 	FilePool *FilePool
 
 	// fileTimeout is defaultFileTimeout unless a test lowers it.

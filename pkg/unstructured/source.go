@@ -70,8 +70,8 @@ type pruningStore interface {
 // file, so a stalled transfer fails that file and frees its slot.
 const defaultFileTimeout = 10 * time.Minute
 
-// storeAll calls storeOne for every item, each holding a slot of pool (one at
-// a time when pool is nil) and limited to timeout (defaultFileTimeout when
+// storeAll calls storeOne for every item as one crawl joined to pool (one at a
+// time when pool is nil), each limited to timeout (defaultFileTimeout when
 // zero). It returns the files stored and each failure, a panic included,
 // keyed by filePath(item). Once ctx is done it starts no more and waits for
 // those already running.
@@ -83,6 +83,7 @@ func storeAll[T any](
 	if pool == nil {
 		pool = NewFilePool(1)
 	}
+	slots := pool.Join()
 	if timeout <= 0 {
 		timeout = defaultFileTimeout
 	}
@@ -93,11 +94,11 @@ func storeAll[T any](
 	var workers sync.WaitGroup
 	for _, item := range items {
 		// Fails only once ctx is done.
-		if err := pool.Acquire(ctx); err != nil {
+		if err := slots.Acquire(ctx); err != nil {
 			break
 		}
 		workers.Go(func() {
-			defer pool.Release()
+			defer slots.Release()
 			fileCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			stored, err := storeRecovering(fileCtx, storeOne, item)
@@ -155,7 +156,8 @@ type S3BucketSource struct {
 	// Progress, when set, is called each time a file is stored.
 	Progress ProgressFunc
 	// FilePool is shared with every other crawl and bounds the files they sync
-	// at once between them. Nil means one file at a time.
+	// at once between them, though each crawl can always sync one. Nil means
+	// one file at a time.
 	FilePool *FilePool
 
 	// fileTimeout is defaultFileTimeout unless a test lowers it.

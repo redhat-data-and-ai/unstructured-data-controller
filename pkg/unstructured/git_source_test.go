@@ -208,18 +208,18 @@ func TestGitStoreEntriesStopsWhenCancelled(t *testing.T) {
 	assert.Contains(t, store.files, stalePath, "a cancelled sync must not delete")
 }
 
-// The pool bounds every crawl together, so two repos syncing at once share
-// its limit rather than getting one each.
-func TestGitStoreEntriesSharingAPoolStayWithinItsLimit(t *testing.T) {
-	const limit = 3
-	pool := NewFilePool(limit)
-	store := newTrackingStore(limit)
+// Crawls sharing a pool of one each still sync one file at a time, and none
+// syncs more, so the total is the number of crawls.
+func TestGitStoreEntriesSharingAPoolSyncOneFileEachAtLimitOne(t *testing.T) {
+	repos := []string{"docs", "handbook", "runbooks"}
+	pool := NewFilePool(1)
+	store := newTrackingStore(int32(len(repos)))
 	entries := make([]gitclient.FileEntry, 0, 6)
 	for _, name := range []string{"a", "b", "c", "d", "e", "f"} {
 		entries = append(entries, gitclient.FileEntry{Path: name + ".md", Hash: name, Content: []byte(name)})
 	}
 	var syncs sync.WaitGroup
-	for _, repo := range []string{"docs", "handbook"} {
+	for _, repo := range repos {
 		source := newGitTestSource()
 		source.OutputDir, source.RepoSlug, source.FilePool = "pipelines/p/stages/crawl/"+repo, repo, pool
 		syncs.Go(func() {
@@ -230,6 +230,9 @@ func TestGitStoreEntriesSharingAPoolStayWithinItsLimit(t *testing.T) {
 	}
 	syncs.Wait()
 
-	assert.Equal(t, int32(limit), store.peak.Load())
-	assert.Zero(t, store.violations.Load(), "files started past the shared limit")
+	assert.Equal(t, int32(len(repos)), store.peak.Load(), "every crawl syncs a file")
+	assert.Zero(t, store.violations.Load(), "a crawl synced more than one file past the shared limit")
+	held, waiting := poolState(pool)
+	assert.Zero(t, held)
+	assert.Zero(t, waiting)
 }

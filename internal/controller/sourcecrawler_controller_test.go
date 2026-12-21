@@ -293,11 +293,12 @@ func TestFilePoolTakesTheConfiguredLimit(t *testing.T) {
 	t.Cleanup(func() { concurrentSourceFilesCfg.Store(saved) })
 	pool := unstructured.NewFilePool(1)
 	reconciler := &SourceCrawlerReconciler{FilePool: pool}
-	// acquireNext reports whether one more slot is free, waiting briefly for it.
+	crawl := pool.Join()
+	// acquireNext reports whether the crawl may sync one more file, waiting briefly for it.
 	acquireNext := func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
-		return pool.Acquire(ctx)
+		return crawl.Acquire(ctx)
 	}
 
 	concurrentSourceFilesCfg.Store(3)

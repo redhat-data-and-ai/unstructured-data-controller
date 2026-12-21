@@ -331,7 +331,7 @@ func (r *SourceCrawlerReconciler) filePool() *unstructured.FilePool {
 	return r.FilePool
 }
 
-// concurrentSourceFiles is how many files all S3 and Git crawls sync at once.
+// concurrentSourceFiles is the FilePool limit shared by all S3 and Git crawls.
 func concurrentSourceFiles() int {
 	if configured := concurrentSourceFilesCfg.Load(); configured > 0 {
 		return int(configured)
