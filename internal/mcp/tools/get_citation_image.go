@@ -339,7 +339,11 @@ On error: report the exact error to the user and STOP. Do NOT retry with other p
 		log.Info("completed successfully", "pipeline", args.PipelineName,
 			"chunk_id", args.ChunkID, "images", len(images), "missing", len(missing),
 			"mode", mode)
-		return &mcp.CallToolResult{Content: content}, nil, nil
+		return &mcp.CallToolResult{
+			// Lets a client tell these images from those other MCP servers return.
+			Meta:    mcp.Meta{"unstructured.dataverse.redhat.com/type": "citation"},
+			Content: content,
+		}, nil, nil
 	})
 }
 
