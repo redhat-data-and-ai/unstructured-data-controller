@@ -167,27 +167,25 @@ func (r *DocumentProcessorReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return r.handleError(ctx, documentProcessorCR, err)
 	}
 
+	start := time.Now()
 	filePaths, err := fs.ListFilesInPath(ctx, inputPath)
 	if err != nil {
 		logger.Error(err, "failed to list files in path")
 		return r.handleError(ctx, documentProcessorCR, err)
 	}
+	logger.Info("successfully listed files in s3 path", "filePath", inputPath, "filePathCount", len(filePaths), "timeTaken", time.Since(start))
 
-	documentProcessingErrors := []error{}
-	rawFilePaths := unstructured.FilterRawFilePaths(filePaths)
-	for _, rawFilePath := range rawFilePaths {
-		logger.Info("processing document", "document", rawFilePath)
-		if err := r.processDocument(ctx, rawFilePath, documentProcessorCR, doclingCfg, inputPath, outputPath, fs); err != nil {
-			documentProcessingErrors = append(documentProcessingErrors, err)
-			logger.Error(err, "failed to process document", "document", rawFilePath)
-		}
-	}
+	documentProcessingErrors, doclingFull := processDocuments(ctx, unstructured.FilterRawFilePaths(filePaths),
+		func(rawFilePath string) error {
+			return r.processDocument(ctx, rawFilePath, documentProcessorCR, doclingCfg, inputPath, outputPath, fs)
+		})
 
 	if len(documentProcessingErrors) > 0 || len(jobProcessingErrors) > 0 {
 		return r.handleError(ctx, documentProcessorCR, errors.New("failed to process jobs or documents"))
 	}
 
-	if len(documentProcessorCR.Status.Jobs) > 0 {
+	// The full slots may belong to another DocumentProcessor, leaving this one with no jobs.
+	if len(documentProcessorCR.Status.Jobs) > 0 || doclingFull {
 		logger.Info("some jobs are still pending or running, will requeue after a bit ...")
 		return ctrl.Result{
 			RequeueAfter: requeueAfter,
@@ -452,6 +450,26 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 	return nil
 }
 
+// processDocuments calls process for each raw file and collects the errors. It
+// stops at the first file docling has no slot for and reports that it did.
+func processDocuments(ctx context.Context, rawFilePaths []string, process func(rawFilePath string) error) ([]error, bool) {
+	logger := log.FromContext(ctx)
+	var documentProcessingErrors []error
+	for i, rawFilePath := range rawFilePaths {
+		err := process(rawFilePath)
+		if errors.Is(err, docling.ErrSemaphoreUnavailable) {
+			// Stop rather than continue, so the requeue polls the in-flight tasks and frees their slots.
+			logger.Info("docling is at capacity, deferring the remaining documents", "remaining", len(rawFilePaths)-i)
+			return documentProcessingErrors, true
+		}
+		if err != nil {
+			documentProcessingErrors = append(documentProcessingErrors, err)
+			logger.Error(err, "failed to process document", "document", rawFilePath)
+		}
+	}
+	return documentProcessingErrors, false
+}
+
 func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFilePath string, documentProcessorCR *operatorv1alpha1.DocumentProcessor, doclingCfg *docling.DoclingConfig, inputPath, outputPath string, fs *filestore.FileStore) error {
 	logger := log.FromContext(ctx)
 	logger.Info("processing document", "rawFilePath", rawFilePath)
@@ -481,9 +499,8 @@ func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFi
 	}
 	response, err := doclingClient.ConvertFile(ctx, fileURL, *doclingCfg)
 	if err != nil {
-		if strings.Contains(err.Error(), docling.SemaphoreAcquireError) {
-			logger.Info("semaphore full, will try again later", "filePath", rawFilePath)
-			return nil
+		if errors.Is(err, docling.ErrSemaphoreUnavailable) {
+			return err
 		}
 		written, storeErr := writeFailedConversionResult(ctx, rawFilePath, rawMeta, conversionRequestFailureReason(err),
 			documentProcessorCR.Spec.DocumentProcessorConfig.DoclingConfig, inputPath, outputPath, fs)
