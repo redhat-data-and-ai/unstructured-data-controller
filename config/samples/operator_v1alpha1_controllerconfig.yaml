@@ -12,6 +12,9 @@ spec:
   dataStorageDirectory: "tmp/cache/"
   maxConcurrentDoclingTasks: 5
   maxConcurrentLangchainTasks: 10
+  # Optional: how many stored files a running crawl waits for before reporting
+  # them, so later stages can start before the crawl ends. Minimum 10.
+  # sourceCrawlerFilesPerStatusUpdate: 15
   # Required when any DocumentProcessor sets pipeline: vlm. Credential is
   # VLM_PIPELINE_API_KEY. Distinct from vlmAPIURL, which is for picture
   # description.

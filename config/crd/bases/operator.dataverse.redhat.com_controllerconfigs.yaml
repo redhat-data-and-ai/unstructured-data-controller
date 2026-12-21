@@ -187,6 +187,14 @@ spec:
                   warehouse:
                     type: string
                 type: object
+              sourceCrawlerFilesPerStatusUpdate:
+                description: |-
+                  SourceCrawlerFilesPerStatusUpdate is how many stored files a running crawl
+                  waits for before adding them to the SourceCrawler's status.filesProcessed.
+                  At least 10, so a typo cannot patch status for every file. Defaults to 15.
+                format: int32
+                minimum: 10
+                type: integer
               unstructuredDataPipelineResyncInterval:
                 description: pipeline
                 minimum: 1

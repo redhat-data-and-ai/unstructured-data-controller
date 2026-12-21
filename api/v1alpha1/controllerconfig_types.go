@@ -30,6 +30,7 @@ import (
 //	  maxConcurrentDoclingTasks: 5
 //	  maxConcurrentLangchainTasks: 3
 //	  unstructuredDataPipelineResyncInterval: 300  # seconds
+//	  sourceCrawlerFilesPerStatusUpdate: 15        # optional, defaults to 15
 //	  ldapConfig:                            # optional, required for googleDrive source type
 //	    server: "ldap://ldap.example.com:389"
 //	    baseUserDN: "ou=People,dc=example,dc=com"
@@ -118,6 +119,13 @@ type ControllerConfigSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	UnstructuredDataPipelineResyncInterval *int `json:"unstructuredDataPipelineResyncInterval,omitempty"`
 
+	// SourceCrawlerFilesPerStatusUpdate is how many stored files a running crawl
+	// waits for before adding them to the SourceCrawler's status.filesProcessed.
+	// At least 10, so a typo cannot patch status for every file. Defaults to 15.
+	// +kubebuilder:validation:Minimum=10
+	// +optional
+	SourceCrawlerFilesPerStatusUpdate *int32 `json:"sourceCrawlerFilesPerStatusUpdate,omitempty"`
+
 	// deprecated
 	// Deprecated: This field is no longer used and will be removed in a future release.
 	// +optional
@@ -187,6 +195,19 @@ type GoogleDriveAccount struct {
 	// account is refused, which catches a key or token minted for the wrong one.
 	// +kubebuilder:validation:MinLength=3
 	Email string `json:"email"`
+}
+
+// DefaultSourceCrawlerFilesPerStatusUpdate is used when
+// SourceCrawlerFilesPerStatusUpdate is not set.
+const DefaultSourceCrawlerFilesPerStatusUpdate = 15
+
+// SourceCrawlerFilesPerUpdate returns SourceCrawlerFilesPerStatusUpdate, or
+// DefaultSourceCrawlerFilesPerStatusUpdate when it is not set.
+func (s *ControllerConfigSpec) SourceCrawlerFilesPerUpdate() int64 {
+	if s.SourceCrawlerFilesPerStatusUpdate == nil {
+		return DefaultSourceCrawlerFilesPerStatusUpdate
+	}
+	return int64(*s.SourceCrawlerFilesPerStatusUpdate)
 }
 
 // DeclaredAccount returns the account a controller-level credentials source
