@@ -18,6 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      security-events: write # gosec SARIF upload to code scanning
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         name: checkout the code
@@ -37,3 +38,11 @@ jobs:
       - name: lint
         run: |
           make lint
+      - name: gosec (SAST)
+        run: bin/golangci-lint run --enable-only gosec --output.text.path=stdout --output.sarif.path=gosec.sarif
+      - name: upload gosec results to code scanning
+        if: ${{ !cancelled() && github.event_name == 'push' && hashFiles('gosec.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: gosec.sarif
+          category: gosec
