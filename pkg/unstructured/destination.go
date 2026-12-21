@@ -50,7 +50,7 @@ func (d *S3Destination) SyncFilesToDestination(ctx context.Context, fs *filestor
 		destPrefix = filepath.ToSlash(destPrefix)
 	}
 	logger.Info("syncing data to S3 destination",
-		"bucket", d.Bucket, "prefix", destPrefix, "filePaths", chunksFilePaths)
+		"bucket", d.Bucket, "prefix", destPrefix, "filePathCount", len(chunksFilePaths))
 
 	s3Client := d.S3Client
 
