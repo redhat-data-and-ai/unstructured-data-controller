@@ -54,7 +54,7 @@ const (
 )
 
 func serviceAccountFields() map[string]string {
-	return map[string]string{
+	return map[string]string{ //nolint:gosec // G101: placeholder test credentials.
 		keyType:        string(option.ServiceAccount),
 		keyClientEmail: testServiceAccountEmail,
 		keyPrivateKey:  testPrivateKey,

@@ -430,7 +430,7 @@ func TestNewOAuthConfigFromEnvTokenValidation(t *testing.T) {
 // A provider with no introspection endpoint is the reason jwks mode exists, so
 // requiring a URL it does not have would make that mode unstartable.
 func TestNewGenericProviderDoesNotRequireIntrospectionInJWKSMode(t *testing.T) {
-	cfg := &OAuthConfig{
+	cfg := &OAuthConfig{ //nolint:gosec // G101: placeholder test config.
 		ClientID:         "client",
 		ClientSecret:     "secret",
 		AuthorizationURL: "https://sso.example.com/auth",

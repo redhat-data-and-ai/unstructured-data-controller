@@ -196,7 +196,8 @@ func TestRedactEndpoint(t *testing.T) {
 		endpoint string
 		want     string
 	}{
-		{name: "credentials are masked", endpoint: "https://user:secret-token@docling.example/v1/result/x",
+		{ //nolint:gosec // G101: fake credentials to test redaction.
+			name: "credentials are masked", endpoint: "https://user:secret-token@docling.example/v1/result/x",
 			want: "https://user:xxxxx@docling.example/v1/result/x"},
 		{name: "a plain URL is unchanged", endpoint: "https://docling.example/v1/result/x",
 			want: "https://docling.example/v1/result/x"},

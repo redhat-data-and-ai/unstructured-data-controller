@@ -49,7 +49,7 @@ import (
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/langchain"
 )
 
-const operatorSecretSamplePath = "../../config/samples/unstructured-secret.yaml"
+const operatorSecretSamplePath = "../../config/samples/unstructured-secret.yaml" //nolint:gosec // G101: file path, not a credential.
 
 // operatorSecretSample returns the operator-level Secret from the sample
 // manifest. Anyone standing the controller up copies that file, so it is the

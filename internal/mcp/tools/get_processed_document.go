@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	errOAuthTokenNotFound = "Error: oauth token not found in context"
+	errOAuthTokenNotFound = "Error: oauth token not found in context" //nolint:gosec // G101: error message, not a credential.
 	maxDocuments          = 20
 )
 

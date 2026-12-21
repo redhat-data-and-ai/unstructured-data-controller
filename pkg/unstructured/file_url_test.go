@@ -71,7 +71,7 @@ func TestGitFileURL(t *testing.T) {
 		{"no provider gives no link, since the route is GitLab's",
 			GitSource{RepoURL: "https://github.com/org/proj.git", Revision: "main"}, ""},
 		{"credentials in the repo URL are left out",
-			GitSource{Provider: v1alpha1.GitProviderGitLab,
+			GitSource{Provider: v1alpha1.GitProviderGitLab, //nolint:gosec // G101: fake credentials to test redaction.
 				RepoURL: "https://user:secret@gitlab.com/org/proj.git", Revision: "main"},
 			"https://gitlab.com/org/proj/-/blob/main/docs/Q1%20%232.md"},
 		{"an SSH repo gives no link",

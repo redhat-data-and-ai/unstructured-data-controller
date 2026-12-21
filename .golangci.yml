@@ -40,8 +40,6 @@ linters:
         - github.com/onsi/ginkgo/v2
     gosec:
       excludes:
-        # G101 flags Secret *key names* (e.g. "VLM_PIPELINE_API_KEY"), not values.
-        - G101
         # G117 flags config struct fields named APIKey/ClientSecret; these hold
         # values read from Secrets at runtime, never serialized to disk.
         - G117

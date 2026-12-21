@@ -40,8 +40,8 @@ import (
 // Reasons on the controller-level Google Drive account conditions.
 const (
 	reasonAccountVerified          = "Verified"
-	reasonAccountCredentialMissing = "CredentialMissing"
-	reasonAccountCredentialInvalid = "CredentialInvalid"
+	reasonAccountCredentialMissing = "CredentialMissing" //nolint:gosec // G101: condition reason, not a credential.
+	reasonAccountCredentialInvalid = "CredentialInvalid" //nolint:gosec // G101: condition reason, not a credential.
 	reasonAccountMismatch          = "AccountMismatch"
 	reasonAccountTokenRejected     = "TokenRejected"
 	// reasonAccountVerificationFailed covers anything else, such as Drive being

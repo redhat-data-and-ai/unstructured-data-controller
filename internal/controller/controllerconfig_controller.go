@@ -57,11 +57,11 @@ type ModelCredentials struct {
 }
 
 var modelMap = map[Model]ModelCredentials{
-	Model("nomic-ai/nomic-embed-text-v1.5"): {
+	Model("nomic-ai/nomic-embed-text-v1.5"): { //nolint:gosec // G101: Secret key names, not values.
 		Endpoint: "NOMIC_ENDPOINT",
 		APIKey:   "NOMIC_API_KEY",
 	},
-	Model("gemini-embedding-2"): {
+	Model("gemini-embedding-2"): { //nolint:gosec // G101: Secret key names, not values.
 		Endpoint: "GEMINI_ENDPOINT",
 		APIKey:   "GEMINI_API_KEY",
 	},
@@ -100,7 +100,7 @@ var (
 // config/samples/unstructured-secret.yaml: a key the controller never finds
 // reads as "this endpoint needs no credential" and the request goes out
 // unauthenticated.
-const vlmPipelineAPIKeySecretKey = "VLM_PIPELINE_API_KEY"
+const vlmPipelineAPIKeySecretKey = "VLM_PIPELINE_API_KEY" //nolint:gosec // G101: Secret key name, not a value.
 
 // vlmPipelineSettings is where the vlm pipeline's model is reached. Which
 // model it is, and what to ask it for, are spec fields on the
