@@ -61,3 +61,54 @@ func TestConvertedFilePathsExcludesWhatPageImagePathWrites(t *testing.T) {
 			ConvertedFilePaths([]string{ConvertedFilePath(rawFilePath), pageImage}))
 	}
 }
+
+func TestFilterRawFilePaths(t *testing.T) {
+	tests := []struct {
+		name      string
+		filePaths []string
+		want      []string
+	}{
+		{
+			name:      "a raw file with its metadata is kept",
+			filePaths: []string{"docs/report.pdf", "docs/report.pdf.json"},
+			want:      []string{"docs/report.pdf"},
+		},
+		{
+			name:      "listing order does not matter",
+			filePaths: []string{"docs/report.pdf.json", "docs/report.pdf"},
+			want:      []string{"docs/report.pdf"},
+		},
+		{
+			name:      "a raw file without metadata is left out",
+			filePaths: []string{"docs/report.pdf"},
+			want:      []string{},
+		},
+		{
+			name:      "metadata without its raw file is left out",
+			filePaths: []string{"docs/report.pdf.json"},
+			want:      []string{},
+		},
+		{
+			name: "a permissions file is not taken for metadata",
+			filePaths: []string{"docs/report.pdf", "docs/report.pdf.json",
+				"docs/report.pdf.permissions.json"},
+			want: []string{"docs/report.pdf"},
+		},
+		{
+			name:      "a raw JSON file is kept by its own metadata, not taken for one",
+			filePaths: []string{"data/config.json", "data/config.json.json"},
+			want:      []string{"data/config.json"},
+		},
+		{
+			name:      "an empty listing returns nothing",
+			filePaths: nil,
+			want:      []string{},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.ElementsMatch(t, test.want, FilterRawFilePaths(test.filePaths))
+		})
+	}
+}

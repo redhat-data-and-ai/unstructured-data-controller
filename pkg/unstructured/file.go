@@ -20,7 +20,6 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -125,10 +124,14 @@ func PageImageDestinationKey(convertedFilePath, stageName string, pageNo int) st
 }
 
 func FilterRawFilePaths(filePaths []string) []string {
+	listed := make(map[string]bool, len(filePaths))
+	for _, filePath := range filePaths {
+		listed[filePath] = true
+	}
 	rawFilePaths := []string{}
 	for _, filePath := range filePaths {
 		if rawFilePath, ok := strings.CutSuffix(filePath, ".json"); ok {
-			if slices.Contains(filePaths, rawFilePath) {
+			if listed[rawFilePath] {
 				rawFilePaths = append(rawFilePaths, rawFilePath)
 			}
 		}
