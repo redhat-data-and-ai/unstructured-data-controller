@@ -40,11 +40,35 @@ jobs:
         run: |
           make lint
       - name: gosec (SAST)
+        id: gosec
         # Runs even when lint failed, so gosec findings are reported and uploaded.
         if: ${{ !cancelled() }}
         run: |
           bin/golangci-lint run --enable-only gosec --max-issues-per-linter=0 --max-same-issues=0 \
             --output.text.path=stdout --output.sarif.path=gosec.sarif
+      - name: gosec summary
+        if: ${{ !cancelled() && hashFiles('gosec.sarif') != '' }}
+        env:
+          RESULT: ${{ steps.gosec.outcome }}
+        run: |
+          findings=$(jq '[.runs[].results[]] | length' gosec.sarif)
+          config="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/.golangci.yml"
+          version=$(bin/golangci-lint version --short)
+          {
+            echo "### gosec (SAST)"
+            echo "| Scanner | Commit | Result | Findings | Configuration |"
+            echo "|---|---|---|---|---|"
+            row="gosec via golangci-lint ${version} | ${GITHUB_SHA::8} | ${RESULT} | ${findings}"
+            echo "| ${row} | [.golangci.yml](${config}) |"
+            if [ "${findings}" -gt 0 ]; then
+              echo
+              echo "| File | Line | Finding |"
+              echo "|---|---|---|"
+              jq -r '.runs[].results[]
+                | .locations[0].physicalLocation as $loc | (.message.text | gsub("\\|"; "\\|")) as $msg
+                | "| \($loc.artifactLocation.uri) | \($loc.region.startLine) | \($msg) |"' gosec.sarif
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
       - name: upload gosec results to code scanning
         if: ${{ !cancelled() && github.event_name == 'push' && hashFiles('gosec.sarif') != '' }}
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
