@@ -4,8 +4,6 @@ metadata:
   name: aws-emulator
 spec:
   replicas: 1
-  strategy:
-    type: Recreate
   selector:
     matchLabels:
       app: aws-emulator
@@ -14,36 +12,21 @@ spec:
       labels:
         app: aws-emulator
     spec:
-      automountServiceAccountToken: false
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 1000
-        fsGroup: 1000
       containers:
-        - name: emulator
-          image: udc-aws-emulator:e2e
-          imagePullPolicy: Never
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
-          env:
-            - name: EMULATOR_TELEMETRY
-              value: "off"
-          volumeMounts:
-            - name: state
-              # The emulator creates its own mode-0700 directory under the mount.
-              mountPath: /home/emulator/.aws/emulator
-          readinessProbe:
-            exec:
-              command:
-                - curl
-                - -fsS
-                - --cacert
-                - /home/emulator/.aws/emulator/9297/ca.pem
-                - https://127.0.0.1:9297/__admin/health
-            periodSeconds: 3
-      volumes:
-        - name: state
-          emptyDir: {}
+      - image: udc-aws-emulator:e2e
+        name: aws-emulator
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "500m"
+        ports:
+        - containerPort: 9297
+          protocol: TCP
+        readinessProbe:
+          exec:
+            command: ["curl", "-fsS", "--cacert", "/home/emulator/.aws/emulator/9297/ca.pem", "https://127.0.0.1:9297/__admin/health"]
+          periodSeconds: 3
+      restartPolicy: Always

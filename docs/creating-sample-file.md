@@ -23,10 +23,17 @@ The controller automatically processes unstructured files through a pipeline of 
 
 ### Upload a File
 
+If you opened a new terminal or exited the isolated shell, [configure the emulator CLI](setup-aws-emulator.md#configure-the-cli) again. Verify the account before uploading.
+
 ```bash
-aws sts get-caller-identity --query Account --output text  # expect 000000000000
+aws sts get-caller-identity --query Account --output text
+```
+
+Upload only if the account is `000000000000`.
+
+```bash
 aws s3 cp test/resources/unstructured/unstructured-files/minimal-document.pdf \
-  s3://data-ingestion-bucket/documents/file.pdf
+  s3://data-ingestion-bucket/documents/
 ```
 
 ### Monitor Progress
@@ -40,8 +47,8 @@ kubectl get chunksgenerator -n unstructured-controller-namespace
 kubectl get vectorembeddingsgenerator -n unstructured-controller-namespace
 kubectl get destinationsyncer -n unstructured-controller-namespace
 
-# Check the controller running on your host
-curl -fsS http://127.0.0.1:8081/readyz
+# View controller logs: the controller runs in the terminal where you started
+# it with `make run` (see the setup guide), so its output appears there
 ```
 
 ---
@@ -53,18 +60,26 @@ Each stage writes to its own directory in the filestore:
 ```
 pipelines/<pipeline-name>/stages/
   crawl/
-    file.pdf                    # raw file from source
-    file.pdf.json               # metadata sidecar (ETag-based change tracking)
+    minimal-document.pdf                    # raw file from source
+    minimal-document.pdf.json               # metadata sidecar (ETag-based change tracking)
   convert/
-    file.pdf.json               # Markdown conversion
+    minimal-document.pdf.json               # Markdown conversion
   chunk/
-    file.pdf.json               # chunked content
+    minimal-document.pdf.json               # chunked content
   embed/
-    file.pdf.json               # vector embeddings
+    minimal-document.pdf.json               # vector embeddings
 ```
 
-The sample syncs conversion and embedding results. Check for both `file.pdf.json` objects after the pipeline has processed the upload.
+### Verify the S3 output
+
+In the same configured terminal, list the processed files.
 
 ```bash
-aws s3 ls s3://output-bucket/processed/stages/ --recursive
+aws s3 ls s3://output-bucket/processed/ --recursive
+```
+
+If the listing is empty, wait for the next S3 poll (up to two minutes) and processing to finish, then try again. Look for the sample embedding at this path.
+
+```text
+s3://output-bucket/processed/stages/embed/minimal-document.pdf.json
 ```

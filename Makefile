@@ -119,6 +119,7 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
 KIND_CLUSTER ?= unstructured-data-controller-test-e2e
+DOCLING_IMAGE = $(shell awk '$$1 == "image:" {print $$2; exit}' test/docling-serve/deployment.yaml)
 
 # Keep local tests separate from the developer's kubectl context.
 # GitHub Actions provides its own cluster and kubeconfig.
@@ -148,6 +149,15 @@ endif
 test-e2e: ## Run end-to-end tests on an isolated Kind cluster.
 ifneq ($(SKIP_CLUSTER_SETUP),true)
 	$(KIND) load docker-image "$(IMG)" --name "$(KIND_CLUSTER)"
+ifneq ($(SKIP_DOCLING_SETUP),true)
+	# Keep Docling cached in Docker across disposable Kind clusters.
+	$(CONTAINER_TOOL) image inspect "$(DOCLING_IMAGE)" >/dev/null 2>&1 || $(CONTAINER_TOOL) pull "$(DOCLING_IMAGE)"
+	# Kind imports all platforms, but Docker may only have the native layers.
+	@set -e; archive=$$(mktemp); trap 'rm -f "$$archive"' EXIT; \
+	platform=$$($(CONTAINER_TOOL) image inspect --format '{{.Os}}/{{.Architecture}}' "$(DOCLING_IMAGE)"); \
+	$(CONTAINER_TOOL) image save --platform "$$platform" -o "$$archive" "$(DOCLING_IMAGE)"; \
+	$(KIND) load image-archive "$$archive" --name "$(KIND_CLUSTER)"
+endif
 	$(KUBECTL) create namespace unstructured-controller-namespace --dry-run=client -o yaml | $(KUBECTL) apply -f -
 endif
 	$(CONTAINER_TOOL) build --provenance=false --load -t udc-aws-emulator:e2e test/aws-emulator
