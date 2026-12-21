@@ -40,6 +40,7 @@ jobs:
         run: |
           make lint
       - name: gosec (SAST)
+        id: gosec
         # Runs even when lint failed, so gosec findings are reported and uploaded.
         if: ${{ !cancelled() }}
         run: |
@@ -47,15 +48,18 @@ jobs:
             --output.text.path=stdout --output.sarif.path=gosec.sarif
       - name: gosec summary
         if: ${{ !cancelled() && hashFiles('gosec.sarif') != '' }}
+        env:
+          RESULT: ${{ steps.gosec.outcome }}
         run: |
           findings=$(jq '[.runs[].results[]] | length' gosec.sarif)
           config="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/.golangci.yml"
           version=$(bin/golangci-lint version --short)
           {
             echo "### gosec (SAST)"
-            echo "| Scanner | Commit | Findings | Configuration |"
-            echo "|---|---|---|---|"
-            echo "| gosec via golangci-lint ${version} | ${GITHUB_SHA::8} | ${findings} | [.golangci.yml](${config}) |"
+            echo "| Scanner | Commit | Result | Findings | Configuration |"
+            echo "|---|---|---|---|---|"
+            row="gosec via golangci-lint ${version} | ${GITHUB_SHA::8} | ${RESULT} | ${findings}"
+            echo "| ${row} | [.golangci.yml](${config}) |"
             if [ "${findings}" -gt 0 ]; then
               echo
               echo "| File | Line | Finding |"
