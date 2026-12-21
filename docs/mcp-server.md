@@ -443,6 +443,8 @@ The highlight is a translucent yellow wash over each cited region inside a dotte
 | `summary`     | text           | Chunk ID, source `file_id`, and the page numbers covered. Notes any pages dropped by the 10-page cap or missing from the destination. |
 | images        | `image/png`    | With `mode: "highlight"`, one full page per cited page with its regions marked, in page order. With `mode: "crop"`, one crop per cited region. |
 
+A response that carries images also sets `"unstructured.dataverse.redhat.com/type": "citation"` in the result's `_meta`, so a client can render these images without rendering every image an MCP server returns. The summary-only and error responses below do not set it.
+
 Not every chunk has an image, and these cases return the summary text alone rather than an error:
 
 - The source format renders no pages (spreadsheets, web pages), or the chunk predates page image storage.
