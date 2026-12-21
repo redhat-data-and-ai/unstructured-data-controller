@@ -6,8 +6,8 @@ metadata:
   name: aws-emulator
 spec:
   ports:
-    - name: "9297"
-      port: 9297
-      targetPort: 9297
+    - name: "4566"
+      port: 4566
+      targetPort: 4566
   selector:
     app: aws-emulator

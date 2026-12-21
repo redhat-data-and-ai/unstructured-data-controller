@@ -59,7 +59,7 @@ const (
 	deploymentName = "unstructured-controller-manager"
 
 	// Only the host test runner needs a separate port from local development.
-	hostEmulatorEndpoint = "https://127.0.0.1:19297"
+	hostEmulatorEndpoint = "https://127.0.0.1:4566"
 	podEmulatorEndpoint  = "https://localhost:4566"
 
 	// relay.yaml is a patch, so only apply and delete these two resources.
@@ -239,7 +239,7 @@ func checkEmulatorAccount(account *string) (bool, error) {
 // Trust only the current test pod's CA and copy its temporary credentials
 // into the test Secrets without passing key values as command arguments.
 func configureEmulator(ctx context.Context, config *envconf.Config) (err error) {
-	const home = "/home/emulator/.aws/emulator/9297/"
+	const home = "/home/emulator/.aws/emulator/4566/"
 	ca, err := kubectl(ctx, nil, "exec", "deployment/aws-emulator", "--", "cat", home+"ca.pem")
 	if err != nil {
 		return fmt.Errorf("read ca.pem from deployment/aws-emulator: %w", err)
@@ -379,7 +379,7 @@ func testSetup(ctx context.Context, logger logr.Logger, startForward func(string
 	if _, err := kubectl(ctx, nil, "rollout", "status", "deployment/aws-emulator", "--timeout=120s"); err != nil {
 		return fmt.Errorf("wait for deployment/aws-emulator rollout: %w", err)
 	}
-	startForward("aws-emulator", "19297:9297")
+	startForward("aws-emulator", "4566:4566")
 	if err := configureEmulator(ctx, config); err != nil {
 		return fmt.Errorf("configure AWS Emulator: %w", err)
 	}

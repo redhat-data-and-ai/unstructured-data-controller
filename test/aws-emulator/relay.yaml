@@ -21,8 +21,8 @@ spec:
           command: ["/bin/sh", "-ec"]
           args:
             - |
-              socat 'TCP6-LISTEN:4566,bind=[::1],reuseaddr,fork' TCP4:aws-emulator:9297 &
-              exec socat TCP4-LISTEN:4566,bind=127.0.0.1,reuseaddr,fork TCP4:aws-emulator:9297
+              socat 'TCP6-LISTEN:4566,bind=[::1],reuseaddr,fork' TCP4:aws-emulator:4566 &
+              exec socat TCP4-LISTEN:4566,bind=127.0.0.1,reuseaddr,fork TCP4:aws-emulator:4566
           securityContext:
             runAsNonRoot: true
             runAsUser: 65532

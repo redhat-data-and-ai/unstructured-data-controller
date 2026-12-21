@@ -23,10 +23,10 @@ spec:
             memory: "1Gi"
             cpu: "500m"
         ports:
-        - containerPort: 9297
+        - containerPort: 4566
           protocol: TCP
         readinessProbe:
           exec:
-            command: ["curl", "-fsS", "--cacert", "/home/emulator/.aws/emulator/9297/ca.pem", "https://127.0.0.1:9297/__admin/health"]
+            command: ["curl", "-fsS", "--cacert", "/home/emulator/.aws/emulator/4566/ca.pem", "https://127.0.0.1:4566/__admin/health"]
           periodSeconds: 3
       restartPolicy: Always
