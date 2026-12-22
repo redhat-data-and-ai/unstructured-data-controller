@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -92,15 +91,6 @@ type DriveSearchResult struct {
 	storedPath string
 }
 
-// DriveSearchOptions configures the search_google_drive tool.
-type DriveSearchOptions struct {
-	// Identifier re-validates the bearer token on the call being handled, so a
-	// request can be matched to the session by identity rather than by token
-	// string. Required: the Snowflake query runs as whoever the session says
-	// the caller is, so a request from someone else must not be served on it.
-	Identifier auth.TokenIdentifier
-}
-
 // rejectedCredentialError answers a Drive failure caused by Google refusing the
 // pipeline's credential itself. Searching again cannot fix that, unlike the
 // generic failures, so the caller is pointed at an administrator instead.
@@ -167,16 +157,6 @@ func (c *folderTreeCache) get(
 	return folderIDs, nil
 }
 
-// requestHeader returns the HTTP headers of the call being handled, or nil
-// when the transport did not supply them. Nil is treated as a failure by the
-// session check rather than waved through.
-func requestHeader(req *mcp.CallToolRequest) http.Header {
-	if req == nil || req.Extra == nil {
-		return nil
-	}
-	return req.Extra.Header
-}
-
 // driveSearcher is the slice of the Google client this tool needs.
 type driveSearcher interface {
 	SearchFiles(ctx context.Context, query string, pageSize int, pageToken string, maxRetries int) (*google.SearchResult, error)
@@ -188,7 +168,7 @@ type driveSearcher interface {
 // corpus, so results are filtered against the caller and the caller never
 // authenticates to Google. That filter is the only access control here, which is
 // why the server refuses to register the tool without token introspection.
-func RegisterSearchGoogleDrive(s *mcp.Server, k8sClient *k8sclient.Client, opts DriveSearchOptions) {
+func RegisterSearchGoogleDrive(s *mcp.Server, k8sClient *k8sclient.Client) {
 	folderTrees := newFolderTreeCache()
 	destinations := newDestinationClients(k8sClient)
 
@@ -200,7 +180,7 @@ To answer a question from the content of the documents, prefer get_chunks_for_em
 Matching is literal, so a word spelled differently in the document will not be found. If a search returns nothing, try a synonym or a different spelling before concluding the corpus lacks it.
 Only pipelines whose source is Google Drive support this tool. Results are limited to files the authenticated user is allowed to read, so an empty result can mean the user has no access rather than that nothing matched.
 On error: report the exact error to the user and STOP. Do NOT retry with other pipelines.`,
-	}, func(ctx context.Context, req *mcp.CallToolRequest, args searchGoogleDriveArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args searchGoogleDriveArgs) (*mcp.CallToolResult, any, error) {
 		username := ""
 		if tokenInfo, ok := auth.TokenInfoFromContext(ctx); ok {
 			username = tokenInfo.Username
@@ -210,14 +190,9 @@ On error: report the exact error to the user and STOP. Do NOT retry with other p
 
 		log.Info("tool invoked", "pipeline_name", args.PipelineName)
 
-		// ctx belongs to the session rather than this call, so username above is
-		// whoever opened it. The check confirms this request came from the same
-		// person and hands back the request's own token, which is what the
-		// access query must run as: after a refresh the session's is stale.
-		oauthToken, err := auth.CheckRequestMatchesSession(ctx, requestHeader(req), opts.Identifier)
-		if err != nil {
-			return toolError(log, "request does not match the session it arrived on", err,
-				"Error: this request could not be matched to your session. Reconnect and try again."), nil, nil
+		oauthToken, ok := auth.AccessTokenFromContext(ctx)
+		if !ok {
+			return toolError(log, "oauth token not found in context", nil, errOAuthTokenNotFound), nil, nil
 		}
 
 		if args.PipelineName == "" || args.Query == "" {

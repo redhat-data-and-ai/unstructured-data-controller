@@ -29,6 +29,9 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -416,243 +419,55 @@ func assertJSONErrorResponse(t *testing.T, rr *httptest.ResponseRecorder) {
 	}
 }
 
-// A tool handler's context belongs to the MCP session, fixed when the session
-// was opened, so it names whoever ran initialize rather than whoever sent the
-// current call. These cover the guard that catches that mismatch.
-func TestCheckRequestMatchesSession(t *testing.T) {
-	sessionCtx := func(token string) context.Context {
-		return WithAccessToken(context.Background(), token)
+// VerifyBearerToken hands the go-sdk what Authenticate decided, so the two can
+// never disagree about the same token.
+func TestVerifyBearerToken(t *testing.T) {
+	authenticated := func(info *IntrospectionResponse, token string) context.Context {
+		return WithAccessToken(WithTokenInfo(context.Background(), info), token)
 	}
-	headerWith := func(value string) http.Header {
-		header := http.Header{}
-		if value != "" {
-			header.Set("Authorization", value)
-		}
-		return header
-	}
+	pastExp := time.Now().Add(-time.Minute).Unix()
 
 	tests := []struct {
-		name    string
-		ctx     context.Context
-		header  http.Header
-		wantErr bool
+		name       string
+		ctx        context.Context
+		wantErr    error
+		wantUserID string
 	}{
 		{
-			name:   "same token passes",
-			ctx:    sessionCtx("alice-token"),
-			header: headerWith("Bearer alice-token"),
+			// A provider clock behind ours can call a token active after its exp.
+			name:       "an authenticated token binds its subject and passes the go-sdk expiry check",
+			ctx:        authenticated(&IntrospectionResponse{Active: true, Sub: "user-123", Exp: pastExp}, "the-token"),
+			wantUserID: "user-123",
 		},
 		{
-			name:   "bearer keyword is case insensitive",
-			ctx:    sessionCtx("alice-token"),
-			header: headerWith("bearer alice-token"),
+			// An empty UserID makes the go-sdk skip the binding, so these keep working.
+			name: "a token with no subject is accepted with no binding",
+			ctx:  authenticated(&IntrospectionResponse{Active: true}, "the-token"),
 		},
 		{
-			// The whole point: a second caller on someone else's session.
-			name:    "a different token is refused",
-			ctx:     sessionCtx("alice-token"),
-			header:  headerWith("Bearer mallory-token"),
-			wantErr: true,
-		},
-		{
-			name:    "a token that is a prefix of the session's is refused",
-			ctx:     sessionCtx("alice-token-long"),
-			header:  headerWith("Bearer alice-token"),
-			wantErr: true,
-		},
-		{
-			name:    "no header is refused rather than waved through",
-			ctx:     sessionCtx("alice-token"),
-			header:  headerWith(""),
-			wantErr: true,
-		},
-		{
-			name:    "nil header is refused, since the caller cannot vouch for the request",
-			ctx:     sessionCtx("alice-token"),
-			header:  nil,
-			wantErr: true,
-		},
-		{
-			name:    "a malformed header is refused",
-			ctx:     sessionCtx("alice-token"),
-			header:  headerWith("alice-token"),
-			wantErr: true,
-		},
-		{
-			name:    "no session token is refused",
+			name:    "a request Authenticate did not accept is refused",
 			ctx:     context.Background(),
-			header:  headerWith("Bearer alice-token"),
-			wantErr: true,
+			wantErr: mcpauth.ErrInvalidToken,
 		},
 		{
-			name:    "an empty session token is refused",
-			ctx:     sessionCtx(""),
-			header:  headerWith("Bearer alice-token"),
-			wantErr: true,
+			name:    "a token other than the one Authenticate accepted is refused",
+			ctx:     authenticated(&IntrospectionResponse{Active: true, Sub: "user-123"}, "another-token"),
+			wantErr: mcpauth.ErrInvalidToken,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// nil identifier: these cases either match the session token
-			// exactly or must be refused outright, so none needs one.
-			_, err := CheckRequestMatchesSession(tt.ctx, tt.header, nil)
-
-			if tt.wantErr {
-				if !errors.Is(err, ErrSessionUserMismatch) {
-					t.Errorf("error = %v, want one wrapping ErrSessionUserMismatch", err)
-				}
+			info, err := VerifyBearerToken(tt.ctx, "the-token", nil)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
 				return
 			}
-			if err != nil {
-				t.Errorf("unexpected error: %v", err)
-			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantUserID, info.UserID)
+			assert.Equal(t, "the-token", info.Extra[AccessTokenKey], "tools act with the request's own token")
+			assert.True(t, info.Expiration.After(time.Now()), "Authenticate already judged expiry")
 		})
-	}
-}
-
-// fakeIdentifier answers for known tokens and refuses anything else.
-type fakeIdentifier struct {
-	subjects map[string]*IntrospectionResponse
-	err      error
-	calls    int
-}
-
-func (f *fakeIdentifier) Identify(_ context.Context, token string) (*IntrospectionResponse, error) {
-	f.calls++
-	if f.err != nil {
-		return nil, f.err
-	}
-	resp, ok := f.subjects[token]
-	if !ok {
-		return &IntrospectionResponse{Active: false}, nil
-	}
-	return resp, nil
-}
-
-// A client that refreshes its access token mid-session is still the same
-// person, so the tool has to keep working. Comparing token strings alone would
-// lock them out until they reconnected.
-func TestCheckRequestMatchesSessionAcceptsARefreshedToken(t *testing.T) {
-	sessionInfo := &IntrospectionResponse{Active: true, Sub: "user-123", Username: "alice"}
-	ctx := WithTokenInfo(WithAccessToken(context.Background(), "old-token"), sessionInfo)
-
-	header := http.Header{}
-	header.Set("Authorization", "Bearer refreshed-token")
-
-	identifier := &fakeIdentifier{subjects: map[string]*IntrospectionResponse{
-		"refreshed-token": {Active: true, Sub: "user-123", Username: "alice"},
-	}}
-
-	token, err := CheckRequestMatchesSession(ctx, header, identifier)
-	if err != nil {
-		t.Errorf("a refreshed token for the same subject was refused: %v", err)
-	}
-	// The caller acts with what comes back. Handing over the session's token
-	// here would mean acting with the stale one the refresh just replaced.
-	if token != "refreshed-token" {
-		t.Errorf("returned %q, want the request's own token", token)
-	}
-	if identifier.calls != 1 {
-		t.Errorf("validated %d times, want 1", identifier.calls)
-	}
-}
-
-// A rejected request must not hand back a token, since a caller that ignores
-// the error would then act with one that was never approved.
-func TestCheckRequestMatchesSessionReturnsNoTokenOnRejection(t *testing.T) {
-	sessionInfo := &IntrospectionResponse{Active: true, Sub: "user-123"}
-	ctx := WithTokenInfo(WithAccessToken(context.Background(), "session-token"), sessionInfo)
-
-	header := http.Header{}
-	header.Set("Authorization", "Bearer someone-elses-token")
-
-	identifier := &fakeIdentifier{subjects: map[string]*IntrospectionResponse{
-		"someone-elses-token": {Active: true, Sub: "user-999"},
-	}}
-
-	token, err := CheckRequestMatchesSession(ctx, header, identifier)
-
-	if err == nil {
-		t.Fatal("a token for a different subject was accepted")
-	}
-	if token != "" {
-		t.Errorf("returned token %q alongside an error, want empty", token)
-	}
-}
-
-func TestCheckRequestMatchesSessionRejectsADifferentSubject(t *testing.T) {
-	tests := []struct {
-		name        string
-		sessionInfo *IntrospectionResponse
-		identifier  *fakeIdentifier
-	}{
-		{
-			name:        "another live user's token",
-			sessionInfo: &IntrospectionResponse{Active: true, Sub: "user-123"},
-			identifier: &fakeIdentifier{subjects: map[string]*IntrospectionResponse{
-				"other-token": {Active: true, Sub: "user-999"},
-			}},
-		},
-		{
-			name:        "a token that is no longer active",
-			sessionInfo: &IntrospectionResponse{Active: true, Sub: "user-123"},
-			identifier: &fakeIdentifier{subjects: map[string]*IntrospectionResponse{
-				"other-token": {Active: false, Sub: "user-123"},
-			}},
-		},
-		{
-			name:        "a token nobody recognises",
-			sessionInfo: &IntrospectionResponse{Active: true, Sub: "user-123"},
-			identifier:  &fakeIdentifier{subjects: map[string]*IntrospectionResponse{}},
-		},
-		{
-			name:        "validation itself failing",
-			sessionInfo: &IntrospectionResponse{Active: true, Sub: "user-123"},
-			identifier:  &fakeIdentifier{err: errors.New("introspection endpoint down")},
-		},
-		{
-			// With no subject there is nothing to compare, so a changed token
-			// cannot be shown to belong to the same person.
-			name:        "a session whose token carried no subject",
-			sessionInfo: &IntrospectionResponse{Active: true},
-			identifier: &fakeIdentifier{subjects: map[string]*IntrospectionResponse{
-				"other-token": {Active: true, Sub: "user-123"},
-			}},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := WithTokenInfo(WithAccessToken(context.Background(), "session-token"), tt.sessionInfo)
-			header := http.Header{}
-			header.Set("Authorization", "Bearer other-token")
-
-			_, err := CheckRequestMatchesSession(ctx, header, tt.identifier)
-
-			if !errors.Is(err, ErrSessionUserMismatch) {
-				t.Errorf("error = %v, want one wrapping ErrSessionUserMismatch", err)
-			}
-		})
-	}
-}
-
-// The common case, an unchanged token, must not pay for an introspection call.
-func TestCheckRequestMatchesSessionSkipsValidationForTheSameToken(t *testing.T) {
-	ctx := WithTokenInfo(
-		WithAccessToken(context.Background(), "same-token"),
-		&IntrospectionResponse{Active: true, Sub: "user-123"},
-	)
-	header := http.Header{}
-	header.Set("Authorization", "Bearer same-token")
-
-	identifier := &fakeIdentifier{}
-
-	if _, err := CheckRequestMatchesSession(ctx, header, identifier); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if identifier.calls != 0 {
-		t.Errorf("validated %d times for an unchanged token, want 0", identifier.calls)
 	}
 }
 

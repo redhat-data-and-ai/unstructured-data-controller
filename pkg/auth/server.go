@@ -315,7 +315,8 @@ func (s *OAuthServer) handleAuthorizationCodeGrant(w http.ResponseWriter, r *htt
 		return
 	}
 
-	s.logger.Info("token exchange successful", "client_id", safePrefix(authCode.ClientID))
+	s.logger.Info("token exchange successful", "client_id", safePrefix(authCode.ClientID),
+		"has_refresh_token", authCode.ExternalToken.RefreshToken != "", "expires_in", authCode.ExternalToken.ExpiresIn)
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(authCode.ExternalToken); err != nil {
 		s.logger.Error("failed to write response", "error", err)
@@ -323,13 +324,15 @@ func (s *OAuthServer) handleAuthorizationCodeGrant(w http.ResponseWriter, r *htt
 }
 
 func (s *OAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request) {
+	clientID := clientIDFromRequest(r)
 	refreshToken := r.FormValue("refresh_token")
 	if refreshToken == "" {
+		s.logger.Warn("token refresh failed: no refresh_token", "client_id", safePrefix(clientID))
 		writeJSONError(w, http.StatusBadRequest, "invalid_request", "refresh_token is required")
 		return
 	}
 
-	if !s.authenticateClient(w, r, clientIDFromRequest(r)) {
+	if !s.authenticateClient(w, r, clientID) {
 		return
 	}
 
@@ -340,6 +343,8 @@ func (s *OAuthServer) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	s.logger.Info("token refresh successful", "client_id", safePrefix(clientID),
+		"refresh_token_rotated", token.RefreshToken != "", "expires_in", token.ExpiresIn)
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(token); err != nil {
 		s.logger.Error("failed to write response", "error", err)
