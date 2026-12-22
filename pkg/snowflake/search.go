@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -77,6 +78,11 @@ type VectorSearch struct {
 type KeywordTerm struct {
 	Term  string
 	Regex string
+	// WholeWord requires Term to stand alone: bounded by the start or end of a
+	// line, or by a character that is not a letter, digit or underscore.
+	WholeWord bool
+	// CaseSensitive matches Term and Regex with case as given.
+	CaseSensitive bool
 }
 
 // KeywordSearch is one page of a literal and pattern search. A chunk matches
@@ -246,6 +252,14 @@ func buildVectorSearchQuery(search VectorSearch) (string, []any, error) {
 	return query, args, nil
 }
 
+// wholeWordPattern matches term as a literal bounded by non-word characters or
+// line ends. Boundaries are spelled out because Snowflake's regex dialect has
+// no documented \b; a boundary character is consumed, so two occurrences one
+// character apart count once, which affects only ranking.
+func wholeWordPattern(term string) string {
+	return `(^|[^[:alnum:]_])` + regexp.QuoteMeta(term) + `([^[:alnum:]_]|$)`
+}
+
 // buildKeywordSearchQuery computes, per term, a hit count HIT_n: substring
 // occurrences plus regex occurrences. A term matches when its count is
 // nonzero, so each part is evaluated once per row.
@@ -265,18 +279,30 @@ func buildKeywordSearchQuery(search KeywordSearch) (string, []any, error) {
 		if term.Term == "" && term.Regex == "" {
 			return "", nil, fmt.Errorf("term %d has neither a keyword nor a regex", i)
 		}
+		caseFlag := "i"
+		if term.CaseSensitive {
+			caseFlag = "c"
+		}
 		var counts []string
-		if term.Term != "" {
+		switch {
+		case term.Term != "" && term.WholeWord:
+			counts = append(counts, "REGEXP_COUNT(CHUNK_TEXT, ?, 1, '"+caseFlag+"m')")
+			args = append(args, wholeWordPattern(term.Term))
+		case term.Term != "" && term.CaseSensitive:
+			counts = append(counts, "(LENGTH(CHUNK_TEXT) - LENGTH(REPLACE(CHUNK_TEXT, ?, ''))) / LENGTH(?)")
+			args = append(args, term.Term, term.Term)
+		case term.Term != "":
 			// Occurrences of a substring, from how much shorter the text gets
 			// without it; nonzero exactly when the text contains it.
 			counts = append(counts, "(LENGTH(LOWER(CHUNK_TEXT)) - "+
 				"LENGTH(REPLACE(LOWER(CHUNK_TEXT), LOWER(?), ''))) / LENGTH(LOWER(?))")
 			args = append(args, term.Term, term.Term)
+		default:
 		}
 		if term.Regex != "" {
 			// REGEXP_LIKE is anchored to the whole chunk; a count asks whether
 			// the pattern occurs anywhere in it.
-			counts = append(counts, "REGEXP_COUNT(CHUNK_TEXT, ?, 1, 'ims')")
+			counts = append(counts, "REGEXP_COUNT(CHUNK_TEXT, ?, 1, '"+caseFlag+"ms')")
 			args = append(args, term.Regex)
 		}
 		hit := fmt.Sprintf("HIT_%d", i)

@@ -342,7 +342,7 @@ Each chunk carries a `score` field holding its cosine similarity. When [rerankin
 | `pipeline_name`    | string  | Yes      | Name of the UnstructuredDataPipeline. If not known, call `list_unstructured_data_pipelines_for_user` first and pick the matching pipeline.   |
 | `query`            | string  | Yes      | The search query to find relevant chunks (vector similarity; natural-language queries work best).                                           |
 | `file_path_filter` | string  | No       | Glob pattern scoping the search to matching files.                                                                                          |
-| `limit`            | integer | No       | Number of chunks to return. Defaults to 10, capped at 100. A larger value returns 100 chunks and a note saying so, rather than an error.      |
+| `limit`            | integer | No       | Number of chunks to return. Defaults to 10, capped at 1000. A larger value returns 1000 chunks and a note saying so, rather than an error.      |
 
 **Response:** a JSON array of chunk objects, best first.
 
@@ -376,7 +376,7 @@ Each entry in `regions` is `{"pageNo": <int>, "bbox": [left, top, right, bottom]
 ]
 ```
 
-The text block wrapping the array carries two notes when they apply: a `NOTE:` that `limit` was clamped to 100, and a `TIP:` naming `get_processed_document` as the follow-up call.
+The text block wrapping the array carries two notes when they apply: a `NOTE:` that `limit` was clamped to 1000, and a `TIP:` naming `get_processed_document` as the follow-up call.
 
 **Typical agent flow:**
 
@@ -402,12 +402,12 @@ One tool for three kinds of chunk search, chosen with `search_type`:
 | `search_type`      | string  | No                   | `semantic` (default), `keyword` or `hybrid`. |
 | `query`            | string  | semantic, hybrid     | Natural-language text to embed. Refused for `keyword`. |
 | `min_score`        | number  | No                   | Semantic only: cosine similarity floor, from -1 to 1. Refused for `keyword` and `hybrid`. Scores depend on the query, so calibrate a threshold rather than reusing one across queries. |
-| `keywords`         | array   | keyword, hybrid      | Up to 20 distinct entries of `{"term": string, "regex": string}` (at most 40 sent, before duplicates are dropped); each needs a term, a regex or both. Refused for `semantic`. |
+| `keywords`         | array   | keyword, hybrid      | Up to 20 distinct entries of `{"term": string, "regex": string, "whole_word": bool, "case_sensitive": bool}` (at most 40 sent, before duplicates are dropped); each needs a term, a regex or both. Refused for `semantic`. |
 | `file_path_filter` | string  | No                   | Glob pattern scoping the search to matching files. |
-| `limit`            | integer | No                   | Chunks per call. Defaults to 10, capped at 100. |
+| `limit`            | integer | No                   | Chunks per call. Defaults to 10, capped at 1000. |
 | `offset`           | integer | No                   | Chunks to skip, for paging `semantic` and `keyword`. Refused for `hybrid`. |
 
-**Keyword matching.** A `term` matches as a case-insensitive substring, so `repo` also matches `report`. A `regex` is case-insensitive and matches if it occurs anywhere in the chunk; it uses Snowflake's regex syntax, POSIX extended plus `\d`, `\s`, `\w` and `\b`, and is at most 256 characters. Patterns using `(?...)` groups or flags, lazy quantifiers (`*?`, `+?`, `??`), backreferences, lookaround, `\p`, `\A`, `\z` or `\Q` are refused before the query runs. An entry with both matches a chunk that contains the term or matches the regex, and counts once towards the entries matched. A chunk matches if it matches any entry, and chunks matching more entries rank first, then chunks with more occurrences. For whole words, use a regex such as `(^|[^[:alnum:]])word([^[:alnum:]]|$)`.
+**Keyword matching.** By default a `term` matches as a case-insensitive substring, so `repo` also matches `report`. Set `whole_word` to match the term only as a separate word (bounded by anything other than letters, digits and underscores), and `case_sensitive` to match case exactly; together they find an acronym such as `ABA` without `abandon` or `Aba`. `whole_word` needs a `term` and does not suit Chinese, Japanese or Korean text, which has no spaces between words. `case_sensitive` also applies to the entry's `regex`. A `regex` is case-insensitive unless `case_sensitive` is set, and matches if it occurs anywhere in the chunk; it uses Snowflake's regex syntax, POSIX extended plus `\d`, `\s`, `\w` and `\b`, and is at most 256 characters. Patterns using `(?...)` groups or flags, lazy quantifiers (`*?`, `+?`, `??`), backreferences, lookaround, `\p`, `\A`, `\z` or `\Q` are refused before the query runs. An entry with both matches a chunk that contains the term or matches the regex, and counts once towards the entries matched. A chunk matches if it matches any entry, and chunks matching more entries rank first, then chunks with more occurrences. For whole words, use a regex such as `(^|[^[:alnum:]])word([^[:alnum:]]|$)`.
 
 ```json
 {
