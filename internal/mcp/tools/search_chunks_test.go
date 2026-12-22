@@ -17,10 +17,12 @@ limitations under the License.
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strings"
 	"sync"
@@ -1004,4 +1006,50 @@ func TestResolveErrorMessage(t *testing.T) {
 			assert.Equal(t, tt.want, resolveErrorMessage(tt.err, "dcos"))
 		})
 	}
+}
+
+func TestLogRoundTrip(t *testing.T) {
+	tests := []struct {
+		name        string
+		result      *mcp.CallToolResult
+		wantIsError bool
+	}{
+		{name: "a successful call", result: &mcp.CallToolResult{}, wantIsError: false},
+		{name: "a call that returned an error result", result: &mcp.CallToolResult{IsError: true}, wantIsError: true},
+		{name: "a call that never produced a result", result: nil, wantIsError: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var output bytes.Buffer
+			log := slog.New(slog.NewJSONHandler(&output, nil))
+
+			logRoundTrip(log, time.Now().Add(-150*time.Millisecond), tt.result)
+
+			var entry map[string]any
+			require.NoError(t, json.Unmarshal(output.Bytes(), &entry))
+			assert.Equal(t, "tool finished", entry["msg"])
+			assert.Equal(t, tt.wantIsError, entry["is_error"])
+			durationMS, ok := entry["duration_ms"].(float64)
+			require.True(t, ok, "duration_ms must be a number")
+			assert.GreaterOrEqual(t, durationMS, float64(150))
+		})
+	}
+}
+
+// The round trip is logged on early exits too, not only after a search.
+func TestSearchChunksToolLogsRoundTripOnEarlyExit(t *testing.T) {
+	var output bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	result, err := callSearchChunks(t, map[string]any{
+		"pipeline_name": "docs", "query": "install", "keywords": []map[string]string{{"term": "helm"}},
+	})
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+
+	assert.Contains(t, output.String(), `"msg":"tool finished"`)
+	assert.Contains(t, output.String(), `"duration_ms":`)
 }

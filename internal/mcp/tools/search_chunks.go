@@ -202,13 +202,15 @@ If pipeline_name is not known, call list_unstructured_data_pipelines_for_user fi
 On error: report the exact error to the user and STOP. Do NOT retry with other pipelines.
 On follow-up: if the user is not satisfied, ask them which pipeline to search. Do NOT automatically try other pipelines.`,
 		InputSchema: inputSchema,
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args searchChunksArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args searchChunksArgs) (result *mcp.CallToolResult, _ any, _ error) {
+		start := time.Now()
 		username := ""
 		if tokenInfo, ok := auth.TokenInfoFromContext(ctx); ok {
 			username = tokenInfo.Username
 		}
 		ctx = logger.NewContext(ctx, uuid.NewString(), "search_chunks", username)
 		log := logger.FromContext(ctx)
+		defer func() { logRoundTrip(log, start, result) }()
 
 		// Search terms can themselves be sensitive values, so only their shape
 		// is logged.
@@ -273,6 +275,13 @@ On follow-up: if the user is not satisfied, ask them which pipeline to search. D
 		}, nil, nil
 	})
 	return nil
+}
+
+// logRoundTrip logs how long a call took from arrival to response. It runs on
+// every exit path, so slow calls show up whether they succeeded or failed.
+func logRoundTrip(log *slog.Logger, start time.Time, result *mcp.CallToolResult) {
+	log.Info("tool finished", "duration_ms", time.Since(start).Milliseconds(),
+		"is_error", result == nil || result.IsError)
 }
 
 // invalidArgumentsResult returns a validation error to the caller without

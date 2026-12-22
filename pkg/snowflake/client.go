@@ -27,6 +27,8 @@ import (
 	"time"
 
 	"github.com/snowflakedb/gosnowflake"
+
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/logger"
 )
 
 const maxQueryRetries = 3
@@ -190,11 +192,23 @@ func executeQuery[T any](
 	}
 	defer func() { _ = db.Close() }()
 
+	queryStart := time.Now()
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
+		logQueryDuration(ctx, queryStart, err)
 		return zero, fmt.Errorf("query failed: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 
-	return scan(rows)
+	result, err := scan(rows)
+	logQueryDuration(ctx, queryStart, err)
+	return result, err
+}
+
+// logQueryDuration logs how long Snowflake took to run a query and return its
+// rows, connection setup excluded. The query text is left out: it can carry a
+// large vector literal.
+func logQueryDuration(ctx context.Context, start time.Time, err error) {
+	logger.FromContext(ctx).Info("snowflake query finished",
+		"duration_ms", time.Since(start).Milliseconds(), "failed", err != nil)
 }
