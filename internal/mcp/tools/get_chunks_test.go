@@ -216,7 +216,7 @@ func TestResolveLimit(t *testing.T) {
 		{"negative falls back to the default", -5, defaultChunkLimit},
 		{"in-range value is kept", 25, 25},
 		{"boundary value is kept", maxChunkLimit, maxChunkLimit},
-		{"over-limit is clamped", 500, maxChunkLimit},
+		{"over-limit is clamped", maxChunkLimit + 500, maxChunkLimit},
 	}
 
 	for _, tt := range tests {
@@ -237,8 +237,8 @@ func TestResolveFetchLimit(t *testing.T) {
 		{"no reranking fetches exactly the limit", 10, DefaultRerankerPool, false, 10},
 		{"no reranking ignores the pool entirely", 3, MaxRerankerPool, false, 3},
 		{"small limit still gets the full pool", 1, DefaultRerankerPool, true, DefaultRerankerPool},
-		{"default limit gets the full pool", defaultChunkLimit, DefaultRerankerPool, true, DefaultRerankerPool},
-		{"a deeper configured pool is honoured", defaultChunkLimit, MaxRerankerPool, true, MaxRerankerPool},
+		{"a limit below the pool gets the full pool", 10, DefaultRerankerPool, true, DefaultRerankerPool},
+		{"a deeper configured pool is honoured", 10, MaxRerankerPool, true, MaxRerankerPool},
 		{"limit larger than the pool wins, since we cannot return what we did not fetch",
 			maxChunkLimit, DefaultRerankerPool, true, maxChunkLimit},
 	}

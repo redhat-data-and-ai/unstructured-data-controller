@@ -76,15 +76,17 @@ type searchChunksArgs struct {
 	Keywords       []keywordArg `json:"keywords,omitempty" jsonschema:"What to look for, up to 20 distinct entries. A chunk matches if it matches any entry; chunks matching more entries rank higher. Required for keyword and hybrid; not accepted for semantic."`
 	MinScore       *float64     `json:"min_score,omitempty" jsonschema:"Semantic search only: return only chunks whose cosine similarity score is at least this value, from -1 to 1. Combine with offset to page through every chunk above the threshold. Scores depend on the query, so a threshold that suits one query may be too strict or too loose for another."`
 	FilePathFilter string       `json:"file_path_filter,omitempty" jsonschema:"Optional glob pattern to scope the search to files matching this path. Use * to match any path segment. Examples: '*/README.md', 'repo-name/docs/*'."`
-	Limit          int          `json:"limit,omitempty" jsonschema:"Number of chunks to return per call. Defaults to 10 and is capped at 100."`
+	Limit          int          `json:"limit,omitempty" jsonschema:"Number of chunks to return per call. Defaults to 10 and is capped at 1000."`
 	Offset         int          `json:"offset,omitempty" jsonschema:"Number of chunks to skip, to page through semantic or keyword results. Pass next_offset from the previous response. Not accepted for hybrid."`
 }
 
 // keywordArg is one entry of keywords. It matches a chunk containing term or
 // in which regex occurs; either may be omitted, but not both.
 type keywordArg struct {
-	Term  string `json:"term,omitempty" jsonschema:"Exact text to find, matched as a case-insensitive substring: 'repo' also matches 'report'. Up to 100 characters."`
-	Regex string `json:"regex,omitempty" jsonschema:"Regular expression, case-insensitive, that occurs somewhere in the chunk. With term, the entry matches a chunk that contains the term or matches the regex. Snowflake regex syntax: POSIX extended plus \\d \\s \\w \\b. No (?...) groups or flags, lazy quantifiers, backreferences, lookaround, \\p, \\A, \\z or \\Q. For a whole word use (^|[^[:alnum:]])word([^[:alnum:]]|$). Up to 256 characters."`
+	Term          string `json:"term,omitempty" jsonschema:"Text to find. By default a case-insensitive substring: 'repo' also matches 'report'. Set whole_word and case_sensitive to match it exactly. Up to 100 characters."`
+	Regex         string `json:"regex,omitempty" jsonschema:"Regular expression, case-insensitive unless case_sensitive is set, that occurs somewhere in the chunk. With term, the entry matches a chunk that contains the term or matches the regex. Snowflake regex syntax: POSIX extended plus \\d \\s \\w \\b. No (?...) groups or flags, lazy quantifiers, backreferences, lookaround, \\p, \\A, \\z or \\Q. Up to 256 characters."`
+	WholeWord     bool   `json:"whole_word,omitempty" jsonschema:"Match term only as a whole word, not inside a longer one: 'ABA' then matches 'ABA routing' but not 'abandon'. Requires term. Words are separated by anything other than letters, digits and underscores, so this does not suit Chinese, Japanese or Korean text."`
+	CaseSensitive bool   `json:"case_sensitive,omitempty" jsonschema:"Match term and regex with case exactly as given: 'ABA' then does not match 'Aba'."`
 }
 
 // searchRequest is a validated searchChunksArgs.
@@ -192,7 +194,7 @@ func RegisterSearchChunks(s *mcp.Server, k8sClient *k8sclient.Client, embeddingC
 		Name: "search_chunks",
 		Description: `Search a pipeline's documents and return matching text chunks. Choose search_type:
 - semantic (default): finds chunks by meaning, from a natural-language query. Best for questions and topics. Set min_score to return only chunks at or above a similarity threshold, and page with offset to collect all of them.
-- keyword: finds chunks containing exact terms or matching patterns. Best for identifiers, codes, names, addresses and non-English terms, which semantic search misses. Covers every match: use total_matches, has_more and next_offset to page through all of them. Each keywords entry is a term, a regex, or both, as in [{"term": "password", "regex": "password\\s*[:=]"}, {"term": "ERR_4031"}, {"regex": "[A-Z]{2}\\d{2}[A-Z0-9]{11,30}"}]. Terms are case-insensitive substrings, so very short terms also match inside longer words.
+- keyword: finds chunks containing exact terms or matching patterns. Best for identifiers, codes, names, addresses and non-English terms, which semantic search misses. Covers every match: use total_matches, has_more and next_offset to page through all of them. Each keywords entry is a term, a regex, or both, as in [{"term": "password", "regex": "password\\s*[:=]"}, {"term": "ERR_4031"}, {"regex": "[A-Z]{2}\\d{2}[A-Z0-9]{11,30}"}]. Terms are case-insensitive substrings by default, so short terms also match inside longer words; for acronyms and codes such as "ABA", set "whole_word": true and "case_sensitive": true to match only the exact word.
 - hybrid: runs semantic and keyword searches in parallel and merges them without duplicates, chunks found by both first. Needs both query and keywords. Returns the top results only and cannot be paged; use keyword search to see every keyword match.
 Each chunk carries file_id and chunk_id, and keyword_matches counts the keywords entries it matched. In hybrid results, matched_by names the searches that found it. A term in a document's headings matches every chunk of that document, so group by file_id when you need documents rather than chunks.
 Use the returned order; do not re-sort by score. "score" is cosine similarity and is absent on chunks only keyword search found.
@@ -363,7 +365,7 @@ func parseSearchRequest(args searchChunksArgs) (searchRequest, error) {
 }
 
 // normalizeKeywords validates the entries, trims terms and drops repeats,
-// comparing terms case-insensitively and regexes exactly.
+// comparing terms case-insensitively unless the entry is case-sensitive.
 func normalizeKeywords(raw []keywordArg) ([]snowflake.KeywordTerm, error) {
 	if len(raw) > maxRawKeywords {
 		return nil, fmt.Errorf("at most %d keywords entries may be sent, got %d", maxRawKeywords, len(raw))
@@ -378,7 +380,16 @@ func normalizeKeywords(raw []keywordArg) ([]snowflake.KeywordTerm, error) {
 		if utf8.RuneCountInString(term) > maxKeywordLength {
 			return nil, fmt.Errorf("keywords entry %d: term must be at most %d characters", i, maxKeywordLength)
 		}
-		folded := snowflake.KeywordTerm{Term: strings.ToLower(term), Regex: entry.Regex}
+		if entry.WholeWord && term == "" {
+			return nil, fmt.Errorf("keywords entry %d: whole_word applies to a term, and this entry has none", i)
+		}
+		keyword := snowflake.KeywordTerm{
+			Term: term, Regex: entry.Regex, WholeWord: entry.WholeWord, CaseSensitive: entry.CaseSensitive,
+		}
+		folded := keyword
+		if !keyword.CaseSensitive {
+			folded.Term = strings.ToLower(term)
+		}
 		if seen[folded] {
 			continue
 		}
@@ -387,7 +398,7 @@ func normalizeKeywords(raw []keywordArg) ([]snowflake.KeywordTerm, error) {
 		if err := validateRegex(entry.Regex); err != nil {
 			return nil, fmt.Errorf("keywords entry %d: %w", i, err)
 		}
-		keywords = append(keywords, snowflake.KeywordTerm{Term: term, Regex: entry.Regex})
+		keywords = append(keywords, keyword)
 	}
 	if len(keywords) > maxKeywords {
 		return nil, fmt.Errorf("at most %d distinct keywords entries are allowed, got %d", maxKeywords, len(keywords))

@@ -70,19 +70,41 @@ func TestParseSearchRequest(t *testing.T) {
 			args: searchChunksArgs{PipelineName: "docs", Query: "  how do I install it  "},
 			want: searchRequest{
 				searchType: searchTypeSemantic, query: "how do I install it",
-				keywords: []snowflake.KeywordTerm{}, limit: 10,
+				keywords: []snowflake.KeywordTerm{}, limit: defaultChunkLimit,
 			},
+		},
+		{
+			name: "case-sensitive entries keep case and are not folded together",
+			args: searchChunksArgs{PipelineName: "docs", SearchType: "keyword", Keywords: []keywordArg{
+				{Term: "ABA", WholeWord: true, CaseSensitive: true},
+				{Term: "aba", WholeWord: true, CaseSensitive: true},
+				{Term: "ABA", WholeWord: true, CaseSensitive: true},
+				{Term: "Aba"},
+				{Term: "aBA"},
+			}},
+			want: searchRequest{searchType: searchTypeKeyword, keywords: []snowflake.KeywordTerm{
+				{Term: "ABA", WholeWord: true, CaseSensitive: true},
+				{Term: "aba", WholeWord: true, CaseSensitive: true},
+				{Term: "Aba"},
+			}, limit: defaultChunkLimit},
+		},
+		{
+			name: "whole_word needs a term",
+			args: searchChunksArgs{PipelineName: "docs", SearchType: "keyword", Keywords: []keywordArg{
+				{Regex: "ERR-[0-9]+", WholeWord: true},
+			}},
+			wantErr: "keywords entry 0: whole_word applies to a term, and this entry has none",
 		},
 		{
 			name: "keyword search trims terms and drops case-insensitive repeats",
 			args: searchChunksArgs{
 				PipelineName: "docs", SearchType: "keyword", Keywords: terms(" ERR_4031 ", "err_4031", "Timeout"),
-				FilePathFilter: "2024-03-*", Limit: 500, Offset: 100,
+				FilePathFilter: "2024-03-*", Limit: maxChunkLimit + 500, Offset: 100,
 			},
 			want: searchRequest{
 				searchType:  searchTypeKeyword,
 				keywords:    []snowflake.KeywordTerm{{Term: "ERR_4031"}, {Term: "Timeout"}},
-				filePattern: "2024-03-%", limit: maxChunkLimit, offset: 100, requestedLimit: 500,
+				filePattern: "2024-03-%", limit: maxChunkLimit, offset: 100, requestedLimit: maxChunkLimit + 500,
 			},
 		},
 		{
@@ -94,27 +116,27 @@ func TestParseSearchRequest(t *testing.T) {
 			want: searchRequest{searchType: searchTypeKeyword, keywords: []snowflake.KeywordTerm{
 				{Term: "password", Regex: `password\s*[:=]`}, {Regex: `[A-Z]{2}\d{2}`},
 				{Term: "PASSWORD", Regex: `other`},
-			}, limit: 10},
+			}, limit: defaultChunkLimit},
 		},
 		{
 			name: "hybrid search takes a query and keywords",
 			args: searchChunksArgs{PipelineName: "docs", SearchType: "hybrid", Query: "outage", Keywords: terms("INC-1")},
 			want: searchRequest{
 				searchType: searchTypeHybrid, query: "outage",
-				keywords: []snowflake.KeywordTerm{{Term: "INC-1"}}, limit: 10,
+				keywords: []snowflake.KeywordTerm{{Term: "INC-1"}}, limit: defaultChunkLimit,
 			},
 		},
 		{
 			name: "repeats do not count towards the cap",
 			args: searchChunksArgs{PipelineName: "docs", SearchType: "keyword", Keywords: repeatedKeywords},
-			want: searchRequest{searchType: searchTypeKeyword, keywords: wantCapped, limit: 10},
+			want: searchRequest{searchType: searchTypeKeyword, keywords: wantCapped, limit: defaultChunkLimit},
 		},
 		{
 			name: "semantic search takes a score threshold",
 			args: searchChunksArgs{PipelineName: "docs", Query: "install", MinScore: floatPointer(0.6)},
 			want: searchRequest{
 				searchType: searchTypeSemantic, query: "install", keywords: []snowflake.KeywordTerm{},
-				minScore: floatPointer(0.6), limit: 10,
+				minScore: floatPointer(0.6), limit: defaultChunkLimit,
 			},
 		},
 		{
@@ -122,7 +144,7 @@ func TestParseSearchRequest(t *testing.T) {
 			args: searchChunksArgs{PipelineName: "docs", Query: "install", MinScore: floatPointer(0)},
 			want: searchRequest{
 				searchType: searchTypeSemantic, query: "install", keywords: []snowflake.KeywordTerm{},
-				minScore: floatPointer(0), limit: 10,
+				minScore: floatPointer(0), limit: defaultChunkLimit,
 			},
 		},
 		{

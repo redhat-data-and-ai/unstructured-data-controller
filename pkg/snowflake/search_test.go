@@ -18,6 +18,7 @@ package snowflake
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -139,6 +140,38 @@ func TestBuildKeywordSearchQuery(t *testing.T) {
 			},
 			wantNotContains: []string{"REGEXP_COUNT"},
 			wantArgs:        []any{"alpha", "alpha", injection, injection},
+		},
+		{
+			name: "a whole word with case kept matches only the exact word",
+			search: KeywordSearch{
+				Table: chunksTable, Terms: []KeywordTerm{{Term: "ABA", WholeWord: true, CaseSensitive: true}}, Limit: 5,
+			},
+			wantContains:    []string{"REGEXP_COUNT(CHUNK_TEXT, ?, 1, 'cm') AS HIT_0"},
+			wantNotContains: []string{"LOWER("},
+			wantArgs:        []any{`(^|[^[:alnum:]_])ABA([^[:alnum:]_]|$)`},
+		},
+		{
+			name:         "a whole word ignoring case uses the case-insensitive flag",
+			search:       KeywordSearch{Table: chunksTable, Terms: []KeywordTerm{{Term: "aba", WholeWord: true}}, Limit: 5},
+			wantContains: []string{"REGEXP_COUNT(CHUNK_TEXT, ?, 1, 'im') AS HIT_0"},
+			wantArgs:     []any{`(^|[^[:alnum:]_])aba([^[:alnum:]_]|$)`},
+		},
+		{
+			name: "a case-sensitive substring compares the text as is",
+			search: KeywordSearch{
+				Table: chunksTable, Terms: []KeywordTerm{{Term: "ABA", CaseSensitive: true}}, Limit: 5,
+			},
+			wantContains:    []string{"(LENGTH(CHUNK_TEXT) - LENGTH(REPLACE(CHUNK_TEXT, ?, ''))) / LENGTH(?) AS HIT_0"},
+			wantNotContains: []string{"LOWER("},
+			wantArgs:        []any{"ABA", "ABA"},
+		},
+		{
+			name: "case_sensitive also keeps case in the entry's regex",
+			search: KeywordSearch{
+				Table: chunksTable, Terms: []KeywordTerm{{Regex: "ERR-[0-9]+", CaseSensitive: true}}, Limit: 5,
+			},
+			wantContains: []string{"REGEXP_COUNT(CHUNK_TEXT, ?, 1, 'cms') AS HIT_0"},
+			wantArgs:     []any{"ERR-[0-9]+"},
 		},
 		{
 			name: "a term with a regex matches on either, counting both",
@@ -292,6 +325,30 @@ func TestChunkByIDQuery(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, chunkByIDQuery(testTable, tt.source))
+		})
+	}
+}
+
+// A term is a literal, so characters a regex would read as operators must be
+// escaped before it is wrapped in word boundaries.
+func TestWholeWordPattern(t *testing.T) {
+	tests := []struct {
+		term string
+		want string
+	}{
+		{term: "ABA", want: `(^|[^[:alnum:]_])ABA([^[:alnum:]_]|$)`},
+		{term: "k8s.io", want: `(^|[^[:alnum:]_])k8s\.io([^[:alnum:]_]|$)`},
+		{term: "C++ (v2)", want: `(^|[^[:alnum:]_])C\+\+ \(v2\)([^[:alnum:]_]|$)`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.term, func(t *testing.T) {
+			pattern := wholeWordPattern(tt.term)
+			assert.Equal(t, tt.want, pattern)
+			// The pattern must find the literal term and not the term inside a longer word.
+			compiled := regexp.MustCompile(pattern)
+			assert.True(t, compiled.MatchString("see "+tt.term+" here"))
+			assert.False(t, compiled.MatchString("x"+tt.term+"y"))
 		})
 	}
 }

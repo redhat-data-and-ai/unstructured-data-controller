@@ -40,7 +40,7 @@ type getChunksArgs struct {
 	PipelineName   string `json:"pipeline_name" jsonschema:"Name of the UnstructuredDataPipeline. If not known, call list_unstructured_data_pipelines_for_user first and pick the matching pipeline based on its description."`
 	Query          string `json:"query" jsonschema:"The search query to find relevant chunks using vector cosine similarity."`
 	FilePathFilter string `json:"file_path_filter,omitempty" jsonschema:"Optional glob pattern to scope the search to files matching this path. Use * to match any path segment. Examples: '*/README.md', 'repo-name/docs/*', '*/aemv2/*'."`
-	Limit          int    `json:"limit,omitempty" jsonschema:"Number of chunks to return. Use a lower value (1-5) for specific factual questions. Use a higher value for broad questions like summaries or 'tell me everything about X'. Defaults to 10 if not specified, and is capped at 100: a larger value returns 100 chunks, not an error."`
+	Limit          int    `json:"limit,omitempty" jsonschema:"Number of chunks to return. Use a lower value (1-5) for specific factual questions. Use a higher value for broad questions like summaries or 'tell me everything about X'. Defaults to 10 if not specified, and is capped at 1000: a larger value returns 1000 chunks, not an error."`
 }
 
 const (
@@ -49,7 +49,7 @@ const (
 
 	// maxChunkLimit caps the user-supplied limit to prevent unbounded Snowflake
 	// queries and oversized reranker payloads.
-	maxChunkLimit = 100
+	maxChunkLimit = 1000
 
 	// DefaultRerankerPool is the candidate pool depth used when
 	// RERANKER_CANDIDATE_POOL is unset. Recall climbs steeply with pool depth
