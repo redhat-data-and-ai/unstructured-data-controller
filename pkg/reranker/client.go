@@ -92,7 +92,7 @@ type responseWire struct {
 type HTTPClientConfig struct {
 	Endpoint   string
 	AuthFormat string
-	APIKey     string
+	APIKey     string `json:"-"` // Kept out of JSON-encoded logs.
 	ModelName  string
 }
 

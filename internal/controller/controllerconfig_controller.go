@@ -53,7 +53,7 @@ type Model string
 
 type ModelCredentials struct {
 	Endpoint string
-	APIKey   string
+	APIKey   string `json:"-"` // Kept out of JSON-encoded logs.
 }
 
 var modelMap = map[Model]ModelCredentials{
