@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -34,6 +35,10 @@ import (
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/awsclienthandler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
+
+// cacheDirMode drops access for other users on the node. Group bits stay, as on
+// an fsGroup volume the group is the pod's own and the kubelet re-adds them.
+const cacheDirMode os.FileMode = 0o750
 
 type FileStore struct {
 	// all files will be stored relative to this root
@@ -51,7 +56,7 @@ type FileStore struct {
 // rootPath: /var/lib/unstructured/
 // s3Bucket: unstructured-data-bucket
 func New(_ context.Context, rootPath string, s3Bucket string) (*FileStore, error) {
-	if err := os.MkdirAll(rootPath, 0o755); err != nil {
+	if err := os.MkdirAll(rootPath, cacheDirMode); err != nil {
 		return nil, fmt.Errorf("failed to create cache directory %s: %w", rootPath, err)
 	}
 
@@ -68,9 +73,39 @@ func New(_ context.Context, rootPath string, s3Bucket string) (*FileStore, error
 	}, nil
 }
 
+// ErrPathOutsideRoot is returned for a path that is empty, absolute, or
+// climbs out of the store root with "..".
+var ErrPathOutsideRoot = errors.New("path is outside the filestore root")
+
+// openRoot opens the store root and returns path cleaned for use in it, or
+// fails with ErrPathOutsideRoot. Opened per call because a FileStore lives for
+// one reconcile and has no Close; os.Root also stops a symlink escaping the root.
+func (fs *FileStore) openRoot(path string) (*os.Root, string, error) {
+	if !filepath.IsLocal(path) {
+		return nil, "", fmt.Errorf("%w: %q", ErrPathOutsideRoot, path)
+	}
+	root, err := os.OpenRoot(fs.root)
+	if err != nil {
+		return nil, "", err
+	}
+	// os.Root resolves ".." against what is on disk; Clean keeps filepath.Join's lexical result.
+	return root, filepath.Clean(path), nil
+}
+
+// closeRoot closes root and adds any failure to *err.
+func closeRoot(root *os.Root, err *error) {
+	*err = errors.Join(*err, root.Close())
+}
+
 // Store locally and then to S3
-func (fs *FileStore) Store(ctx context.Context, path string, data []byte) error {
+func (fs *FileStore) Store(ctx context.Context, path string, data []byte) (err error) {
 	logger := log.FromContext(ctx)
+
+	root, relativePath, err := fs.openRoot(path)
+	if err != nil {
+		return err
+	}
+	defer closeRoot(root, &err)
 
 	localPath := filepath.Join(fs.root, path)
 	s3Path := path
@@ -80,17 +115,17 @@ func (fs *FileStore) Store(ctx context.Context, path string, data []byte) error 
 	defer fs.unlockFile(localPath, s3Path)
 
 	// first, we need to recursively create the directories before writing the file
-	directoryStructure := filepath.Dir(localPath)
+	directoryStructure := filepath.Dir(relativePath)
 	// if there are no directories to create, then we can skip this step and move on to writing the file
 	if directoryStructure != "" {
-		if err := os.MkdirAll(directoryStructure, 0755); err != nil {
+		if err := root.MkdirAll(directoryStructure, cacheDirMode); err != nil {
 			return err
 		}
 	}
 
 	// write to local filesystem
 	logger.Info("writing file to local filesystem", "path", localPath)
-	err := writeFileAtomic(localPath, data)
+	err = writeFileAtomic(root, relativePath, data)
 	if err != nil {
 		return err
 	}
@@ -105,7 +140,7 @@ func (fs *FileStore) Store(ctx context.Context, path string, data []byte) error 
 	if err != nil {
 		// if we are not able to store in s3, then also delete the local file
 		logger.Error(err, "failed to store file in S3, deleting local file", "path", localPath)
-		if removeErr := os.Remove(localPath); removeErr != nil {
+		if removeErr := root.Remove(relativePath); removeErr != nil {
 			return removeErr
 		}
 		return err
@@ -117,11 +152,11 @@ func (fs *FileStore) Store(ctx context.Context, path string, data []byte) error 
 // please acquire the lock before calling this function
 // this only checks if the file exists and is not a directory
 // this function is used to check if the file exists in the local cache
-func (fs *FileStore) fileExistsInCache(path string) (bool, error) {
+func (fs *FileStore) fileExistsInCache(root *os.Root, path string) (bool, error) {
 	localPath := filepath.Join(fs.root, path)
 
 	// check if the file exists locally
-	info, err := os.Stat(localPath)
+	info, err := root.Stat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			// if the file does not exist locally, return false
@@ -151,7 +186,13 @@ func (fs *FileStore) fileExistsInS3(ctx context.Context, path string) (bool, err
 	return s3PathExists, nil
 }
 
-func (fs *FileStore) Exists(ctx context.Context, path string) (bool, error) {
+func (fs *FileStore) Exists(ctx context.Context, path string) (_ bool, err error) {
+	root, relativePath, err := fs.openRoot(path)
+	if err != nil {
+		return false, err
+	}
+	defer closeRoot(root, &err)
+
 	localPath := filepath.Join(fs.root, path)
 	s3Path := path
 
@@ -160,7 +201,7 @@ func (fs *FileStore) Exists(ctx context.Context, path string) (bool, error) {
 	defer fs.unlockFile(localPath, s3Path)
 
 	// check if the file exists locally
-	exists, err := fs.fileExistsInCache(path)
+	exists, err := fs.fileExistsInCache(root, relativePath)
 	if err != nil {
 		return false, err
 	}
@@ -174,7 +215,13 @@ func (fs *FileStore) Exists(ctx context.Context, path string) (bool, error) {
 
 // Try to retrieve from local filesystem first, if not found, try to retrieve from S3
 // if the file is found in S3, it will be stored in the local cache as well
-func (fs *FileStore) Retrieve(ctx context.Context, path string) ([]byte, error) {
+func (fs *FileStore) Retrieve(ctx context.Context, path string) (_ []byte, err error) {
+	root, relativePath, err := fs.openRoot(path)
+	if err != nil {
+		return nil, err
+	}
+	defer closeRoot(root, &err)
+
 	localPath := filepath.Join(fs.root, path)
 	s3Path := path
 
@@ -182,12 +229,12 @@ func (fs *FileStore) Retrieve(ctx context.Context, path string) ([]byte, error) 
 	fs.lockFile(localPath, s3Path)
 	defer fs.unlockFile(localPath, s3Path)
 
-	existsInCache, err := fs.fileExistsInCache(path)
+	existsInCache, err := fs.fileExistsInCache(root, relativePath)
 	if err != nil {
 		return nil, err
 	}
 	if existsInCache {
-		return os.ReadFile(localPath)
+		return root.ReadFile(relativePath)
 	}
 
 	// file does not exist locally, try to retrieve from S3
@@ -213,21 +260,23 @@ func (fs *FileStore) Retrieve(ctx context.Context, path string) ([]byte, error) 
 	}
 
 	// write to local filesystem
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+	if err := root.MkdirAll(filepath.Dir(relativePath), cacheDirMode); err != nil {
 		return nil, err
 	}
-	if err := writeFileAtomic(localPath, data); err != nil {
+	if err := writeFileAtomic(root, relativePath, data); err != nil {
 		return nil, err
 	}
 
 	return data, nil
 }
 
-// writeFileAtomic writes data to a temporary file beside path and renames it
-// into place. The locks are per FileStore and each reconcile has its own, so
-// without this a concurrent reader of the shared cache could see a partial file.
-func writeFileAtomic(path string, data []byte) (err error) {
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+// writeFileAtomic writes data to a temporary file beside path in root and
+// renames it into place. The locks are per FileStore and each reconcile has its
+// own, so without this a concurrent reader of the shared cache could see a partial file.
+func writeFileAtomic(root *os.Root, path string, data []byte) (err error) {
+	// os.Root has no CreateTemp; O_EXCL on a random name is what CreateTemp does.
+	tmpPath := path + ".tmp-" + rand.Text()
+	tmp, err := root.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -235,7 +284,7 @@ func writeFileAtomic(path string, data []byte) (err error) {
 		if err == nil {
 			return
 		}
-		removeErr := os.Remove(tmp.Name()) //nolint:gosec // G703: root confinement deferred, see G304 in .golangci.yml
+		removeErr := root.Remove(tmpPath)
 		if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			err = errors.Join(err, removeErr)
 		}
@@ -247,11 +296,11 @@ func writeFileAtomic(path string, data []byte) (err error) {
 	if err = tmp.Close(); err != nil {
 		return err
 	}
-	// CreateTemp makes the file 0600; match what os.WriteFile produced before.
-	if err = os.Chmod(tmp.Name(), 0o644); err != nil { //nolint:gosec // G302: deliberate, see above
+	// Created 0600 as CreateTemp did; match what os.WriteFile produced before.
+	if err = root.Chmod(tmpPath, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path) //nolint:gosec // G703: root confinement deferred, see G304 in .golangci.yml
+	return root.Rename(tmpPath, path)
 }
 
 func (fs *FileStore) GetFileURL(ctx context.Context, path string) (string, error) {
@@ -259,7 +308,13 @@ func (fs *FileStore) GetFileURL(ctx context.Context, path string) (string, error
 	return awsclienthandler.GetPresignedURL(ctx, fs.s3Client, fs.s3Bucket, s3Path)
 }
 
-func (fs *FileStore) Delete(ctx context.Context, path string) error {
+func (fs *FileStore) Delete(ctx context.Context, path string) (err error) {
+	root, relativePath, err := fs.openRoot(path)
+	if err != nil {
+		return err
+	}
+	defer closeRoot(root, &err)
+
 	localPath := filepath.Join(fs.root, path)
 	s3Path := path
 
@@ -268,7 +323,7 @@ func (fs *FileStore) Delete(ctx context.Context, path string) error {
 	defer fs.unlockFile(localPath, s3Path)
 
 	// delete from local filesystem
-	err := os.Remove(localPath)
+	err = root.Remove(relativePath)
 	// if the file does not exist, ignore it and move on to delete from S3
 	if err != nil && !os.IsNotExist(err) {
 		return err

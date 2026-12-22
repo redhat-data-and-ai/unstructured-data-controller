@@ -38,16 +38,6 @@ linters:
     staticcheck:
       dot-import-whitelist:
         - github.com/onsi/ginkgo/v2
-    gosec:
-      excludes:
-        # G301/G306 flag the 0755/0644 modes on the local file cache. Tightening
-        # them changes what else on the node can read the cache, so it is a
-        # behaviour change rather than a lint fix.
-        - G301
-        - G306
-        # G304 flags FileStore.Retrieve opening a caller-supplied path. Confining
-        # it to the store root needs the same guard on Store/Delete/Exists.
-        - G304
     revive:
       enable-all-rules: true
       rules:
