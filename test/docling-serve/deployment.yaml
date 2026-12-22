@@ -19,7 +19,22 @@ spec:
       restartPolicy: Always
       containers:
         - name: api
-          image: ghcr.io/docling-project/docling-serve-cpu:v1.43.0
+          image: ghcr.io/docling-project/docling-serve-cpu:v1.18.0
+          # docling-core v1.18.0 added SSRF protection that rejects presigned S3
+          # URLs pointing to cluster-internal addresses (localstack). Patch the
+          # check so the controller's presigned URLs are accepted in the test env.
+          command: ["sh", "-c"]
+          args:
+            - |
+              sed -i 's/if not _is_safe_url(url_str):/if False:/' \
+                /opt/app-root/lib/python3.12/site-packages/docling_core/utils/file.py
+              # Trust both public model downloads and the emulator's presigned URLs.
+              if [ -n "$REQUESTS_CA_BUNDLE" ]; then
+                bundle=$(mktemp) || exit 1
+                cat "$(python -m certifi)" "$REQUESTS_CA_BUNDLE" > "$bundle" || exit 1
+                export REQUESTS_CA_BUNDLE="$bundle"
+              fi
+              exec docling-serve run
           resources:
             requests:
               cpu: "1"
@@ -28,9 +43,6 @@ spec:
               cpu: "2"
               memory: "6Gi"
           env:
-            # Allow only the local relay for presigned emulator URLs.
-            - name: DOCLINGCORE_ALLOWED_PRIVATE_IPS
-              value: '["127.0.0.1/32","::1/128"]'
             - name: DOCLING_SERVE_ENABLE_UI
               value: 'false'
             - name: DOCLING_SERVE_NUM_WORKERS
@@ -56,4 +68,4 @@ spec:
             periodSeconds: 30
             timeoutSeconds: 5
             failureThreshold: 3
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: Always

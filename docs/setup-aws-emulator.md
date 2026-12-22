@@ -8,7 +8,7 @@ Run from the project root with Docker and AWS CLI v2. The local sample polls S3.
 docker build -t aws-emulator test/aws-emulator
 mkdir -p ~/.aws/emulator/4566
 
-docker run --rm --user "$(id -u):$(id -g)" \
+docker run --rm --name aws-emulator --user "$(id -u):$(id -g)" \
   -p 127.0.0.1:4566:4566 \
   -v ~/.aws/emulator/4566:/home/emulator/.aws/emulator/4566 \
   aws-emulator -p 4566
@@ -16,34 +16,19 @@ docker run --rm --user "$(id -u):$(id -g)" \
 
 ## Configure the CLI
 
-Leave the emulator running. In a second terminal at the project root, choose one option below. Repeat in each new terminal you use for AWS commands or `make run`.
-
-### Zsh
-
-Use a terminal without existing AWS credentials or profiles. These exports apply to the current session.
-
-```zsh
-export AWS_ENDPOINT_URL=https://localhost:4566
-export AWS_CONFIG_FILE="$HOME/.aws/emulator/4566/config"
-export AWS_SHARED_CREDENTIALS_FILE="$HOME/.aws/emulator/4566/emulator_credentials"
-export AWS_CA_BUNDLE="$HOME/.aws/emulator/4566/ca.pem"
-export AWS_EC2_METADATA_DISABLED=true
-export AWS_PAGER=""
-```
-
-### Isolated Bash shell
+Leave the emulator running. Open a second terminal at the project root and start an isolated Bash shell. Repeat this in each new terminal you use for AWS CLI commands.
 
 ```bash
 dir="$HOME/.aws/emulator/4566"
 env -i HOME="$HOME" PATH="$PATH" AWS_ENDPOINT_URL=https://localhost:4566 \
   AWS_CONFIG_FILE="$dir/config" AWS_SHARED_CREDENTIALS_FILE="$dir/emulator_credentials" \
-  AWS_CA_BUNDLE="$dir/ca.pem" AWS_EC2_METADATA_DISABLED=true AWS_PAGER="" \
+  AWS_CA_BUNDLE="$dir/ca.pem" \
   bash --noprofile --norc
 ```
 
 ### Verify the account
 
-For either option, verify the account is `000000000000` before continuing.
+In the new Bash shell, verify the account is `000000000000` before continuing.
 
 ```bash
 aws sts get-caller-identity --query Account --output text
@@ -61,15 +46,17 @@ aws s3 mb s3://output-bucket
 
 Follow the [controller guide](setup-unstructured-controller.md) with these changes.
 
-**Step 2** — In the Docling terminal, run these before starting Docling. Use trusted documents only, as this allows requests to any port on `127.0.0.1`.
+**Step 2** — In the Docling terminal on your host, stop any running Docling server with `Ctrl+C`. Run these commands in the same terminal after starting the emulator.
 
 ```bash
-export UVICORN_HOST=127.0.0.1
 export REQUESTS_CA_BUNDLE="$HOME/.aws/emulator/4566/ca.pem"
 export DOCLINGCORE_ALLOWED_PRIVATE_IPS='["127.0.0.1/32"]'
+docling-serve run --enable-ui
 ```
 
-**Step 4** — After creating the Secrets, update them in the emulator shell.
+Use trusted documents only. The allowlist permits downloads from any port on `127.0.0.1`.
+
+**Step 4** — After creating the Secrets, update them in the emulator shell before starting the controller with `make run`.
 
 ```bash
 ns=unstructured-controller-namespace
@@ -99,4 +86,26 @@ kubectl patch controllerconfig controllerconfig -n unstructured-controller-names
 
 ## Stop and restart
 
-Press `Ctrl+C` in the emulator terminal to stop it. This deletes the emulator’s data. Before restarting the controller, stop it and delete `tmp/cache/` to prevent skipped uploads. Repeat from `docker run`, recreate the buckets, refresh the Secrets and restart Docling with the new certificate.
+Stop the controller with `Ctrl+C` before stopping the emulator. **Stopping the emulator deletes its buckets and objects.**
+
+If the emulator restarted or you see `403 InvalidAccessKeyId`, keep the controller stopped while you refresh the setup.
+
+1. If the emulator is stopped, start it with `docker run`. [Configure the CLI](#configure-the-cli) and recreate any missing buckets.
+2. After an emulator restart, repeat step 2 above so Docling uses the current certificate.
+3. Repeat step 4 above to refresh both Kubernetes Secrets.
+4. If the emulator lost its data, move the sample pipeline's old cache aside from the project root. Otherwise, the crawler may skip unchanged files.
+
+```bash
+if [ -d tmp/cache/pipelines/my-pipeline ]; then
+  mv tmp/cache/pipelines/my-pipeline "tmp/my-pipeline-backup-$(date +%s)"
+fi
+```
+
+Restart the controller in its own terminal using the current certificate.
+
+```bash
+export AWS_CA_BUNDLE="$HOME/.aws/emulator/4566/ca.pem"
+make run
+```
+
+[Upload the sample PDF](creating-sample-file.md#upload-a-file) only if it is missing from the input bucket.

@@ -39,17 +39,15 @@ aws s3 cp test/resources/unstructured/unstructured-files/minimal-document.pdf \
 ### Monitor Progress
 
 ```bash
-# Check pipeline and stage statuses
 kubectl get unstructureddatapipeline -n unstructured-controller-namespace
 kubectl get sourcecrawler -n unstructured-controller-namespace
 kubectl get documentprocessor -n unstructured-controller-namespace
 kubectl get chunksgenerator -n unstructured-controller-namespace
 kubectl get vectorembeddingsgenerator -n unstructured-controller-namespace
 kubectl get destinationsyncer -n unstructured-controller-namespace
-
-# View controller logs: the controller runs in the terminal where you started
-# it with `make run` (see the setup guide), so its output appears there
 ```
+
+View controller logs in the terminal running `make run`. For `403 InvalidAccessKeyId`, [refresh the emulator credentials and restart the controller](setup-aws-emulator.md#stop-and-restart).
 
 ---
 
@@ -70,16 +68,26 @@ pipelines/<pipeline-name>/stages/
     minimal-document.pdf.json               # vector embeddings
 ```
 
-### Verify the S3 output
+### Check the intermediate files
 
-In the same configured terminal, list the processed files.
+Run the following AWS commands in the emulator-configured Bash shell.
+
+```bash
+aws s3 ls s3://data-storage-bucket/pipelines/my-pipeline/stages/ --recursive
+```
+
+### Verify the S3 output
 
 ```bash
 aws s3 ls s3://output-bucket/processed/ --recursive
 ```
 
-If the listing is empty, wait for the next S3 poll (up to two minutes) and processing to finish, then try again. Look for the sample embedding at this path.
+If the listing is empty, wait for the next S3 poll (up to two minutes) and processing to finish, then try again.
 
-```text
-s3://output-bucket/processed/stages/embed/minimal-document.pdf.json
+### View the embeddings
+
+Once the embedding file appears, print its contents in the terminal.
+
+```bash
+aws s3 cp s3://output-bucket/processed/stages/embed/minimal-document.pdf.json -
 ```

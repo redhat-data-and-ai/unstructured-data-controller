@@ -12,6 +12,12 @@ Simple guide to get the Unstructured Data Controller up and running using [AWS E
 - `kubectl` and access to a Kubernetes cluster where the unstructured-data-controller is deployed
 - **AWS Emulator setup:** Follow [Setup AWS Emulator](setup-aws-emulator.md) first if you haven't already.
 
+For a new local Kind cluster, use the same name each time you create it.
+
+```bash
+kind create cluster --name unstructured-data-controller
+```
+
 ### 1. Create Namespace
 
 ```bash
@@ -56,6 +62,7 @@ mkdir -p tmp/cache/
 
 ```bash
 make install  # install CRDs
+export AWS_CA_BUNDLE="$HOME/.aws/emulator/4566/ca.pem"
 make run      # run controller locally
 ```
 
