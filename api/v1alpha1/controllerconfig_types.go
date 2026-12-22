@@ -31,6 +31,8 @@ import (
 //	  maxConcurrentLangchainTasks: 3
 //	  unstructuredDataPipelineResyncInterval: 300  # seconds
 //	  sourceCrawlerFilesPerStatusUpdate: 15        # optional, defaults to 15
+//	  maxConcurrentEmbeddingRequests: 1            # optional, defaults to 1
+//	  vectorEmbeddingsFilesPerStatusUpdate: 100    # optional, defaults to 100
 //	  ldapConfig:                            # optional, required for googleDrive source type
 //	    server: "ldap://ldap.example.com:389"
 //	    baseUserDN: "ou=People,dc=example,dc=com"
@@ -80,6 +82,12 @@ type ControllerConfigSpec struct {
 	// +optional
 	DoclingHTTPTimeout *int `json:"doclingHTTPTimeout,omitempty"`
 
+	// MaxConcurrentEmbeddingRequests caps the embedding requests in flight across
+	// every VectorEmbeddingsGenerator. Defaults to 1, today's behaviour.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxConcurrentEmbeddingRequests *int32 `json:"maxConcurrentEmbeddingRequests,omitempty"`
+
 	// vlm
 	// +optional
 	VLMAPIURL string `json:"vlmAPIURL,omitempty"`
@@ -125,6 +133,14 @@ type ControllerConfigSpec struct {
 	// +kubebuilder:validation:Minimum=10
 	// +optional
 	SourceCrawlerFilesPerStatusUpdate *int32 `json:"sourceCrawlerFilesPerStatusUpdate,omitempty"`
+
+	// VectorEmbeddingsFilesPerStatusUpdate is how many files an embedding pass
+	// waits for before adding them to the VectorEmbeddingsGenerator's
+	// status.filesProcessed. At least 10, for the same reason as
+	// SourceCrawlerFilesPerStatusUpdate. Defaults to 100.
+	// +kubebuilder:validation:Minimum=10
+	// +optional
+	VectorEmbeddingsFilesPerStatusUpdate *int32 `json:"vectorEmbeddingsFilesPerStatusUpdate,omitempty"`
 
 	// deprecated
 	// Deprecated: This field is no longer used and will be removed in a future release.
@@ -208,6 +224,32 @@ func (s *ControllerConfigSpec) SourceCrawlerFilesPerUpdate() int64 {
 		return DefaultSourceCrawlerFilesPerStatusUpdate
 	}
 	return int64(*s.SourceCrawlerFilesPerStatusUpdate)
+}
+
+// DefaultMaxConcurrentEmbeddingRequests is used when
+// MaxConcurrentEmbeddingRequests is not set.
+const DefaultMaxConcurrentEmbeddingRequests = 1
+
+// EmbeddingRequestLimit returns MaxConcurrentEmbeddingRequests, or
+// DefaultMaxConcurrentEmbeddingRequests when it is not set.
+func (s *ControllerConfigSpec) EmbeddingRequestLimit() int64 {
+	if s.MaxConcurrentEmbeddingRequests == nil {
+		return DefaultMaxConcurrentEmbeddingRequests
+	}
+	return int64(*s.MaxConcurrentEmbeddingRequests)
+}
+
+// DefaultVectorEmbeddingsFilesPerStatusUpdate is used when
+// VectorEmbeddingsFilesPerStatusUpdate is not set.
+const DefaultVectorEmbeddingsFilesPerStatusUpdate = 100
+
+// VectorEmbeddingsFilesPerUpdate returns VectorEmbeddingsFilesPerStatusUpdate,
+// or DefaultVectorEmbeddingsFilesPerStatusUpdate when it is not set.
+func (s *ControllerConfigSpec) VectorEmbeddingsFilesPerUpdate() int64 {
+	if s.VectorEmbeddingsFilesPerStatusUpdate == nil {
+		return DefaultVectorEmbeddingsFilesPerStatusUpdate
+	}
+	return int64(*s.VectorEmbeddingsFilesPerStatusUpdate)
 }
 
 // DeclaredAccount returns the account a controller-level credentials source

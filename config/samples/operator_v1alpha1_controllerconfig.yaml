@@ -15,6 +15,12 @@ spec:
   # Optional: how many stored files a running crawl waits for before reporting
   # them, so later stages can start before the crawl ends. Minimum 10.
   # sourceCrawlerFilesPerStatusUpdate: 15
+  # Optional: embedding requests in flight across every pipeline. Raise it only
+  # as far as the embedding service can sustain. Minimum 1.
+  # maxConcurrentEmbeddingRequests: 1
+  # Optional: how many embedded files a pass waits for before reporting them,
+  # so the destination can start syncing before the pass ends. Minimum 10.
+  # vectorEmbeddingsFilesPerStatusUpdate: 100
   # Required when any DocumentProcessor sets pipeline: vlm. Credential is
   # VLM_PIPELINE_API_KEY. Distinct from vlmAPIURL, which is for picture
   # description.

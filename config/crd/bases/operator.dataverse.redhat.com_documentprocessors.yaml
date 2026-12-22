@@ -195,6 +195,16 @@ spec:
                       rule: '!(has(self.include_page_images) && self.include_page_images
                         && has(self.image_export_mode) && self.image_export_mode ==
                         ''placeholder'')'
+                  passThroughFormats:
+                    description: |-
+                      PassThroughFormats lists input formats stored as their own markdown
+                      instead of being sent to docling. "md" covers .md and .markdown files.
+                    items:
+                      enum:
+                      - md
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
                   type:
                     type: string
                 type: object

@@ -17,6 +17,7 @@ limitations under the License.
 package filestore
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -81,4 +82,81 @@ func TestWriteFileAtomic(t *testing.T) {
 
 		onlyEntry(t, dir, "converted.json")
 	})
+}
+
+func TestListFilesInPathFromCache(t *testing.T) {
+	writeCached := func(t *testing.T, root, key, data string) {
+		t.Helper()
+		localPath := filepath.Join(root, key)
+		require.NoError(t, os.MkdirAll(filepath.Dir(localPath), 0o755))
+		require.NoError(t, os.WriteFile(localPath, []byte(data), 0o644))
+	}
+
+	tests := []struct {
+		name   string
+		cached map[string]string
+		path   string
+		want   []string
+	}{
+		{
+			name: "lists every file under the path, smallest first",
+			cached: map[string]string{
+				"pipelines/p/stages/crawl/big.md":          "123456",
+				"pipelines/p/stages/crawl/small.md":        "1",
+				"pipelines/p/stages/crawl/nested/mid.json": "123",
+			},
+			path: "pipelines/p/stages/crawl/",
+			want: []string{
+				"pipelines/p/stages/crawl/small.md",
+				"pipelines/p/stages/crawl/nested/mid.json",
+				"pipelines/p/stages/crawl/big.md",
+			},
+		},
+		{
+			name: "skips half-written temporary files and other stages",
+			cached: map[string]string{
+				"pipelines/p/stages/crawl/a.md":               "1",
+				"pipelines/p/stages/crawl/b.md.tmp-12345":     "1",
+				"pipelines/p/stages/converted/a.md-converted": "1",
+			},
+			path: "pipelines/p/stages/crawl/",
+			want: []string{"pipelines/p/stages/crawl/a.md"},
+		},
+		{
+			name: "returns nothing for a path that is not cached",
+			path: "pipelines/p/stages/crawl/",
+			want: []string{},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			for key, data := range test.cached {
+				writeCached(t, root, key, data)
+			}
+			fileStore := &FileStore{root: root, listFromCache: true}
+
+			got, err := fileStore.ListFilesInPath(context.Background(), test.path)
+
+			require.NoError(t, err)
+			assert.Equal(t, test.want, got)
+		})
+	}
+}
+
+func TestListFilesInPathFromCacheReportsAnUnreadableDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a directory without permissions")
+	}
+	root := t.TempDir()
+	unreadable := filepath.Join(root, "pipelines/p/stages/crawl/locked")
+	require.NoError(t, os.MkdirAll(unreadable, 0o755))
+	require.NoError(t, os.Chmod(unreadable, 0o000))
+	fileStore := &FileStore{root: root, listFromCache: true}
+
+	_, err := fileStore.ListFilesInPath(context.Background(), "pipelines/p/stages/crawl/")
+
+	assert.ErrorContains(t, err, "listing cached files under pipelines/p/stages/crawl/")
+	assert.ErrorIs(t, err, os.ErrPermission)
 }

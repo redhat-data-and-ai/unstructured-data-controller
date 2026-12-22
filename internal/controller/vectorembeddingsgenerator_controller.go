@@ -21,8 +21,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime/debug"
+	"sync"
 	"time"
 
+	"golang.org/x/sync/semaphore"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -113,31 +116,23 @@ func (r *VectorEmbeddingsGeneratorReconciler) Reconcile(ctx context.Context, req
 		return r.handleError(ctx, vectorEmbeddingsGeneratorCR, err)
 	}
 
-	var failuresStored int64
-	filesProcessed, embeddingErrors := embedFiles(ctx, filePaths, func(chunksFilePath string) (bool, error) {
-		processed, err := processChunkedFile(ctx, chunksFilePath, vectorEmbeddingsGeneratorCR, inputPath, outputPath, fs)
-		if err == nil {
-			return processed, nil
-		}
-		reason := "embedding failed"
-		if embedding.Unavailable(err) {
-			reason = "embedding failed: embedding service unavailable"
-		}
-		written, storeErr := storeEmbeddingFailure(ctx, fs, vectorEmbeddingsGeneratorCR, chunksFilePath, inputPath, outputPath, reason)
-		if written {
-			failuresStored++
-		}
-		return processed, errors.Join(err, storeErr)
-	})
-
-	// Recorded before the error return, which would otherwise drop the count.
-	filesProcessed += failuresStored
-	if filesProcessed > 0 {
-		if err := controllerutils.StatusPatch(ctx, r.Client, vectorEmbeddingsGeneratorCR, func() {
-			vectorEmbeddingsGeneratorCR.Status.FilesProcessed += filesProcessed
-		}); err != nil {
-			return r.handleError(ctx, vectorEmbeddingsGeneratorCR, err)
-		}
+	limiter := embeddingRequests.Load()
+	if limiter == nil {
+		logger.Info("ControllerConfig has not set the embedding request limit yet, will try again in a bit ...")
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	}
+	filesPerUpdate, err := r.filesPerStatusUpdate(ctx, req.Namespace)
+	if err != nil {
+		return r.handleError(ctx, vectorEmbeddingsGeneratorCR, err)
+	}
+	reporter := &filesProcessedReporter{
+		client:                      r.Client,
+		vectorEmbeddingsGeneratorCR: vectorEmbeddingsGeneratorCR,
+		filesPerUpdate:              filesPerUpdate,
+	}
+	embeddingErrors, err := embedChunkedFiles(ctx, fs, vectorEmbeddingsGeneratorCR, filePaths, inputPath, outputPath, limiter, reporter)
+	if err != nil {
+		return r.handleError(ctx, vectorEmbeddingsGeneratorCR, err)
 	}
 
 	// embedFiles has already logged each file's error, so only a summary goes up.
@@ -159,31 +154,204 @@ func (r *VectorEmbeddingsGeneratorReconciler) Reconcile(ctx context.Context, req
 	return ctrl.Result{}, nil
 }
 
-// embedFiles runs process over each file and counts the ones it embedded. It
-// stops at the first error saying the embedding API is unavailable: every later
-// file would fail the same way, each after waiting out a full retry budget.
-func embedFiles(ctx context.Context, filePaths []string, process func(string) (bool, error)) (int64, []error) {
+// embedChunkedFiles embeds filePaths with embedAndReport on limiter.size
+// workers, counting each file it embeds or records a failure for.
+func embedChunkedFiles(
+	ctx context.Context, fs *filestore.FileStore, vectorEmbeddingsGeneratorCR *operatorv1alpha1.VectorEmbeddingsGenerator,
+	filePaths []string, inputPath, outputPath string, limiter *embeddingRequestLimiter, reporter *filesProcessedReporter,
+) ([]error, error) {
+	// Workers read their own copy, so the reporter's status patches never write
+	// memory a worker reads.
+	workerCR := vectorEmbeddingsGeneratorCR.DeepCopy()
+	return embedAndReport(ctx, filePaths, limiter.size, reporter, func(chunksFilePath string) (bool, error) {
+		processed, err := processChunkedFile(ctx, chunksFilePath, workerCR, inputPath, outputPath, fs, limiter)
+		if err == nil {
+			return processed, nil
+		}
+		reason := "embedding failed"
+		if embedding.Unavailable(err) {
+			reason = "embedding failed: embedding service unavailable"
+		}
+		written, storeErr := storeEmbeddingFailure(ctx, fs, workerCR, chunksFilePath, inputPath, outputPath, reason)
+		// The destination syncs the failure record, so it counts as processed.
+		return written, errors.Join(err, storeErr)
+	})
+}
+
+// embedAndReport runs process over filePaths with embedFiles and reports each
+// file process counts. It returns every file's error, and separately the error
+// from adding the last files to status, which it does even when files failed.
+func embedAndReport(
+	ctx context.Context, filePaths []string, workers int64, reporter *filesProcessedReporter,
+	process func(string) (bool, error),
+) ([]error, error) {
+	embeddingErrors := embedFiles(ctx, filePaths, workers, func(chunksFilePath string) error {
+		counted, err := process(chunksFilePath)
+		if counted {
+			reporter.add(ctx)
+		}
+		return err
+	})
+	return embeddingErrors, reporter.flush(ctx)
+}
+
+// embedFiles runs process over each file on up to workers goroutines and
+// returns the errors. After an error saying the embedding API is unavailable it
+// hands out no more files, since every later file would fail the same way, each
+// after waiting out a full retry budget; files already handed out finish.
+func embedFiles(ctx context.Context, filePaths []string, workers int64, process func(string) error) []error {
 	logger := log.FromContext(ctx)
-	var filesProcessed int64
-	var embeddingErrors []error
+	var (
+		mu              sync.Mutex
+		embeddingErrors []error
+		unavailable     bool
+		running         sync.WaitGroup
+	)
+	slots := make(chan struct{}, max(workers, 1))
 	for index, chunksFilePath := range filePaths {
-		logger.Info("processing chunked file for embedding", "file", chunksFilePath)
-		processed, err := process(chunksFilePath)
-		if err != nil {
-			embeddingErrors = append(embeddingErrors, err)
-			logger.Error(err, "failed to process chunked file", "file", chunksFilePath)
-			if embedding.Unavailable(err) {
-				logger.Info("embedding API is unavailable, leaving the remaining files for the next reconcile",
-					"remaining", len(filePaths)-index-1)
-				break
+		// Checked after taking a slot: a worker records an outage before freeing
+		// its slot, so with one worker no file follows the one that failed.
+		slots <- struct{}{}
+		mu.Lock()
+		stop := unavailable
+		mu.Unlock()
+		if stop {
+			logger.Info("embedding API is unavailable, leaving the remaining files for the next reconcile",
+				"remaining", len(filePaths)-index)
+			break
+		}
+		running.Go(func() {
+			defer func() { <-slots }()
+			logger.Info("processing chunked file for embedding", "file", chunksFilePath)
+			err := processRecovered(process, chunksFilePath)
+			if err == nil {
+				return
 			}
-			continue
-		}
-		if processed {
-			filesProcessed++
-		}
+			logger.Error(err, "failed to process chunked file", "file", chunksFilePath)
+			mu.Lock()
+			defer mu.Unlock()
+			embeddingErrors = append(embeddingErrors, err)
+			if embedding.Unavailable(err) {
+				unavailable = true
+			}
+		})
 	}
-	return filesProcessed, embeddingErrors
+	running.Wait()
+	return embeddingErrors
+}
+
+// processRecovered returns a panic in process as an error. controller-runtime
+// recovers panics only on the reconcile goroutine, so one on a worker would
+// otherwise crash the manager.
+func processRecovered(process func(string) error, chunksFilePath string) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("panic while embedding %s: %v\n%s", chunksFilePath, recovered, debug.Stack())
+		}
+	}()
+	return process(chunksFilePath)
+}
+
+// embeddingRequestLimiter is the controller-wide cap on embedding requests in
+// flight: size slots, one held per request.
+type embeddingRequestLimiter struct {
+	size  int64
+	slots *semaphore.Weighted
+}
+
+func newEmbeddingRequestLimiter(size int64) *embeddingRequestLimiter {
+	return &embeddingRequestLimiter{size: size, slots: semaphore.NewWeighted(size)}
+}
+
+// limitedEmbeddingGenerator holds one of slots for each GenerateEmbeddings call.
+type limitedEmbeddingGenerator struct {
+	next  embedding.EmbeddingGenerator
+	slots *semaphore.Weighted
+}
+
+// GenerateEmbeddings waits for a slot, blocking until ctx is done, and frees it
+// when the request returns.
+func (g limitedEmbeddingGenerator) GenerateEmbeddings(
+	ctx context.Context, inputs []string, encodingFormat string,
+) (*embedding.EmbeddingResult, error) {
+	// Blocking rather than TryAcquire: the wait is one request, seconds long.
+	if err := g.slots.Acquire(ctx, 1); err != nil {
+		return nil, fmt.Errorf("waiting for an embedding request slot: %w", err)
+	}
+	defer g.slots.Release(1)
+	return g.next.GenerateEmbeddings(ctx, inputs, encodingFormat)
+}
+
+// filesProcessedReporter adds reported files to status.filesProcessed every
+// filesPerUpdate files. add is safe for concurrent use.
+type filesProcessedReporter struct {
+	client                      client.Client
+	vectorEmbeddingsGeneratorCR *operatorv1alpha1.VectorEmbeddingsGenerator
+	filesPerUpdate              int64
+
+	// mu is also held across each patch: StatusPatch has no conflict check, so
+	// concurrent patches of one object would overwrite each other's counts.
+	mu                           sync.Mutex
+	reported, added, lastAttempt int64
+}
+
+// add reports one file and patches status once a batch has built up.
+func (p *filesProcessedReporter) add(ctx context.Context) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reported++
+	if p.reported-p.lastAttempt < p.filesPerUpdate {
+		return
+	}
+	// Moved on a failure too, so an unreachable API server is retried once per
+	// batch, not on every file.
+	p.lastAttempt = p.reported
+	notAdded := p.reported - p.added
+	if err := p.patchLocked(ctx); err != nil {
+		log.FromContext(ctx).Error(err, "failed to update filesProcessed during the embedding pass", "notAdded", notAdded)
+		return
+	}
+	log.FromContext(ctx).Info("updated filesProcessed during the embedding pass", "added", notAdded, "reportedThisPass", p.reported)
+}
+
+// flush adds every reported file not yet in status. Call it after the last add.
+func (p *filesProcessedReporter) flush(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.patchLocked(ctx)
+}
+
+func (p *filesProcessedReporter) patchLocked(ctx context.Context) error {
+	notAdded := p.reported - p.added
+	if notAdded == 0 {
+		return nil
+	}
+	cr := p.vectorEmbeddingsGeneratorCR
+	before := cr.Status.FilesProcessed
+	if err := controllerutils.StatusPatch(ctx, p.client, cr, func() {
+		cr.Status.FilesProcessed += notAdded
+	}); err != nil {
+		// StatusPatch keeps its change when the patch fails. The files stay not
+		// added, so leaving it would make the next patch add them twice.
+		cr.Status.FilesProcessed = before
+		return fmt.Errorf("adding %d files to filesProcessed: %w", notAdded, err)
+	}
+	p.added = p.reported
+	return nil
+}
+
+// filesPerStatusUpdate returns how many files an embedding pass adds to status
+// at a time, read from the ControllerConfig in namespace rather than a package
+// variable so it cannot race the ControllerConfig reconciler.
+func (r *VectorEmbeddingsGeneratorReconciler) filesPerStatusUpdate(ctx context.Context, namespace string) (int64, error) {
+	controllerConfigCR := &operatorv1alpha1.ControllerConfig{}
+	if err := r.Get(ctx, types.NamespacedName{
+		Name:      operatorv1alpha1.ControllerConfigName,
+		Namespace: namespace,
+	}, controllerConfigCR); err != nil {
+		return 0, fmt.Errorf("getting ControllerConfig for files per status update: %w", err)
+	}
+	return controllerConfigCR.Spec.VectorEmbeddingsFilesPerUpdate(), nil
 }
 
 // storeEmbeddingFailure records reason in the embeddings output so file status can report it,
@@ -223,28 +391,20 @@ func storeEmbeddingFailure(ctx context.Context, fs outputStore, vectorEmbeddings
 	return storeFailureRecord(ctx, fs, failedPath, failedEmbed, hasEmbeddings)
 }
 
-func processChunkedFile(ctx context.Context, chunksFilePath string, vectorEmbeddingsGeneratorCR *operatorv1alpha1.VectorEmbeddingsGenerator, inputPath, outputPath string, fs *filestore.FileStore) (bool, error) {
+func processChunkedFile(
+	ctx context.Context, chunksFilePath string, vectorEmbeddingsGeneratorCR *operatorv1alpha1.VectorEmbeddingsGenerator,
+	inputPath, outputPath string, fs *filestore.FileStore, limiter *embeddingRequestLimiter,
+) (bool, error) {
 	logger := log.FromContext(ctx)
 	logger.Info("processing chunked file", "chunksFilePath", chunksFilePath)
 
-	needsEmbedding, err := needsEmbedding(ctx, chunksFilePath, vectorEmbeddingsGeneratorCR, inputPath, outputPath, fs)
+	chunkedFile, needsEmbedding, err := needsEmbedding(ctx, chunksFilePath, vectorEmbeddingsGeneratorCR, inputPath, outputPath, fs)
 	if err != nil {
 		return false, fmt.Errorf("checking whether %s needs embedding: %w", chunksFilePath, err)
 	}
 	if !needsEmbedding {
 		logger.Info("file does not need embedding, skipping ...", "file", chunksFilePath)
 		return false, nil
-	}
-
-	logger.Info("retrieving chunked file from filestore", "file", chunksFilePath)
-	chunkedFileRaw, err := fs.Retrieve(ctx, chunksFilePath)
-	if err != nil {
-		return false, fmt.Errorf("retrieving chunks file %s: %w", chunksFilePath, err)
-	}
-
-	chunkedFile := &unstructured.ChunksFile{}
-	if err := json.Unmarshal(chunkedFileRaw, &chunkedFile); err != nil {
-		return false, fmt.Errorf("decoding chunks file %s: %w", chunksFilePath, err)
 	}
 
 	// Validate chunked file structure. Metadata is checked too, because
@@ -270,12 +430,15 @@ func processChunkedFile(ctx context.Context, chunksFilePath string, vectorEmbedd
 		return false, fmt.Errorf("unsupported embedding model: %s", modelName)
 	}
 
-	embeddingClient := embedding.NewHTTPClient(&embedding.HTTPClientConfig{
-		Endpoint:   creds.Endpoint,
-		AuthFormat: "Bearer",
-		APIKey:     creds.APIKey,
-		ModelName:  modelName,
-	})
+	embeddingClient := limitedEmbeddingGenerator{
+		next: embedding.NewHTTPClient(&embedding.HTTPClientConfig{
+			Endpoint:   creds.Endpoint,
+			AuthFormat: "Bearer",
+			APIKey:     creds.APIKey,
+			ModelName:  modelName,
+		}),
+		slots: limiter.slots,
+	}
 
 	embeddingFileMetadata := &unstructured.EmbeddingFileMetadata{
 		ConvertedFileMetadata:   chunkedFile.ChunksDocument.Metadata.ConvertedFileMetadata,
@@ -432,56 +595,61 @@ func embedRange(
 	return append(skippedLeft, skippedRight...), nil
 }
 
-func needsEmbedding(ctx context.Context, chunksFilePath string, vectorEmbeddingsGeneratorCR *operatorv1alpha1.VectorEmbeddingsGenerator, inputPath, outputPath string, fs *filestore.FileStore) (bool, error) {
+// needsEmbedding reports whether chunksFilePath has to be embedded, and returns
+// the chunks file it decoded so the caller does not read it again.
+func needsEmbedding(
+	ctx context.Context, chunksFilePath string, vectorEmbeddingsGeneratorCR *operatorv1alpha1.VectorEmbeddingsGenerator,
+	inputPath, outputPath string, fs *filestore.FileStore,
+) (*unstructured.ChunksFile, bool, error) {
 	logger := log.FromContext(ctx)
 	logger.Info("checking if file needs embedding", "file", chunksFilePath)
 
 	chunksFileExists, err := fs.Exists(ctx, chunksFilePath)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if !chunksFileExists {
-		return false, fmt.Errorf("chunked file %s does not exist", chunksFilePath)
+		return nil, false, fmt.Errorf("chunked file %s does not exist", chunksFilePath)
 	}
 
 	chunkedFileRaw, err := fs.Retrieve(ctx, chunksFilePath)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 
 	chunkedFile := &unstructured.ChunksFile{}
 	if err := json.Unmarshal(chunkedFileRaw, &chunkedFile); err != nil {
-		return false, err
+		return nil, false, err
 	}
 
 	if chunkedFile.ChunksDocument != nil && chunkedFile.ChunksDocument.Chunks == nil {
 		logger.Info("chunks file has no chunks (upstream failure), skipping embedding", "file", chunksFilePath)
-		return false, nil
+		return chunkedFile, false, nil
 	}
 
 	embeddingsFilePath := unstructured.RemapToOutputDir(chunksFilePath, inputPath, outputPath)
 	logger.Info("embeddings file path", "embeddingsFilePath", embeddingsFilePath)
 	embeddingsFileExists, err := fs.Exists(ctx, embeddingsFilePath)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 
 	if embeddingsFileExists {
 		embeddingsFileRaw, err := fs.Retrieve(ctx, embeddingsFilePath)
 		if err != nil {
-			return false, err
+			return nil, false, err
 		}
 
 		currentEmbeddedFile := &unstructured.EmbeddingsFile{}
 		if err := json.Unmarshal(embeddingsFileRaw, &currentEmbeddedFile); err != nil {
 			logger.Info("embeddings file exists but cannot be parsed, will re-embed", "file", chunksFilePath, "error", err)
-			return true, nil
+			return chunkedFile, true, nil
 		}
 
 		// Check if the embedded file structure is valid
 		if currentEmbeddedFile.EmbeddingDocument == nil || currentEmbeddedFile.EmbeddingDocument.Metadata == nil {
 			logger.Info("embeddings file exists but has invalid structure, will re-embed", "file", chunksFilePath)
-			return true, nil
+			return chunkedFile, true, nil
 		}
 
 		fileToEmbedMetadata := &unstructured.EmbeddingFileMetadata{
@@ -494,19 +662,19 @@ func needsEmbedding(ctx context.Context, chunksFilePath string, vectorEmbeddings
 
 		if currentEmbeddedFile.EmbeddingDocument.Embeddings == nil {
 			logger.Info("embeddings file exists but has no embeddings (previous failure), re-embedding", "file", chunksFilePath)
-			return true, nil
+			return chunkedFile, true, nil
 		}
 
 		if currentEmbeddedFile.EmbeddingDocument.Metadata.Equal(fileToEmbedMetadata) {
 			logger.Info("embeddings file has the same configuration, no embedding needed", "file", chunksFilePath)
-			return false, nil
+			return chunkedFile, false, nil
 		}
 
 		logger.Info("embeddings file exists but with different configuration, will re-embed", "file", chunksFilePath)
 	}
 
 	logger.Info("file needs embedding", "file", chunksFilePath)
-	return true, nil
+	return chunkedFile, true, nil
 }
 
 func (r *VectorEmbeddingsGeneratorReconciler) handleError(ctx context.Context, vectorEmbeddingsGeneratorCR *operatorv1alpha1.VectorEmbeddingsGenerator, err error) (ctrl.Result, error) {

@@ -27,8 +27,10 @@ func TestVectorEmbeddingsGeneratorConfig_SetDefaults_EmptyConfig(t *testing.T) {
 	if c.ModelName != DefaultEmbeddingModelName {
 		t.Errorf("expected modelName %q, got %q", DefaultEmbeddingModelName, c.ModelName)
 	}
-	if c.BatchSize != DefaultEmbeddingBatchSize {
-		t.Errorf("expected batchSize %d, got %d", DefaultEmbeddingBatchSize, c.BatchSize)
+	// Pinned rather than read from the constant: a request of this size has to
+	// finish inside the embedding client's HTTP timeout.
+	if c.BatchSize != 64 {
+		t.Errorf("expected batchSize %d, got %d", 64, c.BatchSize)
 	}
 }
 

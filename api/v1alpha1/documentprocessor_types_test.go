@@ -332,3 +332,30 @@ func TestDoclingConfig_SetDefaults_ToFormatsDoesNotAliasGlobalSlice(t *testing.T
 		t.Error("SetDefaults aliased the global defaultToFormats slice")
 	}
 }
+
+func TestDocumentProcessorConfig_PassesThrough(t *testing.T) {
+	markdown := DocumentProcessorConfig{PassThroughFormats: []string{"md"}}
+	tests := []struct {
+		name        string
+		config      DocumentProcessorConfig
+		rawFilePath string
+		want        bool
+	}{
+		{name: "md file with md listed", config: markdown, rawFilePath: "stages/crawl/a.md", want: true},
+		{name: "markdown extension counts as md", config: markdown, rawFilePath: "stages/crawl/a.markdown", want: true},
+		{name: "extension case is ignored", config: markdown, rawFilePath: "stages/crawl/A.MD", want: true},
+		{name: "other formats still go to docling", config: markdown, rawFilePath: "stages/crawl/a.pdf"},
+		{name: "a file with no extension goes to docling", config: markdown, rawFilePath: "stages/crawl/README"},
+		{name: "md only as an inner extension goes to docling", config: markdown, rawFilePath: "stages/crawl/a.md.pdf"},
+		{name: "nothing passes through when no format is listed", rawFilePath: "stages/crawl/a.md"},
+		{name: "an unknown format matches nothing", config: DocumentProcessorConfig{PassThroughFormats: []string{"txt"}},
+			rawFilePath: "stages/crawl/a.txt"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := test.config.PassesThrough(test.rawFilePath); got != test.want {
+				t.Errorf("PassesThrough(%q) = %v, want %v", test.rawFilePath, got, test.want)
+			}
+		})
+	}
+}

@@ -39,6 +39,8 @@ type DocumentConverter string
 
 const (
 	DocumentConverterDocling DocumentConverter = "docling"
+	// DocumentConverterPassthrough marks a file stored as its own markdown, without conversion.
+	DocumentConverterPassthrough DocumentConverter = "passthrough"
 )
 
 type Content struct {

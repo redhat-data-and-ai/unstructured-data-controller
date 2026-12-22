@@ -163,6 +163,13 @@ spec:
                 type: object
               maxConcurrentDoclingTasks:
                 type: integer
+              maxConcurrentEmbeddingRequests:
+                description: |-
+                  MaxConcurrentEmbeddingRequests caps the embedding requests in flight across
+                  every VectorEmbeddingsGenerator. Defaults to 1, today's behaviour.
+                format: int32
+                minimum: 1
+                type: integer
               maxConcurrentLangchainTasks:
                 type: integer
               nomicEndpoint:
@@ -218,6 +225,15 @@ spec:
               unstructuredSecret:
                 description: 'Deprecated: use SecretRef instead.'
                 type: string
+              vectorEmbeddingsFilesPerStatusUpdate:
+                description: |-
+                  VectorEmbeddingsFilesPerStatusUpdate is how many files an embedding pass
+                  waits for before adding them to the VectorEmbeddingsGenerator's
+                  status.filesProcessed. At least 10, for the same reason as
+                  SourceCrawlerFilesPerStatusUpdate. Defaults to 100.
+                format: int32
+                minimum: 10
+                type: integer
               vlmAPIURL:
                 description: vlm
                 type: string
