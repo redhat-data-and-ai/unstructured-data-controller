@@ -98,7 +98,7 @@ type HTTPClientConfig struct {
 }
 
 type HTTPClient struct {
-	Client *http.Client
+	Client httpclient.Client
 	Config *HTTPClientConfig
 }
 

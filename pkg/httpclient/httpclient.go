@@ -29,6 +29,11 @@ import (
 	"github.com/hashicorp/go-retryablehttp"
 )
 
+// Client is the part of *http.Client that the service clients call.
+type Client interface {
+	Do(req *http.Request) (*http.Response, error)
+}
+
 // Default retry settings for external service calls.
 const (
 	DefaultRetryMax         = 7

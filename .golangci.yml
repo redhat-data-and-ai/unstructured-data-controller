@@ -43,9 +43,6 @@ linters:
         # G117 flags config struct fields named APIKey/ClientSecret; these hold
         # values read from Secrets at runtime, never serialized to disk.
         - G117
-        # G704 flags HTTP calls to endpoints that come from CRD/provider config
-        # set by the cluster admin, never from an inbound request.
-        - G704
         # G301/G306 flag the 0755/0644 modes on the local file cache. Tightening
         # them changes what else on the node can read the cache, so it is a
         # behaviour change rather than a lint fix.

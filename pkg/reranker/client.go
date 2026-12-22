@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/httpclient"
 )
 
 const (
@@ -95,7 +97,7 @@ type HTTPClientConfig struct {
 }
 
 type HTTPClient struct {
-	Client *http.Client
+	Client httpclient.Client
 	Config *HTTPClientConfig
 }
 

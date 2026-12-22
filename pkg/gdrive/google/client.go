@@ -21,13 +21,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"sync"
 
 	cloudidentity "google.golang.org/api/cloudidentity/v1"
 	drive "google.golang.org/api/drive/v3"
 	"google.golang.org/api/option"
 	htransport "google.golang.org/api/transport/http"
+
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/httpclient"
 )
 
 // GoogleClient defines the interface for Google API operations
@@ -58,10 +59,16 @@ type Client struct {
 	cloudIdentityService *cloudidentity.Service
 	// httpClient is an authenticated HTTP client used for direct
 	// export URL requests (bypasses the 10 MB Files.Export limit).
-	httpClient           *http.Client
+	httpClient           exportClient
 	importFormatsMu      sync.Mutex
 	importFormatsCache   map[string][]string
 	importFormatsFetched bool
+}
+
+// exportClient is the part of *http.Client used for export downloads and Close.
+type exportClient interface {
+	httpclient.Client
+	CloseIdleConnections()
 }
 
 // Close releases resources held by the client, including idle HTTP connections.

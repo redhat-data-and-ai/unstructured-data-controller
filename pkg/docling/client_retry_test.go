@@ -247,7 +247,7 @@ func TestDoDoclingRequestAuthFallback(t *testing.T) {
 			client := NewClientFromURL(&ClientConfig{
 				URL: server.URL, Key: test.key, MaxConcurrentRequests: 1, RetryPolicy: &noRetry,
 			})
-			clients := map[string]*http.Client{"retrying": client.retryHTTPClient, "plain": client.plainHTTPClient}
+			clients := map[string]httpclient.Client{"retrying": client.retryHTTPClient, "plain": client.plainHTTPClient}
 			for name, httpClient := range clients {
 				headers = nil
 				body, err := client.doDoclingRequest(context.Background(), httpClient, http.MethodGet, server.URL, nil)
