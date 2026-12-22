@@ -124,8 +124,8 @@ func main() {
 	mcptools.RegisterGetCitationImage(mcpServer, k8sClient)
 	mcptools.RegisterGetPipelineProcessingStatus(mcpServer, k8sClient, newStatusQuerier)
 
-	if driveSearchOpts, reason := driveSearchOptions(oauthCfg); driveSearchOpts != nil {
-		mcptools.RegisterSearchGoogleDrive(mcpServer, k8sClient, *driveSearchOpts)
+	if reason := driveSearchDisabledReason(oauthCfg); reason == "" {
+		mcptools.RegisterSearchGoogleDrive(mcpServer, k8sClient)
 		slog.Info("Google Drive search enabled")
 	} else {
 		slog.Info("Google Drive search disabled", "reason", reason)
@@ -140,7 +140,7 @@ func main() {
 	// RequireBearerToken hands the go-sdk each request's token and user, so it
 	// binds a session to the user who opened it.
 	protectedMCP := oauthMiddleware.Authenticate(
-		mcpauth.RequireBearerToken(oauthMiddleware.VerifyBearerToken, nil)(mcpHandler))
+		mcpauth.RequireBearerToken(auth.VerifyBearerToken, nil)(mcpHandler))
 	filteredMCP := mcptools.PipelineFilterMiddleware(protectedMCP)
 	mux.Handle("/mcp", filteredMCP)
 	mux.Handle("/mcp/{$}", filteredMCP) // match with trailing slash too
@@ -210,19 +210,18 @@ func main() {
 	slog.Info("MCP server stopped")
 }
 
-// driveSearchOptions returns the settings for the Drive search tool, or nil and
-// the reason it stays switched off.
+// driveSearchDisabledReason returns why the Drive search tool stays switched
+// off, or "" when it can be registered.
 //
 // Drive search runs as a service account that can read the whole corpus, and
 // narrows the results by querying Snowflake as the caller. So the caller's
 // identity decides what comes back, and the tool refuses to exist unless that
 // identity can be trusted. A failure to start the feature, never to degrade it.
-func driveSearchOptions(oauthCfg *auth.OAuthConfig) (*mcptools.DriveSearchOptions, string) {
+func driveSearchDisabledReason(oauthCfg *auth.OAuthConfig) string {
 	if oauthCfg.DisableIntrospection {
-		return nil, "SSO_DISABLE_INTROSPECTION is set, so the caller's identity is an unverified claim"
+		return "SSO_DISABLE_INTROSPECTION is set, so the caller's identity is an unverified claim"
 	}
-
-	return &mcptools.DriveSearchOptions{}, ""
+	return ""
 }
 
 // buildRerankerClient constructs the reranker from the environment. It returns

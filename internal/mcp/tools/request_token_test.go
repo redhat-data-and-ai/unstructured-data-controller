@@ -18,10 +18,10 @@ package tools
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -41,18 +41,27 @@ func (b bearer) RoundTrip(req *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(req)
 }
 
-// TestRequestTokenMiddleware runs a real streamable session, so the go-sdk's
-// session binding and the middleware are tested together.
+// subjectProvider introspects each known token to its subject.
+type subjectProvider map[string]string
+
+func (subjectProvider) BuildAuthURL(string, string) (string, error) { return "", nil }
+func (subjectProvider) ExchangeCode(context.Context, string, string) (*auth.ExternalToken, error) {
+	return nil, nil
+}
+func (subjectProvider) RefreshToken(context.Context, string) (*auth.ExternalToken, error) {
+	return nil, nil
+}
+func (p subjectProvider) IntrospectToken(_ context.Context, token string) (*auth.IntrospectionResponse, error) {
+	subject, ok := p[token]
+	return &auth.IntrospectionResponse{Active: ok, Sub: subject}, nil
+}
+
+// TestRequestTokenMiddleware runs a real streamable session behind the same
+// chain as the server, so Authenticate, the go-sdk's session binding and the
+// middleware are tested together.
 func TestRequestTokenMiddleware(t *testing.T) {
-	users := map[string]string{"alice-1": "alice", "alice-2": "alice", "bob": "bob", "anon": ""}
-	verifier := func(_ context.Context, token string, _ *http.Request) (*mcpauth.TokenInfo, error) {
-		user, ok := users[token]
-		if !ok {
-			return nil, mcpauth.ErrInvalidToken
-		}
-		return &mcpauth.TokenInfo{UserID: user, Expiration: time.Now().Add(time.Hour),
-			Extra: map[string]any{auth.AccessTokenKey: token}}, nil
-	}
+	users := subjectProvider{"alice-1": "alice", "alice-2": "alice", "bob": "bob", "anon": ""}
+	oauthMiddleware := auth.NewMiddleware(users, slog.New(slog.DiscardHandler), false)
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "test"}, nil)
 	server.AddReceivingMiddleware(RequestTokenMiddleware)
@@ -62,7 +71,8 @@ func TestRequestTokenMiddleware(t *testing.T) {
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: token}}}, nil, nil
 		})
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
-	httpServer := httptest.NewServer(mcpauth.RequireBearerToken(verifier, nil)(handler))
+	httpServer := httptest.NewServer(
+		oauthMiddleware.Authenticate(mcpauth.RequireBearerToken(auth.VerifyBearerToken, nil)(handler)))
 	t.Cleanup(httpServer.Close)
 
 	connect := func(t *testing.T, token *string) *mcp.ClientSession {

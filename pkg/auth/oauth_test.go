@@ -419,50 +419,46 @@ func assertJSONErrorResponse(t *testing.T, rr *httptest.ResponseRecorder) {
 	}
 }
 
-// The go-sdk binds a session to TokenInfo.UserID and refuses a TokenInfo with
-// no expiry, so both must be right for every kind of token.
+// VerifyBearerToken hands the go-sdk what Authenticate decided, so the two can
+// never disagree about the same token.
 func TestVerifyBearerToken(t *testing.T) {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	exp := time.Now().Add(10 * time.Minute).Truncate(time.Second)
+	authenticated := func(info *IntrospectionResponse, token string) context.Context {
+		return WithAccessToken(WithTokenInfo(context.Background(), info), token)
+	}
+	pastExp := time.Now().Add(-time.Minute).Unix()
 
 	tests := []struct {
 		name       string
-		resp       *IntrospectionResponse
-		introErr   error
+		ctx        context.Context
 		wantErr    error
 		wantUserID string
-		wantExp    bool
 	}{
 		{
-			name:       "an active token binds the session to its subject and keeps its expiry",
-			resp:       &IntrospectionResponse{Active: true, Sub: "user-123", Exp: exp.Unix()},
+			// A provider clock behind ours can call a token active after its exp.
+			name:       "an authenticated token binds its subject and passes the go-sdk expiry check",
+			ctx:        authenticated(&IntrospectionResponse{Active: true, Sub: "user-123", Exp: pastExp}, "the-token"),
 			wantUserID: "user-123",
-			wantExp:    true,
 		},
 		{
 			// An empty UserID makes the go-sdk skip the binding, so these keep working.
-			name: "a token with no subject or expiry is still accepted",
-			resp: &IntrospectionResponse{Active: true},
+			name: "a token with no subject is accepted with no binding",
+			ctx:  authenticated(&IntrospectionResponse{Active: true}, "the-token"),
 		},
 		{
-			name:    "an inactive token is refused as invalid",
-			resp:    &IntrospectionResponse{Active: false},
+			name:    "a request Authenticate did not accept is refused",
+			ctx:     context.Background(),
 			wantErr: mcpauth.ErrInvalidToken,
 		},
 		{
-			name:     "a validation failure is passed on",
-			introErr: errIntrospectionDown,
-			wantErr:  errIntrospectionDown,
+			name:    "a token other than the one Authenticate accepted is refused",
+			ctx:     authenticated(&IntrospectionResponse{Active: true, Sub: "user-123"}, "another-token"),
+			wantErr: mcpauth.ErrInvalidToken,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			m := NewMiddleware(&mockProvider{introspectFunc: func(context.Context, string) (*IntrospectionResponse, error) {
-				return tt.resp, tt.introErr
-			}}, logger, false)
-
-			info, err := m.VerifyBearerToken(context.Background(), "the-token", nil)
+			info, err := VerifyBearerToken(tt.ctx, "the-token", nil)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 				return
@@ -470,16 +466,10 @@ func TestVerifyBearerToken(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantUserID, info.UserID)
 			assert.Equal(t, "the-token", info.Extra[AccessTokenKey], "tools act with the request's own token")
-			if tt.wantExp {
-				assert.Equal(t, exp, info.Expiration)
-			} else {
-				assert.True(t, info.Expiration.After(time.Now()), "the go-sdk refuses a token without an expiry")
-			}
+			assert.True(t, info.Expiration.After(time.Now()), "Authenticate already judged expiry")
 		})
 	}
 }
-
-var errIntrospectionDown = errors.New("introspection endpoint down")
 
 func TestSubjectOf(t *testing.T) {
 	tests := []struct {

@@ -314,18 +314,6 @@ func (m *Middleware) Authenticate(next http.Handler) http.Handler {
 	})
 }
 
-// TokenIdentifier validates a bearer token and reports who holds it.
-// Middleware implements it.
-type TokenIdentifier interface {
-	Identify(ctx context.Context, token string) (*IntrospectionResponse, error)
-}
-
-// Identify validates a token and returns its introspection result, reusing the
-// middleware's cache so a repeat lookup within one request is free.
-func (m *Middleware) Identify(ctx context.Context, token string) (*IntrospectionResponse, error) {
-	return m.validateToken(ctx, token)
-}
-
 // SubjectOf returns the most stable identifier a provider gave for a token, or
 // "" when it gave none.
 func SubjectOf(resp *IntrospectionResponse) string {
@@ -341,25 +329,19 @@ func SubjectOf(resp *IntrospectionResponse) string {
 // AccessTokenKey is the TokenInfo.Extra key VerifyBearerToken keeps the bearer token under.
 const AccessTokenKey = "access_token"
 
-// VerifyBearerToken is an mcpauth.TokenVerifier over Identify. Its UserID lets
-// the go-sdk refuse a session to anyone but the user who opened it; a token
-// with no subject leaves UserID empty, which skips that check.
-func (m *Middleware) VerifyBearerToken(ctx context.Context, token string, _ *http.Request) (*mcpauth.TokenInfo, error) {
-	info, err := m.Identify(ctx, token)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Active {
+// VerifyBearerToken is an mcpauth.TokenVerifier that reuses what Authenticate
+// stored on the request, so a token is judged once. Its UserID lets the go-sdk
+// refuse a session to anyone but the user who opened it; a token with no
+// subject leaves UserID empty, which skips that check.
+func VerifyBearerToken(ctx context.Context, token string, _ *http.Request) (*mcpauth.TokenInfo, error) {
+	info, ok := TokenInfoFromContext(ctx)
+	if storedToken, _ := AccessTokenFromContext(ctx); !ok || storedToken != token {
 		return nil, mcpauth.ErrInvalidToken
 	}
-	// The go-sdk refuses a token without an expiry, which opaque tokens lack.
-	expiration := time.Now().Add(m.cacheTTL)
-	if info.Exp > 0 {
-		expiration = time.Unix(info.Exp, 0)
-	}
 	return &mcpauth.TokenInfo{
-		UserID:     SubjectOf(info),
-		Expiration: expiration,
+		UserID: SubjectOf(info),
+		// Authenticate has judged expiry; this only satisfies the go-sdk's own check.
+		Expiration: time.Now().Add(time.Minute),
 		Extra:      map[string]any{AccessTokenKey: token},
 	}, nil
 }

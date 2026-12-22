@@ -27,47 +27,34 @@ import (
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/auth"
 )
 
-// Drive search is the one tool with no second gate behind it: it runs as a
-// service account that can read the whole corpus, so the caller's identity is
-// the only thing narrowing results. Each case below is a reason that identity
-// or the group lookup cannot be trusted, and each must switch the tool off
-// rather than weaken it.
 // Drive search runs as a service account that can read the whole corpus and
 // narrows results by querying Snowflake as the caller, so an unverified
 // identity would be an unfiltered search.
-func TestDriveSearchOptions(t *testing.T) {
+func TestDriveSearchDisabledReason(t *testing.T) {
 	tests := []struct {
 		name                 string
 		disableIntrospection bool
-		wantEnabled          bool
 		wantReasonContains   string
 	}{
 		{
-			name:        "introspection on, so the caller is who they claim",
-			wantEnabled: true,
+			name: "introspection on, so the caller is who they claim",
 		},
 		{
 			name:                 "introspection disabled makes the identity unverified",
 			disableIntrospection: true,
-			wantEnabled:          false,
 			wantReasonContains:   "SSO_DISABLE_INTROSPECTION",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			opts, reason := driveSearchOptions(&auth.OAuthConfig{
-				DisableIntrospection: tt.disableIntrospection,
-			})
+			reason := driveSearchDisabledReason(&auth.OAuthConfig{DisableIntrospection: tt.disableIntrospection})
 
-			if !tt.wantEnabled {
-				assert.Nil(t, opts, "tool must stay switched off")
-				assert.Contains(t, reason, tt.wantReasonContains)
+			if tt.wantReasonContains == "" {
+				assert.Empty(t, reason, "tool should be enabled")
 				return
 			}
-
-			require.NotNil(t, opts, "tool should be enabled, got reason: %s", reason)
-			assert.Empty(t, reason)
+			assert.Contains(t, reason, tt.wantReasonContains, "tool must stay switched off")
 		})
 	}
 }

@@ -91,9 +91,6 @@ type DriveSearchResult struct {
 	storedPath string
 }
 
-// DriveSearchOptions configures the search_google_drive tool.
-type DriveSearchOptions struct{}
-
 // rejectedCredentialError answers a Drive failure caused by Google refusing the
 // pipeline's credential itself. Searching again cannot fix that, unlike the
 // generic failures, so the caller is pointed at an administrator instead.
@@ -171,7 +168,7 @@ type driveSearcher interface {
 // corpus, so results are filtered against the caller and the caller never
 // authenticates to Google. That filter is the only access control here, which is
 // why the server refuses to register the tool without token introspection.
-func RegisterSearchGoogleDrive(s *mcp.Server, k8sClient *k8sclient.Client, _ DriveSearchOptions) {
+func RegisterSearchGoogleDrive(s *mcp.Server, k8sClient *k8sclient.Client) {
 	folderTrees := newFolderTreeCache()
 	destinations := newDestinationClients(k8sClient)
 
