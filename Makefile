@@ -152,11 +152,15 @@ ifneq ($(SKIP_CLUSTER_SETUP),true)
 ifneq ($(SKIP_DOCLING_SETUP),true)
 	# Keep Docling cached in Docker across disposable Kind clusters.
 	$(CONTAINER_TOOL) image inspect "$(DOCLING_IMAGE)" >/dev/null 2>&1 || $(CONTAINER_TOOL) pull "$(DOCLING_IMAGE)"
-	# Kind imports all platforms, but Docker may only have the native layers.
-	@set -e; archive=$$(mktemp); trap 'rm -f "$$archive"' EXIT; \
-	platform=$$($(CONTAINER_TOOL) image inspect --format '{{.Os}}/{{.Architecture}}' "$(DOCLING_IMAGE)"); \
-	$(CONTAINER_TOOL) image save --platform "$$platform" -o "$$archive" "$(DOCLING_IMAGE)"; \
-	$(KIND) load image-archive "$$archive" --name "$(KIND_CLUSTER)"
+	# Prefer a native-only archive. Older Docker clients and engines need the standard Kind loader.
+	@archive=$$(mktemp); trap 'rm -f "$$archive"' EXIT; \
+	if $(CONTAINER_TOOL) image save --help | grep -q -- '--platform' && \
+	   platform=$$($(CONTAINER_TOOL) image inspect --format '{{.Os}}/{{.Architecture}}' "$(DOCLING_IMAGE)") && \
+	   $(CONTAINER_TOOL) image save --platform "$$platform" -o "$$archive" "$(DOCLING_IMAGE)"; then \
+		$(KIND) load image-archive "$$archive" --name "$(KIND_CLUSTER)"; \
+	else \
+		$(KIND) load docker-image "$(DOCLING_IMAGE)" --name "$(KIND_CLUSTER)"; \
+	fi
 endif
 	$(KUBECTL) create namespace unstructured-controller-namespace --dry-run=client -o yaml | $(KUBECTL) apply -f -
 endif
