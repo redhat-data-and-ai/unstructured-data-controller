@@ -200,10 +200,10 @@ type DoclingRequestPayload struct {
 }
 
 type Client struct {
-	ClientConfig    *ClientConfig `json:"client_config"`
-	retryHTTPClient *http.Client  // reused across requests for connection pooling
-	pollHTTPClient  *http.Client  // short retry budget, for status polls
-	plainHTTPClient *http.Client  // no retry, for non-idempotent requests like task creation
+	ClientConfig    *ClientConfig     `json:"client_config"`
+	retryHTTPClient httpclient.Client // reused across requests for connection pooling
+	pollHTTPClient  httpclient.Client // short retry budget, for status polls
+	plainHTTPClient httpclient.Client // no retry, for non-idempotent requests like task creation
 }
 
 type DoclingResponse struct {
@@ -322,7 +322,7 @@ func (c *Client) createHTTPRequest(ctx context.Context, method, endpoint string,
 // it retries with the raw key format. This handles docling deployments that
 // expect different auth header formats.
 func (c *Client) sendWithAuthFallback(
-	ctx context.Context, httpClient *http.Client, method, endpoint string, payload []byte,
+	ctx context.Context, httpClient httpclient.Client, method, endpoint string, payload []byte,
 ) (*http.Response, error) {
 	logger := log.FromContext(ctx)
 
@@ -359,7 +359,7 @@ func (c *Client) sendWithAuthFallback(
 // a *DoclingHTTPError for a non-200. Pass c.plainHTTPClient for task-creating
 // POSTs: a retried submit can start a duplicate task that no slot covers and nothing collects.
 func (c *Client) doDoclingRequest(
-	ctx context.Context, httpClient *http.Client, method, endpoint string, payload []byte,
+	ctx context.Context, httpClient httpclient.Client, method, endpoint string, payload []byte,
 ) (io.ReadCloser, error) {
 	logger := log.FromContext(ctx)
 

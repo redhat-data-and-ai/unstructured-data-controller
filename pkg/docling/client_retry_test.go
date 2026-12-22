@@ -196,7 +196,8 @@ func TestRedactEndpoint(t *testing.T) {
 		endpoint string
 		want     string
 	}{
-		{name: "credentials are masked", endpoint: "https://user:secret-token@docling.example/v1/result/x",
+		{ //nolint:gosec // G101: fake credentials to test redaction.
+			name: "credentials are masked", endpoint: "https://user:secret-token@docling.example/v1/result/x",
 			want: "https://user:xxxxx@docling.example/v1/result/x"},
 		{name: "a plain URL is unchanged", endpoint: "https://docling.example/v1/result/x",
 			want: "https://docling.example/v1/result/x"},
@@ -246,7 +247,7 @@ func TestDoDoclingRequestAuthFallback(t *testing.T) {
 			client := NewClientFromURL(&ClientConfig{
 				URL: server.URL, Key: test.key, MaxConcurrentRequests: 1, RetryPolicy: &noRetry,
 			})
-			clients := map[string]*http.Client{"retrying": client.retryHTTPClient, "plain": client.plainHTTPClient}
+			clients := map[string]httpclient.Client{"retrying": client.retryHTTPClient, "plain": client.plainHTTPClient}
 			for name, httpClient := range clients {
 				headers = nil
 				body, err := client.doDoclingRequest(context.Background(), httpClient, http.MethodGet, server.URL, nil)

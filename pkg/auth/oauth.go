@@ -37,7 +37,7 @@ import (
 // OAuthConfig holds OAuth configuration loaded from environment variables.
 type OAuthConfig struct {
 	ClientID             string
-	ClientSecret         string
+	ClientSecret         string `json:"-"` // Kept out of JSON-encoded logs.
 	AuthorizationURL     string
 	TokenURL             string
 	IntrospectionURL     string

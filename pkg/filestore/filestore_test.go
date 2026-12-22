@@ -25,6 +25,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// openTestRoot opens dir as an os.Root that is closed when the test ends.
+func openTestRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, root.Close()) })
+	return root
+}
+
 // onlyEntry fails unless dir holds exactly want, so a stray temporary file shows up.
 func onlyEntry(t *testing.T, dir, want string) {
 	t.Helper()
@@ -42,7 +51,7 @@ func TestWriteFileAtomic(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "converted.json")
 
-		require.NoError(t, writeFileAtomic(path, []byte(`{"ok":true}`)))
+		require.NoError(t, writeFileAtomic(openTestRoot(t, dir), "converted.json", []byte(`{"ok":true}`)))
 
 		data, err := os.ReadFile(path)
 		require.NoError(t, err)
@@ -56,9 +65,9 @@ func TestWriteFileAtomic(t *testing.T) {
 	t.Run("replaces an existing file whole", func(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "converted.json")
-		require.NoError(t, os.WriteFile(path, []byte("an older and much longer body"), 0o644))
+		require.NoError(t, os.WriteFile(path, []byte("an older and much longer body"), 0o600))
 
-		require.NoError(t, writeFileAtomic(path, []byte("new")))
+		require.NoError(t, writeFileAtomic(openTestRoot(t, dir), "converted.json", []byte("new")))
 
 		data, err := os.ReadFile(path)
 		require.NoError(t, err)
@@ -67,7 +76,7 @@ func TestWriteFileAtomic(t *testing.T) {
 	})
 
 	t.Run("a missing directory is an error", func(t *testing.T) {
-		err := writeFileAtomic(filepath.Join(t.TempDir(), "missing", "converted.json"), []byte("x"))
+		err := writeFileAtomic(openTestRoot(t, t.TempDir()), "missing/converted.json", []byte("x"))
 		assert.ErrorIs(t, err, os.ErrNotExist)
 	})
 
@@ -75,9 +84,9 @@ func TestWriteFileAtomic(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "converted.json")
 		// A non-empty directory where the file should go makes the rename fail.
-		require.NoError(t, os.MkdirAll(filepath.Join(path, "occupied"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(path, "occupied"), 0o750))
 
-		require.Error(t, writeFileAtomic(path, []byte("x")))
+		require.Error(t, writeFileAtomic(openTestRoot(t, dir), "converted.json", []byte("x")))
 
 		onlyEntry(t, dir, "converted.json")
 	})

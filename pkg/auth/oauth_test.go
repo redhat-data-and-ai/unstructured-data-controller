@@ -84,7 +84,7 @@ func TestNewGenericProvider_Validation(t *testing.T) {
 	}{
 		{
 			name: "all fields present",
-			cfg: &OAuthConfig{
+			cfg: &OAuthConfig{ //nolint:gosec // G101: placeholder test config.
 				ClientID: "id", ClientSecret: "secret",
 				AuthorizationURL: "https://sso/auth", TokenURL: "https://sso/token",
 				IntrospectionURL: "https://sso/introspect",
@@ -97,7 +97,7 @@ func TestNewGenericProvider_Validation(t *testing.T) {
 		},
 		{
 			name: "missing introspection",
-			cfg: &OAuthConfig{
+			cfg: &OAuthConfig{ //nolint:gosec // G101: placeholder test config.
 				ClientID: "id", ClientSecret: "secret",
 				AuthorizationURL: "https://sso/auth", TokenURL: "https://sso/token",
 			},
@@ -105,7 +105,7 @@ func TestNewGenericProvider_Validation(t *testing.T) {
 		},
 		{
 			name: "missing introspection allowed when disabled",
-			cfg: &OAuthConfig{
+			cfg: &OAuthConfig{ //nolint:gosec // G101: placeholder test config.
 				ClientID: "id", ClientSecret: "secret",
 				AuthorizationURL: "https://sso/auth", TokenURL: "https://sso/token",
 				DisableIntrospection: true,

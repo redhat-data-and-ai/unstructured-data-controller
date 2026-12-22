@@ -91,14 +91,14 @@ type EmbeddingResponse struct {
 type HTTPClientConfig struct {
 	Endpoint   string
 	AuthFormat string
-	APIKey     string
+	APIKey     string `json:"-"` // Kept out of JSON-encoded logs.
 	ModelName  string
 	// RetryPolicy overrides httpclient.DefaultPolicy; nil means the default.
 	RetryPolicy *httpclient.Policy
 }
 
 type HTTPClient struct {
-	Client *http.Client
+	Client httpclient.Client
 	Config *HTTPClientConfig
 }
 

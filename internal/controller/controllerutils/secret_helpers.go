@@ -56,7 +56,7 @@ func AWSConfigFromSecret(ctx context.Context, c client.Client, secretName, names
 }
 
 const (
-	sourceCrawlerGitLabTokenKey = "SOURCE_CRAWLER_GITLAB_TOKEN"
+	sourceCrawlerGitLabTokenKey = "SOURCE_CRAWLER_GITLAB_TOKEN" //nolint:gosec // G101: Secret key name, not a value.
 )
 
 // GitTokenFromSecret reads the git access token from a K8s Secret.

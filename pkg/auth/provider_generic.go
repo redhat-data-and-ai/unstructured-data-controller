@@ -24,6 +24,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/httpclient"
 )
 
 // GenericProvider implements the Provider interface for standard OAuth 2.0 / OIDC
@@ -35,7 +37,7 @@ type GenericProvider struct {
 	authorizationURL string
 	tokenURL         string
 	introspectionURL string
-	httpClient       *http.Client
+	httpClient       httpclient.Client
 }
 
 // NewGenericProvider creates a provider from an OAuthConfig.

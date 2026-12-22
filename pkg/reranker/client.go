@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/httpclient"
 )
 
 const (
@@ -90,12 +92,12 @@ type responseWire struct {
 type HTTPClientConfig struct {
 	Endpoint   string
 	AuthFormat string
-	APIKey     string
+	APIKey     string `json:"-"` // Kept out of JSON-encoded logs.
 	ModelName  string
 }
 
 type HTTPClient struct {
-	Client *http.Client
+	Client httpclient.Client
 	Config *HTTPClientConfig
 }
 

@@ -106,7 +106,7 @@ func TestChunkerFor_RejectsAStrategyWithNoChunker(t *testing.T) {
 func TestChunkerFor_CarriesTheHybridSettings(t *testing.T) {
 	config := operatorv1alpha1.ChunksGeneratorConfig{
 		Strategy: operatorv1alpha1.ChunkingStrategyDoclingHybrid,
-		HybridChunkerConfig: operatorv1alpha1.HybridChunkerConfig{
+		HybridChunkerConfig: operatorv1alpha1.HybridChunkerConfig{ //nolint:gosec // G101: tokenizer path, not a credential.
 			Tokenizer: "/modelcache/tokenizer",
 		},
 	}
@@ -117,7 +117,7 @@ func TestChunkerFor_CarriesTheHybridSettings(t *testing.T) {
 
 	doclingChunker, ok := chunker.(*unstructured.DoclingChunker)
 	require.True(t, ok)
-	assert.Equal(t, docling.ChunkingOptions{
+	assert.Equal(t, docling.ChunkingOptions{ //nolint:gosec // G101: tokenizer path, not a credential.
 		Tokenizer:         "/modelcache/tokenizer",
 		MaxTokens:         operatorv1alpha1.DefaultHybridMaxTokens,
 		IncludeRawText:    true,
@@ -133,13 +133,13 @@ func TestChunkingOptionsFrom(t *testing.T) {
 	}{
 		{
 			name: "every setting is carried across",
-			config: operatorv1alpha1.HybridChunkerConfig{
+			config: operatorv1alpha1.HybridChunkerConfig{ //nolint:gosec // G101: tokenizer path, not a credential.
 				Tokenizer:         "/modelcache/tokenizer",
 				MaxTokens:         2048,
 				IncludeRawText:    boolPointer(true),
 				UseMarkdownTables: boolPointer(true),
 			},
-			want: docling.ChunkingOptions{
+			want: docling.ChunkingOptions{ //nolint:gosec // G101: tokenizer path, not a credential.
 				Tokenizer:         "/modelcache/tokenizer",
 				MaxTokens:         2048,
 				IncludeRawText:    true,
@@ -148,13 +148,13 @@ func TestChunkingOptionsFrom(t *testing.T) {
 		},
 		{
 			name: "an explicit false is honoured",
-			config: operatorv1alpha1.HybridChunkerConfig{
+			config: operatorv1alpha1.HybridChunkerConfig{ //nolint:gosec // G101: tokenizer path, not a credential.
 				Tokenizer:         "/modelcache/tokenizer",
 				MaxTokens:         512,
 				IncludeRawText:    boolPointer(false),
 				UseMarkdownTables: boolPointer(false),
 			},
-			want: docling.ChunkingOptions{
+			want: docling.ChunkingOptions{ //nolint:gosec // G101: tokenizer path, not a credential.
 				Tokenizer:         "/modelcache/tokenizer",
 				MaxTokens:         512,
 				IncludeRawText:    false,
@@ -166,11 +166,11 @@ func TestChunkingOptionsFrom(t *testing.T) {
 			// would return chunks with no text to display and tables
 			// serialised as value triplets, neither of which reports an error.
 			name: "unset flags fall back to their documented default of true",
-			config: operatorv1alpha1.HybridChunkerConfig{
+			config: operatorv1alpha1.HybridChunkerConfig{ //nolint:gosec // G101: tokenizer path, not a credential.
 				Tokenizer: "/modelcache/tokenizer",
 				MaxTokens: 2048,
 			},
-			want: docling.ChunkingOptions{
+			want: docling.ChunkingOptions{ //nolint:gosec // G101: tokenizer path, not a credential.
 				Tokenizer:         "/modelcache/tokenizer",
 				MaxTokens:         2048,
 				IncludeRawText:    true,
@@ -195,13 +195,13 @@ func TestChunkingOptionsFrom(t *testing.T) {
 func TestChunkingOptionsFrom_DefaultedConfig(t *testing.T) {
 	config := operatorv1alpha1.ChunksGeneratorConfig{
 		Strategy: operatorv1alpha1.ChunkingStrategyDoclingHybrid,
-		HybridChunkerConfig: operatorv1alpha1.HybridChunkerConfig{
+		HybridChunkerConfig: operatorv1alpha1.HybridChunkerConfig{ //nolint:gosec // G101: tokenizer path, not a credential.
 			Tokenizer: "/modelcache/tokenizer",
 		},
 	}
 	config.SetDefaults()
 
-	assert.Equal(t, docling.ChunkingOptions{
+	assert.Equal(t, docling.ChunkingOptions{ //nolint:gosec // G101: tokenizer path, not a credential.
 		Tokenizer:         "/modelcache/tokenizer",
 		MaxTokens:         operatorv1alpha1.DefaultHybridMaxTokens,
 		IncludeRawText:    true,

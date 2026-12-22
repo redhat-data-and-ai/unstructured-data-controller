@@ -88,11 +88,11 @@ func (c *Credential) Type() option.CredentialsType {
 type credentialFields struct {
 	Type         string `json:"type"`
 	ClientEmail  string `json:"client_email"`
-	PrivateKey   string `json:"private_key"`
+	PrivateKey   string `json:"private_key"` //nolint:gosec // G117: decoded from credential JSON, never marshaled.
 	TokenURI     string `json:"token_uri"`
 	ClientID     string `json:"client_id"`
-	ClientSecret string `json:"client_secret"`
-	RefreshToken string `json:"refresh_token"`
+	ClientSecret string `json:"client_secret"` //nolint:gosec // G117: decoded from credential JSON, never marshaled.
+	RefreshToken string `json:"refresh_token"` //nolint:gosec // G117: decoded from credential JSON, never marshaled.
 }
 
 // ParseCredential checks that raw is credential JSON of type want and carries
