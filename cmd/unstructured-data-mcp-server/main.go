@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	mcproutes "github.com/redhat-data-and-ai/unstructured-data-controller/internal/mcp/routes"
@@ -112,12 +113,10 @@ func main() {
 			"note", "a token revoked before it expires stays accepted; use introspection in production")
 	}
 
-	// Built before the tools because tool calls need it to confirm a request
-	// belongs to the session it arrived on.
 	oauthMiddleware := auth.NewMiddleware(provider, slog.Default(), oauthCfg.DisableIntrospection,
 		middlewareOpts...)
 	oauthServer := auth.NewOAuthServer(provider, oauthCfg.CallbackURL, oauthStore, slog.Default())
-	mcpServer.AddReceivingMiddleware(mcptools.SessionTokenMiddleware(oauthMiddleware))
+	mcpServer.AddReceivingMiddleware(mcptools.RequestTokenMiddleware)
 
 	mcptools.RegisterListPipelines(mcpServer, k8sClient)
 	mcptools.RegisterGetChunksForEmbeddings(mcpServer, k8sClient, embeddingClient, rerankerClient, rerankerPoolDepth)
@@ -125,7 +124,7 @@ func main() {
 	mcptools.RegisterGetCitationImage(mcpServer, k8sClient)
 	mcptools.RegisterGetPipelineProcessingStatus(mcpServer, k8sClient, newStatusQuerier)
 
-	if driveSearchOpts, reason := driveSearchOptions(oauthCfg, oauthMiddleware); driveSearchOpts != nil {
+	if driveSearchOpts, reason := driveSearchOptions(oauthCfg); driveSearchOpts != nil {
 		mcptools.RegisterSearchGoogleDrive(mcpServer, k8sClient, *driveSearchOpts)
 		slog.Info("Google Drive search enabled")
 	} else {
@@ -138,7 +137,10 @@ func main() {
 	)
 
 	mux := http.NewServeMux()
-	protectedMCP := oauthMiddleware.Authenticate(mcpHandler)
+	// RequireBearerToken hands the go-sdk each request's token and user, so it
+	// binds a session to the user who opened it.
+	protectedMCP := oauthMiddleware.Authenticate(
+		mcpauth.RequireBearerToken(oauthMiddleware.VerifyBearerToken, nil)(mcpHandler))
 	filteredMCP := mcptools.PipelineFilterMiddleware(protectedMCP)
 	mux.Handle("/mcp", filteredMCP)
 	mux.Handle("/mcp/{$}", filteredMCP) // match with trailing slash too
@@ -215,15 +217,12 @@ func main() {
 // narrows the results by querying Snowflake as the caller. So the caller's
 // identity decides what comes back, and the tool refuses to exist unless that
 // identity can be trusted. A failure to start the feature, never to degrade it.
-func driveSearchOptions(
-	oauthCfg *auth.OAuthConfig,
-	identifier auth.TokenIdentifier,
-) (*mcptools.DriveSearchOptions, string) {
+func driveSearchOptions(oauthCfg *auth.OAuthConfig) (*mcptools.DriveSearchOptions, string) {
 	if oauthCfg.DisableIntrospection {
 		return nil, "SSO_DISABLE_INTROSPECTION is set, so the caller's identity is an unverified claim"
 	}
 
-	return &mcptools.DriveSearchOptions{Identifier: identifier}, ""
+	return &mcptools.DriveSearchOptions{}, ""
 }
 
 // buildRerankerClient constructs the reranker from the environment. It returns

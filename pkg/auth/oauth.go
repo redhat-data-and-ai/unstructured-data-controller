@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 )
 
 // OAuthConfig holds OAuth configuration loaded from environment variables.
@@ -313,10 +314,6 @@ func (m *Middleware) Authenticate(next http.Handler) http.Handler {
 	})
 }
 
-// ErrSessionUserMismatch means a request arrived on an MCP session that was
-// opened by a different bearer token.
-var ErrSessionUserMismatch = errors.New("request token does not match the session it arrived on")
-
 // TokenIdentifier validates a bearer token and reports who holds it.
 // Middleware implements it.
 type TokenIdentifier interface {
@@ -341,39 +338,30 @@ func SubjectOf(resp *IntrospectionResponse) string {
 	return resp.Username
 }
 
-// CheckRequestMatchesSession reports whether this request was sent by the same
-// caller who opened the session, and returns the request's own bearer token.
-//
-// The session's context is used only for who opened it; the token always comes
-// from the request, since a refresh replaces it mid-session. Returns
-// ErrSessionUserMismatch otherwise, and never returns a token alongside an error.
-func CheckRequestMatchesSession(
-	ctx context.Context, requestHeader http.Header, identifier TokenIdentifier,
-) (string, error) {
-	sessionInfo, ok := TokenInfoFromContext(ctx)
-	if !ok || identifier == nil || requestHeader == nil {
-		return "", ErrSessionUserMismatch
-	}
-	sessionSubject := SubjectOf(sessionInfo)
-	if sessionSubject == "" {
-		return "", fmt.Errorf("%w: the session's token carries no subject", ErrSessionUserMismatch)
-	}
+// AccessTokenKey is the TokenInfo.Extra key VerifyBearerToken keeps the bearer token under.
+const AccessTokenKey = "access_token"
 
-	requestToken, err := bearerTokenFromHeader(requestHeader.Get("Authorization"))
+// VerifyBearerToken is an mcpauth.TokenVerifier over Identify. Its UserID lets
+// the go-sdk refuse a session to anyone but the user who opened it; a token
+// with no subject leaves UserID empty, which skips that check.
+func (m *Middleware) VerifyBearerToken(ctx context.Context, token string, _ *http.Request) (*mcpauth.TokenInfo, error) {
+	info, err := m.Identify(ctx, token)
 	if err != nil {
-		return "", ErrSessionUserMismatch
+		return nil, err
 	}
-	requestInfo, err := identifier.Identify(ctx, requestToken)
-	if err != nil {
-		return "", fmt.Errorf("%w: validating the request token: %w", ErrSessionUserMismatch, err)
+	if !info.Active {
+		return nil, mcpauth.ErrInvalidToken
 	}
-	if requestInfo == nil || !requestInfo.Active {
-		return "", fmt.Errorf("%w: the request's token is not active", ErrSessionUserMismatch)
+	// The go-sdk refuses a token without an expiry, which opaque tokens lack.
+	expiration := time.Now().Add(m.cacheTTL)
+	if info.Exp > 0 {
+		expiration = time.Unix(info.Exp, 0)
 	}
-	if SubjectOf(requestInfo) != sessionSubject {
-		return "", ErrSessionUserMismatch
-	}
-	return requestToken, nil
+	return &mcpauth.TokenInfo{
+		UserID:     SubjectOf(info),
+		Expiration: expiration,
+		Extra:      map[string]any{AccessTokenKey: token},
+	}, nil
 }
 
 // validateToken checks the cache first, then delegates to the Provider.

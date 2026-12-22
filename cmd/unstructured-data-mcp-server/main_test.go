@@ -17,7 +17,6 @@ limitations under the License.
 package main
 
 import (
-	"context"
 	"strconv"
 	"testing"
 
@@ -33,14 +32,6 @@ import (
 // the only thing narrowing results. Each case below is a reason that identity
 // or the group lookup cannot be trusted, and each must switch the tool off
 // rather than weaken it.
-// stubIdentifier stands in for the middleware, which these cases do not
-// exercise: they only check whether the tool registers at all.
-type stubIdentifier struct{}
-
-func (stubIdentifier) Identify(_ context.Context, _ string) (*auth.IntrospectionResponse, error) {
-	return &auth.IntrospectionResponse{Active: true, Sub: "someone"}, nil
-}
-
 // Drive search runs as a service account that can read the whole corpus and
 // narrows results by querying Snowflake as the caller, so an unverified
 // identity would be an unfiltered search.
@@ -67,7 +58,7 @@ func TestDriveSearchOptions(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			opts, reason := driveSearchOptions(&auth.OAuthConfig{
 				DisableIntrospection: tt.disableIntrospection,
-			}, stubIdentifier{})
+			})
 
 			if !tt.wantEnabled {
 				assert.Nil(t, opts, "tool must stay switched off")
@@ -77,7 +68,6 @@ func TestDriveSearchOptions(t *testing.T) {
 
 			require.NotNil(t, opts, "tool should be enabled, got reason: %s", reason)
 			assert.Empty(t, reason)
-			assert.NotNil(t, opts.Identifier, "the session check cannot be optional")
 		})
 	}
 }
