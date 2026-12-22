@@ -120,6 +120,10 @@ func main() {
 
 	mcptools.RegisterListPipelines(mcpServer, k8sClient)
 	mcptools.RegisterGetChunksForEmbeddings(mcpServer, k8sClient, embeddingClient, rerankerClient, rerankerPoolDepth)
+	if err := mcptools.RegisterSearchChunks(mcpServer, k8sClient, embeddingClient); err != nil {
+		slog.Error("failed to register search_chunks", "error", err)
+		os.Exit(1)
+	}
 	mcptools.RegisterGetProcessedDocument(mcpServer, k8sClient)
 	mcptools.RegisterGetCitationImage(mcpServer, k8sClient)
 	mcptools.RegisterGetPipelineProcessingStatus(mcpServer, k8sClient, newStatusQuerier)

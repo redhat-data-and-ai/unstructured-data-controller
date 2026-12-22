@@ -30,12 +30,13 @@ import (
 // thing. A column with no tagged field is read and dropped in silence, and a
 // tagged field with no column is never populated, so both directions matter.
 //
-// Score is excluded: the query computes it rather than reading it.
+// Computed columns are excluded: queries derive them rather than reading them.
 func TestChunkColumnsMatchTheStruct(t *testing.T) {
+	computed := map[string]bool{"score": true, "keyword_matches": true, "total_matches": true, "chunk_key": true}
 	tagged := map[string]bool{}
 	resultType := reflect.TypeOf(ChunkResult{})
 	for i := range resultType.NumField() {
-		if tag := resultType.Field(i).Tag.Get("db"); tag != "" && tag != "score" {
+		if tag := resultType.Field(i).Tag.Get("db"); tag != "" && !computed[tag] {
 			tagged[strings.ToLower(tag)] = true
 		}
 	}

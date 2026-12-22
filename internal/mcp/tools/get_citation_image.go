@@ -33,7 +33,6 @@ import (
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/auth"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/awsclienthandler"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/docling"
@@ -44,8 +43,8 @@ import (
 )
 
 type getCitationImageArgs struct {
-	PipelineName string `json:"pipeline_name" jsonschema:"Name of the UnstructuredDataPipeline the chunk came from. Use the same value passed to get_chunks_for_embeddings."`
-	ChunkID      string `json:"chunk_id" jsonschema:"The chunk_id of a chunk returned by get_chunks_for_embeddings."`
+	PipelineName string `json:"pipeline_name" jsonschema:"Name of the UnstructuredDataPipeline the chunk came from. Use the same value passed to search_chunks or get_chunks_for_embeddings."`
+	ChunkID      string `json:"chunk_id" jsonschema:"The chunk_id of a chunk returned by search_chunks or get_chunks_for_embeddings."`
 	// Mode selects the shape of the response. Defaults to modeHighlight when
 	// omitted, so a caller that does not care gets the chunk in context.
 	Mode string `json:"mode,omitempty" jsonschema:"One of \"highlight\" or \"crop\". \"highlight\" (the default) returns one full page image per cited page, with every cited region on it marked in yellow inside a dotted black outline, so the reader sees the chunk in context. \"crop\" returns one cropped image per cited region of the chunk, with no surrounding page."`
@@ -207,7 +206,7 @@ Always set mode explicitly, to either "highlight" or "crop". These are two views
   - "highlight" (the default if you omit mode) returns the full page with each cited region marked in yellow inside a dotted black outline. Use it to show the reader where on the page an answer came from. One image per page the chunk covers, so a chunk spanning a page break returns two.
   - "crop" returns only the cited regions, cut out with no surrounding page. Use it when the reader only needs the cited text itself. One image per region, so a chunk covering several blocks on one page returns several.
 
-Use this after get_chunks_for_embeddings has given you a chunk_id.
+Use this after search_chunks or get_chunks_for_embeddings has given you a chunk_id.
 Not every chunk has one. Only PDFs and images have pages to render, so a chunk from a spreadsheet or a web page has text and no picture, and the tool says so rather than failing.
 On error: report the exact error to the user and STOP. Do NOT retry with other pipelines or other chunk ids.`,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args getCitationImageArgs) (*mcp.CallToolResult, any, error) {
@@ -222,7 +221,7 @@ On error: report the exact error to the user and STOP. Do NOT retry with other p
 
 		if args.PipelineName == "" || args.ChunkID == "" {
 			return toolError(log, "missing required parameters", nil,
-				"Error: pipeline_name and chunk_id are required. Call get_chunks_for_embeddings first."), nil, nil
+				"Error: pipeline_name and chunk_id are required. Call search_chunks first."), nil, nil
 		}
 
 		mode, modeErr := citationMode(args.Mode)
@@ -259,24 +258,32 @@ On error: report the exact error to the user and STOP. Do NOT retry with other p
 		// step failed: the allow-list above already decided this caller may
 		// ask about this pipeline, so a configuration fault is theirs to see.
 		// Only the chunk itself is hidden, below.
-		qc, err := k8sClient.GetPipelineQueryConfig(ctx, args.PipelineName,
-			operatorv1alpha1.StageTypeVectorEmbeddingsGenerator)
+		configs, err := k8sClient.GetPipelineSearchQueryConfigs(ctx, args.PipelineName)
 		if err != nil {
 			return toolError(log, "failed to get pipeline query config", err,
-				fmt.Sprintf("Error: could not resolve pipeline %q.", args.PipelineName)), nil, nil
+				resolveErrorMessage(err, args.PipelineName)), nil, nil
 		}
-		if qc.Database == "" || qc.Schema == "" || qc.Table == "" {
-			return toolError(log, "pipeline query config has empty fields",
-				fmt.Errorf("database %q, schema %q, table %q", qc.Database, qc.Schema, qc.Table),
+		embeddingsTable, err := snowflakeTable(&configs.Embeddings)
+		if err != nil {
+			return toolError(log, "pipeline query config has empty fields", err,
 				fmt.Sprintf("Error: pipeline %q has incomplete Snowflake query configuration",
 					args.PipelineName)), nil, nil
+		}
+		var chunksTable *snowflake.Table
+		if configs.Chunks != nil {
+			table, tableErr := snowflakeTable(configs.Chunks)
+			if tableErr != nil {
+				return toolError(log, "pipeline chunks query config has empty fields", tableErr,
+					fmt.Sprintf("Error: pipeline %q has incomplete Snowflake query configuration",
+						args.PipelineName)), nil, nil
+			}
+			chunksTable = &table
 		}
 
 		// The authorization check. Runs as the caller, so a chunk their row
 		// access policy hides simply is not there.
-		chunk, err := snowflake.GetChunkByID(ctx, oauthToken,
-			strings.ToUpper(strings.ReplaceAll(qc.Database, "-", "_")),
-			strings.ToUpper(qc.Schema), strings.ToUpper(qc.Table), args.ChunkID)
+		chunk, err := findCitationChunk(ctx, snowflakeChunkLookup{oauthToken: oauthToken},
+			embeddingsTable, chunksTable, args.ChunkID)
 		if err != nil {
 			// A failed query is not an absent chunk. Reporting it as one would
 			// have the model stop and tell the user their citation does not
@@ -500,6 +507,50 @@ func pageList(pages []citedPage) string {
 		numbers[i] = fmt.Sprintf("%d", page.pageNo)
 	}
 	return strings.Join(numbers, ", ")
+}
+
+// chunkLookup finds one chunk by ID as the caller; an interface so the order
+// of lookups can be tested without a warehouse.
+type chunkLookup interface {
+	inEmbeddings(ctx context.Context, table snowflake.Table, chunkID string) (*snowflake.ChunkResult, error)
+	inChunks(ctx context.Context, table snowflake.Table, chunkID string) (*snowflake.ChunkResult, error)
+}
+
+type snowflakeChunkLookup struct {
+	oauthToken string
+}
+
+func (l snowflakeChunkLookup) inEmbeddings(
+	ctx context.Context, table snowflake.Table, chunkID string,
+) (*snowflake.ChunkResult, error) {
+	return snowflake.GetChunkByID(ctx, l.oauthToken, table.Database, table.Schema, table.Name, chunkID)
+}
+
+func (l snowflakeChunkLookup) inChunks(
+	ctx context.Context, table snowflake.Table, chunkID string,
+) (*snowflake.ChunkResult, error) {
+	return snowflake.GetChunkByIDInChunksView(ctx, l.oauthToken, table.Database, table.Schema, table.Name, chunkID)
+}
+
+// findCitationChunk looks a chunk up in the embeddings view, then in the chunks
+// view when there is one. Keyword search returns chunks the embedding model
+// refused or has not reached yet, and only the chunks view holds those. Returns
+// nil when neither has a row the caller can see.
+func findCitationChunk(
+	ctx context.Context, lookup chunkLookup, embeddings snowflake.Table, chunks *snowflake.Table, chunkID string,
+) (*snowflake.ChunkResult, error) {
+	chunk, err := lookup.inEmbeddings(ctx, embeddings, chunkID)
+	if err != nil {
+		return nil, fmt.Errorf("looking up chunk in the embeddings view: %w", err)
+	}
+	if chunk != nil || chunks == nil {
+		return chunk, nil
+	}
+	chunk, err = lookup.inChunks(ctx, *chunks, chunkID)
+	if err != nil {
+		return nil, fmt.Errorf("looking up chunk in the chunks view: %w", err)
+	}
+	return chunk, nil
 }
 
 // toolError logs the failure with its cause and renders the message the
