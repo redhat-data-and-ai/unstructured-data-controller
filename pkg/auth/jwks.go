@@ -18,14 +18,30 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/golang-jwt/jwt/v5"
 )
 
-// JWKSVerifier validates JWT access tokens against the issuer's published
+// Google sometimes issues tokens with iss missing the scheme.
+const (
+	googleIssuer         = "https://accounts.google.com"
+	googleIssuerNoScheme = "accounts.google.com"
+)
+
+// JWKSIssuer pairs an issuer with the URL publishing its signing keys.
+type JWKSIssuer struct {
+	// Issuer is the exact "iss" a token signed by these keys must carry.
+	Issuer string
+	// JWKSURL publishes the issuer's JSON Web Key Set.
+	JWKSURL string
+}
+
+// JWKSVerifier validates JWT access tokens against their issuer's published
 // signing keys, for deployments whose identity provider does not offer token
 // introspection.
 //
@@ -33,11 +49,11 @@ import (
 // Unlike introspection this is an offline check, so a token revoked before its
 // expiry still verifies until it expires.
 type JWKSVerifier struct {
-	verifier *oidc.IDTokenVerifier
+	verifiers map[string]*oidc.IDTokenVerifier
 }
 
-// NewJWKSVerifier returns a verifier for tokens issued by issuer and signed
-// with the keys published at jwksURL.
+// NewJWKSVerifier returns a verifier that accepts a token signed by any one of
+// issuers. It returns an error when issuers is empty or names an issuer twice.
 //
 // Keys are fetched lazily, cached, and refetched when a token names one that
 // is not held, so an issuer rotating its keys needs no restart here. Passing a
@@ -46,7 +62,10 @@ type JWKSVerifier struct {
 // A redirect to a plaintext endpoint is refused whatever client is given,
 // because a key fetched over http can be swapped in flight by anyone on the
 // path, and a swapped key forges every identity this server trusts.
-func NewJWKSVerifier(jwksURL, issuer string, httpClient *http.Client) *JWKSVerifier {
+func NewJWKSVerifier(issuers []JWKSIssuer, httpClient *http.Client) (*JWKSVerifier, error) {
+	if len(issuers) == 0 {
+		return nil, errors.New("no JWKS issuers configured")
+	}
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 10 * time.Second}
 	}
@@ -60,18 +79,24 @@ func NewJWKSVerifier(jwksURL, issuer string, httpClient *http.Client) *JWKSVerif
 	// every later request without keys.
 	keyCtx := oidc.ClientContext(context.Background(), &guarded)
 
-	return &JWKSVerifier{
-		verifier: oidc.NewVerifier(issuer, oidc.NewRemoteKeySet(keyCtx, jwksURL), &oidc.Config{
-			// Named explicitly so the algorithm in the token header can never
-			// select the verifier: "none" and an HS256 token signed with the
-			// public key are both refused.
-			SupportedSigningAlgs: []string{oidc.RS256},
-			// These tokens are access tokens for other resources as well, so
-			// their audience is not this server. Identity comes from the
-			// subject, and what that subject may read is decided downstream.
-			SkipClientIDCheck: true,
-		}),
+	verifiers := make(map[string]*oidc.IDTokenVerifier, len(issuers))
+	for _, issuer := range issuers {
+		if _, duplicate := verifiers[issuer.Issuer]; duplicate {
+			return nil, fmt.Errorf("issuer %q is configured more than once", issuer.Issuer)
+		}
+		verifiers[issuer.Issuer] = oidc.NewVerifier(issuer.Issuer,
+			oidc.NewRemoteKeySet(keyCtx, issuer.JWKSURL), &oidc.Config{
+				// Named explicitly so the algorithm in the token header can never
+				// select the verifier: "none" and an HS256 token signed with the
+				// public key are both refused.
+				SupportedSigningAlgs: []string{oidc.RS256},
+				// These tokens are access tokens for other resources as well, so
+				// their audience is not this server. Identity comes from the
+				// subject, and what that subject may read is decided downstream.
+				SkipClientIDCheck: true,
+			})
 	}
+	return &JWKSVerifier{verifiers: verifiers}, nil
 }
 
 // Verify checks the token and returns the same shape introspection would, so
@@ -81,7 +106,24 @@ func NewJWKSVerifier(jwksURL, issuer string, httpClient *http.Client) *JWKSVerif
 // Middleware.validateUncached, which treats it as an inactive token rather
 // than a server fault, so a bad token reads as a refusal.
 func (v *JWKSVerifier) Verify(ctx context.Context, token string) (*IntrospectionResponse, error) {
-	idToken, err := v.verifier.Verify(ctx, token)
+	// The unverified issuer only picks which keys to try; the chosen verifier
+	// still checks iss. go-oidc checks the signature before the issuer, so
+	// trying every verifier would fetch each key set for every token.
+	var unverified jwt.RegisteredClaims
+	if _, _, err := jwt.NewParser().ParseUnverified(token, &unverified); err != nil {
+		return nil, fmt.Errorf("parsing token: %w", err)
+	}
+	verifier, ok := v.verifiers[unverified.Issuer]
+	if !ok && unverified.Issuer == googleIssuerNoScheme {
+		// go-oidc accepts this spelling for the Google issuer; route it there so
+		// the lookup is no stricter than the verifier it fronts.
+		verifier, ok = v.verifiers[googleIssuer]
+	}
+	if !ok {
+		return nil, fmt.Errorf("token issuer %q is not trusted", unverified.Issuer)
+	}
+
+	idToken, err := verifier.Verify(ctx, token)
 	if err != nil {
 		return nil, fmt.Errorf("verifying token: %w", err)
 	}
