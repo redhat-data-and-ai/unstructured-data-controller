@@ -221,12 +221,8 @@ func (s *S3BucketSource) storeFile(ctx context.Context, fs objectStore, file *Ra
 			return false, err
 		}
 
-		data, err := io.ReadAll(objectOutput.Body)
+		err = errors.Join(fs.StoreFrom(ctx, filePath, objectOutput.Body), objectOutput.Body.Close())
 		if err != nil {
-			logger.Error(err, "failed to read object from S3", "file", filePath)
-			return false, err
-		}
-		if err = fs.Store(ctx, filePath, data); err != nil {
 			logger.Error(err, "failed to store file in filestore", "file", filePath)
 			return false, err
 		}
