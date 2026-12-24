@@ -14,7 +14,11 @@ root. It explains what matters here and why. Its questions are starting points,
 not a complete list: use your own judgment about what else could go wrong.
 
 Judge whether docs, samples and MCP tool descriptions match what the code now
-does.
+does. Also flag deployment- or organization-specific values in samples, docs,
+tests, comments and MCP tool descriptions: real hostnames other than
+example.com, localhost or public services, real bucket names, folder IDs and
+account identifiers, personal or fork container registries, ticket references,
+and internal team or product names. Ask for placeholders instead.
 
 Fail when you find a Blocking or Should fix problem of this kind (see "Say how
 much it matters" in REVIEW.md) that this pull request introduces or makes worse,

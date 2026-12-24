@@ -430,6 +430,11 @@ them to users. They must match what the code does.
 - Does a tool's description or summary match its payload, in the same units? Does
   an error message steer a model to a sensible next step rather than a dead end?
 - Are upgrade effects that operators need to know about called out?
+- Do samples, tests, docs, comments and tool descriptions use placeholders
+  (`example.com`, `my-bucket`, `YOUR_FOLDER_ID`, generic globs) rather than
+  deployment-specific values: real hostnames, bucket names, folder or account
+  IDs, personal or fork image registries, ticket references, or internal team
+  and product names?
 
 ## 19. Operability and portability
 

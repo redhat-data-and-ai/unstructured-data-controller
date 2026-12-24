@@ -46,6 +46,7 @@ What a review looks for lives in `REVIEW.md` at the repository root. `/code-revi
 - Be concise in code. Don't over-engineer - add just what's needed, nothing more. No premature abstractions, no speculative features, no unnecessary layers.
 - PRs do one thing. Keep PRs tightly scoped - no scope creep, no unrelated refactors, no drive-by cleanups mixed with feature work.
 - This is an open source project. Code, docs, and APIs should be usable by anyone - no assumptions about internal tooling, environments, or proprietary systems. Keep things generic and well-documented.
+- Use placeholders in samples, tests, docs, comments and MCP tool descriptions: `example.com` hosts, `my-bucket`, `YOUR_FOLDER_ID`, generic globs. Never real hostnames, bucket names, folder or account IDs, personal or fork image registries, ticket references, or internal team and product names.
 - Never commit secrets, API keys, tokens, passwords, or internal company information in code, commits, or PRs.
 
 ## Do Not
