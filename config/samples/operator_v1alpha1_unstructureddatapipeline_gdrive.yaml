@@ -67,7 +67,7 @@ spec:
       dependsOn:
         - name: chunk
       vectorEmbeddingsGeneratorConfig:
-        modelName: nomic-ai/nomic-embed-text-v1.5
+        modelName: nomic-embed-text-v1.5
     - name: sync
       type: DestinationSyncer
       dependsOn:
