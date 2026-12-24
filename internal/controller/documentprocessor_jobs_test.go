@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -239,6 +240,51 @@ func TestGiveUpOnConversion(t *testing.T) {
 			assert.Equal(t, test.wantCount, documentProcessorCR.Status.FilesProcessed)
 			assert.True(t, documentProcessorCR.IsFilePermanentlyFailing("a.pdf"))
 			assert.Nil(t, documentProcessorCR.GetJobByFilePath("a.pdf"))
+		})
+	}
+}
+
+func TestProcessDocuments(t *testing.T) {
+	conversionFailed := errors.New("conversion failed")
+	tests := []struct {
+		name          string
+		results       map[string]error
+		wantProcessed []string
+		wantErrors    []error
+		wantFull      bool
+	}{
+		{
+			name:          "visits every file when docling has room",
+			results:       map[string]error{},
+			wantProcessed: []string{"a.pdf", "b.pdf", "c.pdf"},
+		},
+		{
+			name:          "keeps going past a failed file",
+			results:       map[string]error{"a.pdf": conversionFailed},
+			wantProcessed: []string{"a.pdf", "b.pdf", "c.pdf"},
+			wantErrors:    []error{conversionFailed},
+		},
+		{
+			name:          "stops at the first file docling has no slot for",
+			results:       map[string]error{"a.pdf": conversionFailed, "b.pdf": docling.ErrSemaphoreUnavailable},
+			wantProcessed: []string{"a.pdf", "b.pdf"},
+			wantErrors:    []error{conversionFailed},
+			wantFull:      true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var processed []string
+			gotErrors, gotFull := processDocuments(context.Background(), []string{"a.pdf", "b.pdf", "c.pdf"},
+				func(rawFilePath string) error {
+					processed = append(processed, rawFilePath)
+					return test.results[rawFilePath]
+				})
+
+			assert.Equal(t, test.wantProcessed, processed)
+			assert.Equal(t, test.wantErrors, gotErrors)
+			assert.Equal(t, test.wantFull, gotFull)
 		})
 	}
 }
