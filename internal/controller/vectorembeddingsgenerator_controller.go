@@ -289,7 +289,7 @@ func processChunkedFile(ctx context.Context, chunksFilePath string, vectorEmbedd
 	switch modelName {
 	case "gemini-embedding-2":
 		encodingFormat = vegConfig.GeminiEmbedding2Config.EncodingFormat
-	case "nomic-ai/nomic-embed-text-v1.5":
+	case "nomic-embed-text-v1.5":
 		encodingFormat = vegConfig.NomicEmbedTextV15Config.EncodingFormat
 	default:
 		return false, fmt.Errorf("unsupported model for encoding format: %s", modelName)
