@@ -38,7 +38,7 @@ type EmbeddingProvider string
 
 const (
 	VectorEmbeddingGenerationConditionType = "VectorEmbeddingGenerationReady"
-	DefaultEmbeddingModelName              = "nomic-ai/nomic-embed-text-v1.5"
+	DefaultEmbeddingModelName              = "nomic-embed-text-v1.5"
 	DefaultEmbeddingBatchSize              = 1000
 )
 
