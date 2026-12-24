@@ -298,7 +298,7 @@ Failures are returned as a tool result with `isError: true` and a plain-text mes
 
 ### Glob patterns
 
-`file_path_filter` takes a glob where `*` matches any sequence of characters, including `/`. It is translated to a SQL `LIKE` pattern against `FILE_ID`, with literal `%` and `_` escaped first. Examples: `*/README.md`, `repo-name/docs/*`, `*/aemv2/*`.
+`file_path_filter` takes a glob where `*` matches any sequence of characters, including `/`. It is translated to a SQL `LIKE` pattern against `FILE_ID`, with literal `%` and `_` escaped first. Examples: `*/README.md`, `repo-name/docs/*`, `*/reports/*`.
 
 ### `list_unstructured_data_pipelines_for_user`
 
@@ -563,7 +563,7 @@ An empty result can mean the caller has no access rather than that nothing match
 
 The search runs as the Google account the pipeline crawls with, the one its `credentialsFrom` names, which can read the whole corpus. Drive is asked what matches; Snowflake is asked who may see it. The caller never authenticates to Google.
 
-Access is decided by querying the crawl table as the caller, with their own Red Hat SSO token, so the row access policy over that table drops the files they may not read. That is the same gate every other tool in this server answers to, which is why search cannot be offered for a pipeline whose crawler stage has no `queryConfig.snowflake`. An error from that query is never read as "no results": a caller is shown nothing rather than something unchecked.
+Access is decided by querying the crawl table as the caller, with their own SSO token, so the row access policy over that table drops the files they may not read. That is the same gate every other tool in this server answers to, which is why search cannot be offered for a pipeline whose crawler stage has no `queryConfig.snowflake`. An error from that query is never read as "no results": a caller is shown nothing rather than something unchecked.
 
 Because the decision comes from rows written at crawl time, a permission revoked in Drive keeps working until the next crawl refreshes them. The reverse holds too: a file uploaded since the last crawl is found by Drive, has no row yet, and so does not appear.
 

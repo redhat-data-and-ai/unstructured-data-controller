@@ -1,7 +1,7 @@
 apiVersion: operator.dataverse.redhat.com/v1alpha1
 kind: UnstructuredDataPipeline
 metadata:
-  name: gitlab-test-final
+  name: git-pipeline
 spec:
   description: "Pipeline for crawling markdown files from a Git repository"
   secretRef: pipeline-secret
@@ -13,14 +13,14 @@ spec:
         gitConfig:
           provider: gitlab
           repos:
-            - repo: https://gitlab.com/
-              name: test-operator-final
+            - repo: https://gitlab.com/example-group/example-repo
+              name: example-repo
               description: "Unstructured data controller documentation"
               revision: main
               fileFormats: ["md"]
               paths:
                 - README.md
-                - "! commnet"
+                - "!CHANGELOG.md"
                 # - "!vendor/**"
                 # - "!node_modules/**"
     - name: convert
@@ -55,5 +55,5 @@ spec:
       destinationSyncerConfig:
         type: s3
         s3DestinationConfig:
-          bucket: dataverse-internal-unstructured
-          prefix: gitlab-test/destination/
+          bucket: output-bucket
+          prefix: git/

@@ -39,7 +39,7 @@ const (
 type getProcessedDocumentArgs struct {
 	PipelineName   string `json:"pipeline_name" jsonschema:"Name of the UnstructuredDataPipeline. If not known, call list_unstructured_data_pipelines_for_user first and pick the matching pipeline based on its description."`
 	FileID         string `json:"file_id,omitempty" jsonschema:"The exact file identifier to look up. Takes priority over file_path_filter if both are provided."`
-	FilePathFilter string `json:"file_path_filter,omitempty" jsonschema:"Glob pattern to retrieve processed documents from files matching this path. Use * to match any path segment. Examples: '*/README.md', '*/aemv2/*'."`
+	FilePathFilter string `json:"file_path_filter,omitempty" jsonschema:"Glob pattern to retrieve processed documents from files matching this path. Use * to match any path segment. Examples: '*/README.md', '*/reports/*'."`
 }
 
 func RegisterGetProcessedDocument(s *mcp.Server, k8sClient *k8sclient.Client) {

@@ -11,8 +11,3 @@ resources:
 - service.yaml
 - role.yaml
 - rolebinding.yaml
-
-images:
-- name: mcp-server
-  newName: ghcr.io/gshikhar2021/unstructured-data-controller-mcp-server
-  newTag: testing

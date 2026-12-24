@@ -30,20 +30,20 @@ import (
 
 func TestNewClient(t *testing.T) {
 	t.Run("with token", func(t *testing.T) {
-		c := NewClient("https://gitlab.cee.redhat.com/team/repo", "main", "glpat-test123", operatorv1alpha1.GitProviderGitLab)
-		assert.Equal(t, "https://gitlab.cee.redhat.com/team/repo", c.url)
+		c := NewClient("https://gitlab.example.com/team/repo", "main", "glpat-test123", operatorv1alpha1.GitProviderGitLab)
+		assert.Equal(t, "https://gitlab.example.com/team/repo", c.url)
 		assert.Equal(t, "main", c.revision)
 		require.NotNil(t, c.auth)
 		assert.Equal(t, "oauth2", c.auth.Username)
 	})
 
 	t.Run("without token", func(t *testing.T) {
-		c := NewClient("https://gitlab.cee.redhat.com/team/repo", "main", "", operatorv1alpha1.GitProviderGitLab)
+		c := NewClient("https://gitlab.example.com/team/repo", "main", "", operatorv1alpha1.GitProviderGitLab)
 		assert.Nil(t, c.auth)
 	})
 
 	t.Run("tag revision", func(t *testing.T) {
-		c := NewClient("https://gitlab.cee.redhat.com/team/repo", "v1.2.0", "", operatorv1alpha1.GitProviderGitLab)
+		c := NewClient("https://gitlab.example.com/team/repo", "v1.2.0", "", operatorv1alpha1.GitProviderGitLab)
 		assert.Equal(t, "v1.2.0", c.revision)
 	})
 }

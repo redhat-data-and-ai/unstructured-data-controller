@@ -39,7 +39,7 @@ import (
 type getChunksArgs struct {
 	PipelineName   string `json:"pipeline_name" jsonschema:"Name of the UnstructuredDataPipeline. If not known, call list_unstructured_data_pipelines_for_user first and pick the matching pipeline based on its description."`
 	Query          string `json:"query" jsonschema:"The search query to find relevant chunks using vector cosine similarity."`
-	FilePathFilter string `json:"file_path_filter,omitempty" jsonschema:"Optional glob pattern to scope the search to files matching this path. Use * to match any path segment. Examples: '*/README.md', 'repo-name/docs/*', '*/aemv2/*'."`
+	FilePathFilter string `json:"file_path_filter,omitempty" jsonschema:"Optional glob pattern to scope the search to files matching this path. Use * to match any path segment. Examples: '*/README.md', 'repo-name/docs/*', '*/reports/*'."`
 	Limit          int    `json:"limit,omitempty" jsonschema:"Number of chunks to return. Use a lower value (1-5) for specific factual questions. Use a higher value for broad questions like summaries or 'tell me everything about X'. Defaults to 10 if not specified, and is capped at 1000: a larger value returns 1000 chunks, not an error."`
 }
 
@@ -68,7 +68,7 @@ const (
 func RegisterGetChunksForEmbeddings(s *mcp.Server, k8sClient *k8sclient.Client, embeddingClient *embedding.HTTPClient, rerankerClient reranker.Reranker, rerankerPoolDepth int) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "get_chunks_for_embeddings",
-		Description: `Search for relevant text chunks in a pipeline's data product. Candidates are found by vector cosine similarity; where a reranker is configured, they are then re-scored against the query by a cross-encoder. Optionally scope the search to specific files using file_path_filter with glob patterns (e.g. "*/README.md", "*/aemv2/*").
+		Description: `Search for relevant text chunks in a pipeline's data product. Candidates are found by vector cosine similarity; where a reranker is configured, they are then re-scored against the query by a cross-encoder. Optionally scope the search to specific files using file_path_filter with glob patterns (e.g. "*/README.md", "*/reports/*").
 search_chunks also runs semantic search, without the reranker, and adds paging, a score threshold, keyword search for exact terms and hybrid search. Only this tool reranks when a reranker is configured.
 Chunks are returned in relevance order, best first. Use that order: do NOT re-sort by the score field. "score" is cosine similarity and "reranker_score", present only when reranking ran, is the cross-encoder score; neither is guaranteed to decrease monotonically down the list.
 If pipeline_name is not known, call list_unstructured_data_pipelines_for_user first and follow the instructions in its response.
