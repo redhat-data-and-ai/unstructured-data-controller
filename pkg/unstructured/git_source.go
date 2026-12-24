@@ -19,11 +19,11 @@ package unstructured
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"path"
 	"strings"
+	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -45,6 +45,14 @@ type GitSource struct {
 	Provider    v1alpha1.GitProvider
 	// Progress, when set, is called each time a file is stored.
 	Progress ProgressFunc
+
+	// FilePool is shared with every other crawl and bounds the files they sync
+	// at once between them, though each crawl can always sync one. Nil means
+	// one file at a time.
+	FilePool *FilePool
+
+	// fileTimeout is defaultFileTimeout unless a test lowers it.
+	fileTimeout time.Duration
 }
 
 func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.FileStore) ([]RawFileMetadata, error) {
@@ -58,31 +66,39 @@ func (g *GitSource) SyncFilesToFilestore(ctx context.Context, fs *filestore.File
 	}
 
 	logger.Info("discovered files from git repo", "count", len(entries))
-
 	return g.storeEntries(ctx, fs, entries)
 }
 
-// storeEntries stores entries, deletes stored files no longer among them, and
-// returns the files whose content or metadata was written.
+// storeEntries stores the walked files, deletes stored files no longer in the
+// repo, and returns the files stored even when some failed.
 func (g *GitSource) storeEntries(
-	ctx context.Context, fs pruningStore, entries []gitclient.FileEntry,
+	ctx context.Context, store pruningStore, entries []gitclient.FileEntry,
 ) ([]RawFileMetadata, error) {
 	logger := log.FromContext(ctx)
 
-	var storedFiles []RawFileMetadata
-	errorList := map[string]error{}
-	sourceFileMap := map[string]bool{}
+	// One listing replaces an existence check per file and also finds what to delete.
+	localFiles, err := store.ListFilesInPath(ctx, DirPrefix(g.OutputDir))
+	if err != nil {
+		return nil, fmt.Errorf("listing filestore path %s: %w", DirPrefix(g.OutputDir), err)
+	}
+	storedPaths := make(map[string]bool, len(localFiles))
+	for _, localFilePath := range localFiles {
+		storedPaths[localFilePath] = true
+	}
 
+	sourceFileMap := map[string]bool{}
+	toStore := make([]gitclient.FileEntry, 0, len(entries))
 	for _, entry := range entries {
 		if int64(len(entry.Content)) > maxFileSize {
 			logger.Info("WARNING: skipping file exceeding max file size limit",
 				"path", entry.Path, "sizeMB", len(entry.Content)/(1<<20))
 			continue
 		}
+		sourceFileMap[path.Join(g.OutputDir, entry.Path)] = true
+		toStore = append(toStore, entry)
+	}
 
-		storagePath := path.Join(g.OutputDir, entry.Path)
-		sourceFileMap[storagePath] = true
-
+	storeEntry := func(fileCtx context.Context, entry gitclient.FileEntry) (*RawFileMetadata, error) {
 		file := RawFileMetadata{
 			FilePath:   path.Join(g.RepoSlug, entry.Path),
 			UID:        entry.Hash,
@@ -90,48 +106,49 @@ func (g *GitSource) storeEntries(
 			FileURL:    g.fileURL(entry.Path),
 			SourceType: "git",
 		}
-
-		stored, err := g.storeFile(ctx, fs, storagePath, &file, entry.Content)
+		stored, err := g.storeFile(fileCtx, store, path.Join(g.OutputDir, entry.Path), &file, entry.Content, storedPaths)
 		if err != nil {
 			logger.Error(err, "failed to store git file", "path", entry.Path)
-			errorList[entry.Path] = err
-			continue
+			return nil, err
 		}
-		if stored {
-			logger.Info("stored git file", "path", entry.Path)
-			storedFiles = append(storedFiles, file)
-			g.Progress.report(1)
+		if !stored {
+			return nil, nil
+		}
+		logger.Info("stored git file", "path", entry.Path)
+		g.Progress.report(1)
+		return &file, nil
+	}
+	entryPath := func(entry gitclient.FileEntry) string { return entry.Path }
+	storedFiles, errorList := storeAll(ctx, g.FilePool, g.fileTimeout, toStore, entryPath, storeEntry)
+	if ctx.Err() != nil {
+		return storedFiles, stoppedError(ctx, g.OutputDir, errorList)
+	}
+
+	for _, localFilePath := range localFiles {
+		rawFilePath := localFilePath
+		if trimmed, ok := strings.CutSuffix(localFilePath, ".json"); ok {
+			rawFilePath = trimmed
+		}
+		if _, exists := sourceFileMap[rawFilePath]; !exists {
+			logger.Info("file no longer in git repo, deleting from filestore", "file", localFilePath)
+			if err := store.Delete(ctx, localFilePath); err != nil {
+				logger.Error(err, "failed to delete file from filestore", "file", localFilePath)
+				errorList[localFilePath] = err
+			}
 		}
 	}
 
-	localFiles, err := fs.ListFilesInPath(ctx, g.OutputDir)
-	if err != nil {
-		logger.Error(err, "failed to list files in filestore for gc", "outputDir", g.OutputDir)
-	} else {
-		for _, localFilePath := range localFiles {
-			rawFilePath := localFilePath
-			if trimmed, ok := strings.CutSuffix(localFilePath, ".json"); ok {
-				rawFilePath = trimmed
-			}
-			if _, exists := sourceFileMap[rawFilePath]; !exists {
-				logger.Info("file no longer in git repo, deleting from filestore", "file", localFilePath)
-				if err := fs.Delete(ctx, localFilePath); err != nil {
-					logger.Error(err, "failed to delete file from filestore", "file", localFilePath)
-					errorList[localFilePath] = err
-				}
-			}
-		}
-	}
-
-	errorMessage := ""
-	for filePath, err := range errorList {
-		errorMessage += fmt.Sprintf("file: %s, error: %v\n", filePath, err)
-	}
-	if len(errorMessage) > 0 {
-		return storedFiles, errors.New(errorMessage)
+	if err := errorListError(errorList); err != nil {
+		return storedFiles, err
 	}
 
 	return storedFiles, nil
+}
+
+// DirPrefix returns dir ending in exactly one slash, so listing it does not
+// also match a sibling such as "docs-v2" for "docs".
+func DirPrefix(dir string) string {
+	return strings.TrimSuffix(dir, "/") + "/"
 }
 
 // fileURL links to a file on its host, or is empty for a host whose link
@@ -151,24 +168,15 @@ func (g *GitSource) fileURL(filePath string) string {
 }
 
 func (*GitSource) storeFile(
-	ctx context.Context, fs objectStore, storagePath string, file *RawFileMetadata, content []byte,
+	ctx context.Context, store objectStore, storagePath string, file *RawFileMetadata, content []byte,
+	storedPaths map[string]bool,
 ) (bool, error) {
 	logger := log.FromContext(ctx)
 	metadataPath := MetadataPath(storagePath)
 
-	fileExists, err := fs.Exists(ctx, storagePath)
-	if err != nil {
-		return false, err
-	}
-
-	metadataExists, err := fs.Exists(ctx, metadataPath)
-	if err != nil {
-		return false, err
-	}
-
 	contentChanged := true
-	if fileExists && metadataExists {
-		metadata, err := fs.Retrieve(ctx, metadataPath)
+	if storedPaths[storagePath] && storedPaths[metadataPath] {
+		metadata, err := store.Retrieve(ctx, metadataPath)
 		if err != nil {
 			return false, err
 		}
@@ -186,7 +194,7 @@ func (*GitSource) storeFile(
 	}
 
 	if contentChanged {
-		if err := fs.Store(ctx, storagePath, content); err != nil {
+		if err := store.Store(ctx, storagePath, content); err != nil {
 			return false, fmt.Errorf("failed to store file %s: %w", storagePath, err)
 		}
 	}
@@ -195,7 +203,7 @@ func (*GitSource) storeFile(
 	if err != nil {
 		return false, fmt.Errorf("failed to marshal metadata for %s: %w", storagePath, err)
 	}
-	if err := fs.Store(ctx, metadataPath, metadataData); err != nil {
+	if err := store.Store(ctx, metadataPath, metadataData); err != nil {
 		return false, fmt.Errorf("failed to store metadata for %s: %w", storagePath, err)
 	}
 

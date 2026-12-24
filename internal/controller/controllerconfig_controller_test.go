@@ -448,6 +448,7 @@ func restoreControllerConfigGlobals(t *testing.T) {
 	doclingSaved, doclingConfig, langchainSaved := doclingClient, doclingClientConfig, langchainClient
 	embeddings, apiKey, apiURL, modelID := embeddingModelCredentials, vlmAPIKey, vlmAPIURL, vlmModelID
 	vlmPipeline := vlmPipelineCfg.Load()
+	sourceFiles := concurrentSourceFilesCfg.Load()
 	ldapClient, ldapConfig, driveConfig := LDAPClient, ldapClientConfig, GoogleDriveControllerCfg
 	cacheClient, cacheGeneration := CacheClient, cacheBuiltForGeneration
 	s3Client := awsclienthandler.FileStoreS3Client
@@ -457,6 +458,7 @@ func restoreControllerConfigGlobals(t *testing.T) {
 		doclingClient, doclingClientConfig, langchainClient = doclingSaved, doclingConfig, langchainSaved
 		embeddingModelCredentials, vlmAPIKey, vlmAPIURL, vlmModelID = embeddings, apiKey, apiURL, modelID
 		vlmPipelineCfg.Store(vlmPipeline)
+		concurrentSourceFilesCfg.Store(sourceFiles)
 		LDAPClient, ldapClientConfig, GoogleDriveControllerCfg = ldapClient, ldapConfig, driveConfig
 		CacheClient, cacheBuiltForGeneration = cacheClient, cacheGeneration
 		awsclienthandler.FileStoreS3Client = s3Client
@@ -576,6 +578,44 @@ func TestReconcileWithdrawsGoogleDriveAccountsBeforeLDAP(t *testing.T) {
 			assert.Equal(t, metav1.ConditionFalse, condition.Status)
 			assert.Equal(t, tt.wantCondition, condition.Reason)
 			assert.Equal(t, config.Generation, condition.ObservedGeneration)
+		})
+	}
+}
+
+// concurrentSourceFiles reaches the next crawl without a restart, and removing
+// it goes back to the default rather than keeping the last value.
+func TestReconcilePublishesConcurrentSourceFiles(t *testing.T) {
+	four := int32(4)
+	tests := []struct {
+		name       string
+		configured *int32
+		want       int
+	}{
+		{name: "a configured value is used", configured: &four, want: 4},
+		{name: "an unset value falls back to the default", want: defaultConcurrentSourceFiles},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			restoreControllerConfigGlobals(t)
+			withPublishedAccounts(t, googleDriveAccounts{})
+			awsclienthandler.FileStoreS3Client = &s3.Client{}
+			// Left by an earlier ControllerConfig revision.
+			concurrentSourceFilesCfg.Store(7)
+			config := &operatorv1alpha1.ControllerConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: operatorv1alpha1.ControllerConfigName, Namespace: testDriveNamespace},
+				Spec: operatorv1alpha1.ControllerConfigSpec{
+					SecretRef:             testControllerSecret,
+					ConcurrentSourceFiles: tt.configured,
+				},
+			}
+			// No Secret, so the reconcile ends early: the value must apply regardless.
+			reconciler := &ControllerConfigReconciler{Client: &reconcileClient{config: config}}
+
+			_, err := reconciler.Reconcile(context.Background(),
+				ctrl.Request{NamespacedName: client.ObjectKeyFromObject(config)})
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, concurrentSourceFiles())
 		})
 	}
 }
