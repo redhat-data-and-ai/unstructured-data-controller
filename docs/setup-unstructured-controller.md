@@ -29,7 +29,7 @@ docling-serve run --enable-ui
 ```bash
 ollama serve
 ollama pull nomic-embed-text:latest
-ollama cp nomic-embed-text:latest nomic-ai/nomic-embed-text-v1.5
+ollama cp nomic-embed-text:latest nomic-embed-text-v1.5
 ```
 
 ### 4. Create secrets

@@ -279,7 +279,7 @@ func TestSetLangchainClient(t *testing.T) {
 // The embeddings reconciler reads the map while the ControllerConfig reconciles,
 // so it must be swapped whole and never written into.
 func TestSetEmbeddingModelCredentials(t *testing.T) {
-	model := Model("nomic-ai/nomic-embed-text-v1.5")
+	model := Model("nomic-embed-text-v1.5")
 	newCredentials := func(apiKey string) map[Model]ModelCredentials {
 		return map[Model]ModelCredentials{model: {Endpoint: "https://embeddings.example.com", APIKey: apiKey}}
 	}

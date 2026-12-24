@@ -57,7 +57,7 @@ type ModelCredentials struct {
 }
 
 var modelMap = map[Model]ModelCredentials{
-	Model("nomic-ai/nomic-embed-text-v1.5"): {
+	Model("nomic-embed-text-v1.5"): {
 		Endpoint: "NOMIC_ENDPOINT",
 		APIKey:   "NOMIC_API_KEY",
 	},
@@ -179,7 +179,7 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		MaxConcurrentRequests: int64(config.Spec.MaxConcurrentDoclingTasks),
 		HTTPTimeout:           httpTimeout,
 	}
-	if doclingKey := string(secret.Data["DOCLING_USER_KEY"]); doclingKey != "" {
+	if doclingKey := strings.TrimSpace(string(secret.Data["DOCLING_USER_KEY"])); doclingKey != "" {
 		doclingConfig.Key = doclingKey
 	}
 	setDoclingClient(doclingConfig)
@@ -204,14 +204,14 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	// embedding model credentials — endpoints from spec, API keys from secret
 	endpointFromSpec := map[Model]string{
-		Model("nomic-ai/nomic-embed-text-v1.5"): config.Spec.NomicEndpoint,
-		Model("gemini-embedding-2"):             config.Spec.GeminiEndpoint,
+		Model("nomic-embed-text-v1.5"): config.Spec.NomicEndpoint,
+		Model("gemini-embedding-2"):    config.Spec.GeminiEndpoint,
 	}
 	credentials := make(map[Model]ModelCredentials, len(modelMap))
 	for model, secretKeys := range modelMap {
 		credentials[model] = ModelCredentials{
 			Endpoint: endpointFromSpec[model],
-			APIKey:   string(secret.Data[secretKeys.APIKey]),
+			APIKey:   strings.TrimSpace(string(secret.Data[secretKeys.APIKey])),
 		}
 	}
 	setEmbeddingModelCredentials(credentials)
