@@ -1,16 +1,22 @@
-# Unstructured Data Controller with LocalStack
+# Unstructured Data Controller with AWS Emulator
 
-Simple guide to get the Unstructured Data Controller up and running using [LocalStack](https://localstack.cloud/) for local development and testing.
+Simple guide to get the Unstructured Data Controller up and running using [AWS Emulator](setup-aws-emulator.md) for local development and testing.
 
 ## Prerequisites
 
 - [Docker](https://docs.docker.com/get-docker/) (or Podman with Docker socket)
 - Kubernetes cluster (or Kind for local dev)
-- [AWS CLI](https://aws.amazon.com/cli/) with [awslocal](https://github.com/localstack/awscli-local)
+- [AWS CLI](https://aws.amazon.com/cli/)
 - [Docling-server](https://github.com/docling-project/docling-serve) using `pip install "docling-serve[ui]"`
 - [Ollama](https://ollama.com/) for embedding models
 - `kubectl` and access to a Kubernetes cluster where the unstructured-data-controller is deployed
-- **LocalStack setup:** Follow [Setup LocalStack](setup-localstack.md) first if you haven't already.
+- **AWS Emulator setup:** Follow [Setup AWS Emulator](setup-aws-emulator.md) first if you haven't already.
+
+For a new local Kind cluster, use the same name each time you create it.
+
+```bash
+kind create cluster --name unstructured-data-controller
+```
 
 ### 1. Create Namespace
 
@@ -56,6 +62,7 @@ mkdir -p tmp/cache/
 
 ```bash
 make install  # install CRDs
+export AWS_CA_BUNDLE="$HOME/.aws/emulator/4566/ca.pem"
 make run      # run controller locally
 ```
 
@@ -70,7 +77,7 @@ kubectl apply -f config/samples/operator_v1alpha1_controllerconfig.yaml -n unstr
 Verify it's healthy:
 
 ```bash
-kubectl get controllerconfig controllerconfig -o yaml
+kubectl get controllerconfig controllerconfig -n unstructured-controller-namespace -o yaml
 ```
 
 The status should show `ConfigReady` with `status: "True"`.
@@ -90,10 +97,10 @@ To crawl Google Drive, start from `config/samples/operator_v1alpha1_unstructured
 Check pipeline and stage statuses:
 
 ```bash
-kubectl get unstructureddatapipeline -o wide
-kubectl get sourcecrawler -o wide
-kubectl get documentprocessor -o wide
-kubectl get chunksgenerator -o wide
-kubectl get vectorembeddingsgenerator -o wide
-kubectl get destinationsyncer -o wide
+kubectl get unstructureddatapipeline -n unstructured-controller-namespace -o wide
+kubectl get sourcecrawler -n unstructured-controller-namespace -o wide
+kubectl get documentprocessor -n unstructured-controller-namespace -o wide
+kubectl get chunksgenerator -n unstructured-controller-namespace -o wide
+kubectl get vectorembeddingsgenerator -n unstructured-controller-namespace -o wide
+kubectl get destinationsyncer -n unstructured-controller-namespace -o wide
 ```

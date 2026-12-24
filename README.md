@@ -31,31 +31,21 @@ Users authenticate through your OIDC identity provider (Keycloak, Red Hat SSO, O
 
 ## Documentation
 
-- [Setting up LocalStack](docs/setup-localstack.md): local S3/SQS for development
-- [Setting up the controller](docs/setup-unstructured-controller.md): full local walkthrough (LocalStack, docling, Ollama)
+- [Setting up AWS Emulator](docs/setup-aws-emulator.md) for local S3 and SQS
+- [Setting up the controller](docs/setup-unstructured-controller.md) with Docling and Ollama
 - [Processing your first file](docs/creating-sample-file.md)
 - [MCP server](docs/mcp-server.md): configuration, endpoints, OAuth flow, tools
 - [MCP skill file](skills/unstructured-data-mcp-skill.md): usage instructions for AI assistants
 
 ## Quick start (local development)
 
-Prerequisites: Go 1.25+, `kubectl`, Docker or Podman, and a Kubernetes cluster (e.g. [Kind](https://kind.sigs.k8s.io/)). The full walkthrough also uses [LocalStack](https://localstack.cloud/), [docling-serve](https://github.com/docling-project/docling-serve), and [Ollama](https://ollama.com/). See the [setup guide](docs/setup-unstructured-controller.md) for details, including pointing the ControllerConfig at a locally running docling.
+Use Go 1.26.10+, Docker, Kind, kubectl, AWS CLI v2, Docling Serve and Ollama. Run these steps from the repository root in a dedicated development terminal.
 
-```bash
-# 1. Namespace and secrets (see setup guide for prerequisites)
-kubectl create namespace unstructured-controller-namespace
-kubectl apply -f config/samples/unstructured-secret.yaml -n unstructured-controller-namespace
+1. [Start AWS Emulator and create the S3 buckets and SQS queue](docs/setup-aws-emulator.md).
+2. [Run the controller locally](docs/setup-unstructured-controller.md) against your Kind cluster.
+3. [Upload a sample PDF and inspect the output](docs/creating-sample-file.md).
 
-# 2. Install CRDs and run the controller locally
-make install
-make run
-
-# 3. Create the operator config and a sample pipeline
-kubectl apply -f config/samples/operator_v1alpha1_controllerconfig.yaml -n unstructured-controller-namespace
-kubectl apply -f config/samples/operator_v1alpha1_unstructureddatapipeline.yaml -n unstructured-controller-namespace
-```
-
-Then [process your first file](docs/creating-sample-file.md). Sample pipelines for Git and Google Drive sources are provided alongside the S3 one in `config/samples/`.
+Sample pipelines for Git and Google Drive are also available in `config/samples/`.
 
 ## Deploying to a cluster
 

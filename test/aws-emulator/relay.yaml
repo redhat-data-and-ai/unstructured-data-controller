@@ -1,0 +1,32 @@
+# E2E only. The controller and Docling share the same signed localhost URLs.
+spec:
+  template:
+    spec:
+      volumes:
+        - name: emulator-ca
+          configMap:
+            name: aws-emulator-ca
+      containers:
+        - name: manager
+          env:
+            - name: AWS_CA_BUNDLE
+              value: /etc/aws-emulator/ca.pem
+          volumeMounts:
+            - name: emulator-ca
+              mountPath: /etc/aws-emulator
+              readOnly: true
+        - name: emulator-relay
+          image: alpine/socat@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
+          # Docling connects to the first address returned for localhost.
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              socat 'TCP6-LISTEN:4566,bind=[::1],reuseaddr,fork' TCP4:aws-emulator:4566 &
+              exec socat TCP4-LISTEN:4566,bind=127.0.0.1,reuseaddr,fork TCP4:aws-emulator:4566
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

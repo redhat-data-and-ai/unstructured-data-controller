@@ -1,20 +1,20 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: localstack
+  name: aws-emulator
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: localstack
+      app: aws-emulator
   template:
     metadata:
       labels:
-        app: localstack
+        app: aws-emulator
     spec:
       containers:
-      - image: localstack/localstack:4.14.0
-        name: localstack
+      - image: udc-aws-emulator:e2e
+        name: aws-emulator
         resources:
           requests:
             memory: "512Mi"
@@ -25,4 +25,8 @@ spec:
         ports:
         - containerPort: 4566
           protocol: TCP
+        readinessProbe:
+          exec:
+            command: ["curl", "-fsS", "--cacert", "/home/emulator/.aws/emulator/4566/ca.pem", "https://127.0.0.1:4566/__admin/health"]
+          periodSeconds: 3
       restartPolicy: Always

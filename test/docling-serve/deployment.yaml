@@ -28,6 +28,12 @@ spec:
             - |
               sed -i 's/if not _is_safe_url(url_str):/if False:/' \
                 /opt/app-root/lib/python3.12/site-packages/docling_core/utils/file.py
+              # Trust both public model downloads and the emulator's presigned URLs.
+              if [ -n "$REQUESTS_CA_BUNDLE" ]; then
+                bundle=$(mktemp) || exit 1
+                cat "$(python -m certifi)" "$REQUESTS_CA_BUNDLE" > "$bundle" || exit 1
+                export REQUESTS_CA_BUNDLE="$bundle"
+              fi
               exec docling-serve run
           resources:
             requests:
