@@ -203,7 +203,7 @@ func failedAccountCheck(
 			Type:    source.ConditionType(),
 			Status:  metav1.ConditionFalse,
 			Reason:  reason,
-			Message: err.Error(),
+			Message: operatorv1alpha1.BoundConditionMessage(err.Error()),
 		},
 	}
 }
