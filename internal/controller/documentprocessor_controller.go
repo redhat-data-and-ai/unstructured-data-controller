@@ -25,6 +25,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -167,27 +169,31 @@ func (r *DocumentProcessorReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return r.handleError(ctx, documentProcessorCR, err)
 	}
 
+	start := time.Now()
 	filePaths, err := fs.ListFilesInPath(ctx, inputPath)
 	if err != nil {
 		logger.Error(err, "failed to list files in path")
 		return r.handleError(ctx, documentProcessorCR, err)
 	}
+	logger.Info("successfully listed files in s3 path", "filePath", inputPath, "filePathCount", len(filePaths), "timeTaken", time.Since(start))
 
-	documentProcessingErrors := []error{}
-	rawFilePaths := unstructured.FilterRawFilePaths(filePaths)
-	for _, rawFilePath := range rawFilePaths {
-		logger.Info("processing document", "document", rawFilePath)
-		if err := r.processDocument(ctx, rawFilePath, documentProcessorCR, doclingCfg, inputPath, outputPath, fs); err != nil {
-			documentProcessingErrors = append(documentProcessingErrors, err)
-			logger.Error(err, "failed to process document", "document", rawFilePath)
-		}
+	status := &statusGuard{client: r.Client, documentProcessorCR: documentProcessorCR}
+	rawFilePaths := passThroughFirst(&documentProcessorCR.Spec.DocumentProcessorConfig, unstructured.FilterRawFilePaths(filePaths))
+	documentProcessingErrors, doclingFull := processDocuments(ctx, rawFilePaths,
+		func(rawFilePath string) error {
+			return r.processDocument(ctx, rawFilePath, documentProcessorCR, doclingCfg, inputPath, outputPath, fs, status)
+		})
+	// Before the error return below, which would otherwise drop the count.
+	if err := status.flushProcessed(ctx); err != nil {
+		return r.handleError(ctx, documentProcessorCR, err)
 	}
 
 	if len(documentProcessingErrors) > 0 || len(jobProcessingErrors) > 0 {
 		return r.handleError(ctx, documentProcessorCR, errors.New("failed to process jobs or documents"))
 	}
 
-	if len(documentProcessorCR.Status.Jobs) > 0 {
+	// The full slots may belong to another DocumentProcessor, leaving this one with no jobs.
+	if len(documentProcessorCR.Status.Jobs) > 0 || doclingFull {
 		logger.Info("some jobs are still pending or running, will requeue after a bit ...")
 		return ctrl.Result{
 			RequeueAfter: requeueAfter,
@@ -208,31 +214,55 @@ func (r *DocumentProcessorReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	return ctrl.Result{}, nil
 }
 
-// reconcileInFlightJobs polls docling for each job that has a task. Jobs that
-// reconcileJob settles are removed by it; the ones docling has lost are
-// handed to markLostJobs.
+// reconcileInFlightJobs polls docling for every job that has a task, all at
+// once. Jobs that reconcileJob settles are removed by it; the ones docling has
+// lost are handed to markLostJobs.
 func (r *DocumentProcessorReconciler) reconcileInFlightJobs(ctx context.Context, documentProcessorCR *operatorv1alpha1.DocumentProcessor, inputPath, outputPath string, fs *filestore.FileStore) ([]error, error) {
 	logger := log.FromContext(ctx)
 	var jobProcessingErrors []error
 	var lostJobs []operatorv1alpha1.Job
-	for _, job := range documentProcessorCR.Status.Jobs {
+	// mu guards the slices above and serialises status patches: each merge-patches
+	// the whole jobs list from the shared documentProcessorCR.
+	var mu sync.Mutex
+	patchStatus := func(mutate func()) error {
+		mu.Lock()
+		defer mu.Unlock()
+		return controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, mutate)
+	}
+	var wg sync.WaitGroup
+	// Cloned because the jobs' status patches rewrite Status.Jobs while this ranges over it.
+	for _, job := range slices.Clone(documentProcessorCR.Status.Jobs) {
 		// No task id means a lost task awaiting resubmission. Polling it would
 		// release a semaphore slot a second time, taking one from a live task.
 		if job.TaskID == "" {
 			continue
 		}
-		logger.Info("reconciling job", "job", job)
-		if err := r.reconcileJob(ctx, job, documentProcessorCR, inputPath, outputPath, fs); err != nil {
-			// Collected, not patched here: rebuilding Status.Jobs from this loop
-			// would resurrect jobs reconcileJob already settled.
-			if errors.Is(err, docling.ErrTaskNotFound) {
-				lostJobs = append(lostJobs, job)
-				continue
+		wg.Go(func() {
+			// controller-runtime recovers panics only on the reconcile goroutine.
+			defer func() {
+				if panicErr := recover(); panicErr != nil {
+					mu.Lock()
+					defer mu.Unlock()
+					jobProcessingErrors = append(jobProcessingErrors,
+						fmt.Errorf("reconciling job for %s panicked: %v", job.FilePath, panicErr))
+				}
+			}()
+			logger.Info("reconciling job", "job", job)
+			if err := r.reconcileJob(ctx, job, documentProcessorCR, inputPath, outputPath, fs, patchStatus); err != nil {
+				mu.Lock()
+				defer mu.Unlock()
+				// Collected, not patched here: rebuilding Status.Jobs from this loop
+				// would resurrect jobs reconcileJob already settled.
+				if errors.Is(err, docling.ErrTaskNotFound) {
+					lostJobs = append(lostJobs, job)
+					return
+				}
+				jobProcessingErrors = append(jobProcessingErrors, err)
+				logger.Error(err, "failed to process job", "job", job.FilePath)
 			}
-			jobProcessingErrors = append(jobProcessingErrors, err)
-			logger.Error(err, "failed to process job", "job", job.FilePath)
-		}
+		})
 	}
+	wg.Wait()
 
 	if len(lostJobs) == 0 {
 		return jobProcessingErrors, nil
@@ -285,7 +315,7 @@ func storePageImages(ctx context.Context,
 	return stored, nil
 }
 
-func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job operatorv1alpha1.Job, documentProcessorCR *operatorv1alpha1.DocumentProcessor, inputPath, outputPath string, fs *filestore.FileStore) (err error) {
+func (*DocumentProcessorReconciler) reconcileJob(ctx context.Context, job operatorv1alpha1.Job, documentProcessorCR *operatorv1alpha1.DocumentProcessor, inputPath, outputPath string, fs *filestore.FileStore, patchStatus func(mutate func()) error) (err error) {
 	logger := log.FromContext(ctx)
 	// recover from panic semaphore panic
 	defer func() {
@@ -293,7 +323,7 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 			logger.Info("recovered from panic in processJob, likely stale job from previous session", "panic", panicErr, "taskID", job.TaskID, "filePath", job.FilePath)
 			if panicMessage, ok := panicErr.(string); ok && strings.Contains(panicMessage, docling.SemaphorePanicError) {
 				logger.Info("semaphore panic detected, removing stale job", "taskID", job.TaskID)
-				if updateErr := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+				if updateErr := patchStatus(func() {
 					documentProcessorCR.DeleteJobByFilePath(job.FilePath)
 				}); updateErr != nil {
 					logger.Error(updateErr, "failed to delete stale job after panic", "filePath", job.FilePath)
@@ -324,7 +354,7 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 			// Retried like a failure, since a page error such as a rate limit may pass;
 			// kept as partial, with the error recorded, once the attempts run out.
 			if job.Attempts < maxDoclingConversionAttempts {
-				return controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+				return patchStatus(func() {
 					markForResubmission(documentProcessorCR, job)
 				})
 			}
@@ -399,7 +429,7 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 		logger.Info("successfully stored the converted file in the filestore", "filePath", convertedFilePath)
 
 		// remove the job from the status as nothing needs to be done for this job
-		if updateErr := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+		if updateErr := patchStatus(func() {
 			documentProcessorCR.DeleteJobByFilePath(job.FilePath)
 			documentProcessorCR.Status.FilesProcessed++
 		}); updateErr != nil {
@@ -423,18 +453,18 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 			if err != nil {
 				// The task has ended and released its slot, so it must not be polled again:
 				// with no task id, jobGiveUp retries the record on the next pass.
-				return errors.Join(err, controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+				return errors.Join(err, patchStatus(func() {
 					markForResubmission(documentProcessorCR, job)
 				}))
 			}
-			if updateErr := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+			if updateErr := patchStatus(func() {
 				giveUpOnConversion(documentProcessorCR, job.FilePath, written)
 			}); updateErr != nil {
 				logger.Error(updateErr, "failed to delete job from status as it has failed or skipped", "filePath", job.FilePath)
 				return updateErr
 			}
 			logger.Info("successfully deleted job from status as it has failed or skipped", "filePath", job.FilePath)
-		} else if updateErr := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+		} else if updateErr := patchStatus(func() {
 			markForResubmission(documentProcessorCR, job)
 		}); updateErr != nil {
 			return updateErr
@@ -452,12 +482,193 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 	return nil
 }
 
-func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFilePath string, documentProcessorCR *operatorv1alpha1.DocumentProcessor, doclingCfg *docling.DoclingConfig, inputPath, outputPath string, fs *filestore.FileStore) error {
+// documentWorkers caps how many raw files processDocuments handles at once,
+// since it visits every file in the input stage.
+const documentWorkers = 128
+
+// statusGuard serialises a DocumentProcessor's status between concurrent
+// workers, since each status patch merge-patches the whole jobs list.
+type statusGuard struct {
+	mu                  sync.Mutex
+	client              client.Client
+	documentProcessorCR *operatorv1alpha1.DocumentProcessor
+	// pendingProcessed counts files added to filesProcessed but not yet patched.
+	pendingProcessed int64
+}
+
+// filesProcessedBatch is how many passed-through files countProcessed collects
+// before patching filesProcessed.
+const filesProcessedBatch = 1000
+
+// countProcessed adds a file to filesProcessed, patching once every
+// filesProcessedBatch files.
+func (g *statusGuard) countProcessed(ctx context.Context) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.pendingProcessed++
+	if g.pendingProcessed < filesProcessedBatch {
+		return nil
+	}
+	return g.patchProcessedLocked(ctx)
+}
+
+// flushProcessed patches the files countProcessed has not patched yet.
+func (g *statusGuard) flushProcessed(ctx context.Context) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.pendingProcessed == 0 {
+		return nil
+	}
+	return g.patchProcessedLocked(ctx)
+}
+
+// patchProcessedLocked requires mu. The count is reset even when the patch
+// fails: the in-memory status already holds it, and the next patch that changes
+// filesProcessed sends the whole value.
+func (g *statusGuard) patchProcessedLocked(ctx context.Context) error {
+	pending := g.pendingProcessed
+	g.pendingProcessed = 0
+	return controllerutils.StatusPatch(ctx, g.client, g.documentProcessorCR, func() {
+		g.documentProcessorCR.Status.FilesProcessed += pending
+	})
+}
+
+// passThroughFirst orders the files that pass through ahead of the ones sent to
+// docling, since processDocuments stops handing out files once docling is full.
+func passThroughFirst(config *operatorv1alpha1.DocumentProcessorConfig, rawFilePaths []string) []string {
+	ordered := make([]string, 0, len(rawFilePaths))
+	var viaDocling []string
+	for _, rawFilePath := range rawFilePaths {
+		if config.PassesThrough(rawFilePath) {
+			ordered = append(ordered, rawFilePath)
+		} else {
+			viaDocling = append(viaDocling, rawFilePath)
+		}
+	}
+	return append(ordered, viaDocling...)
+}
+
+// expectedConversion returns the converter and docling config a current
+// conversion of rawFilePath records. A passed-through file records no docling
+// config, so docling config changes leave it current.
+func expectedConversion(config *operatorv1alpha1.DocumentProcessorConfig, rawFilePath string) (unstructured.DocumentConverter, operatorv1alpha1.DoclingConfig) {
+	if config.PassesThrough(rawFilePath) {
+		return unstructured.DocumentConverterPassthrough, operatorv1alpha1.DoclingConfig{}
+	}
+	return unstructured.DocumentConverterDocling, config.DoclingConfig
+}
+
+// storePassThrough stores the raw file's own text as its converted markdown.
+func storePassThrough(ctx context.Context, fs outputStore, rawFilePath string, rawMeta *unstructured.RawFileMetadata, inputPath, outputPath string) error {
+	raw, err := fs.Retrieve(ctx, rawFilePath)
+	if err != nil {
+		return fmt.Errorf("reading %s to pass it through: %w", rawFilePath, err)
+	}
+	convertedFile := unstructured.ConvertedFile{ConvertedDocument: &unstructured.ConvertedDocument{
+		Metadata: &unstructured.ConvertedFileMetadata{
+			RawFilePath:       rawFilePath,
+			FileIdentifier:    rawMeta.UID,
+			FilePath:          rawMeta.FilePath,
+			FileName:          rawMeta.FileName,
+			FileURL:           rawMeta.FileURL,
+			SourceType:        rawMeta.SourceType,
+			DocumentConverter: unstructured.DocumentConverterPassthrough,
+		},
+		Content: &unstructured.Content{Markdown: string(raw)},
+	}}
+	convertedFileBytes, err := json.Marshal(convertedFile)
+	if err != nil {
+		return fmt.Errorf("encoding pass-through of %s: %w", rawFilePath, err)
+	}
+	convertedFilePath := unstructured.RemapToOutputDir(unstructured.ConvertedFilePath(rawFilePath), inputPath, outputPath)
+	if err := fs.Store(ctx, convertedFilePath, convertedFileBytes); err != nil {
+		return fmt.Errorf("storing pass-through of %s: %w", rawFilePath, err)
+	}
+	return nil
+}
+
+// patch applies mutate to the status and persists it.
+func (g *statusGuard) patch(ctx context.Context, mutate func()) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return controllerutils.StatusPatch(ctx, g.client, g.documentProcessorCR, mutate)
+}
+
+// job returns a copy of the job for filePath, or nil if there is none.
+func (g *statusGuard) job(filePath string) *operatorv1alpha1.Job {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	job := g.documentProcessorCR.GetJobByFilePath(filePath)
+	if job == nil {
+		return nil
+	}
+	jobCopy := *job
+	return &jobCopy
+}
+
+// permanentlyFailing reports whether conversion of filePath has been given up.
+func (g *statusGuard) permanentlyFailing(filePath string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.documentProcessorCR.IsFilePermanentlyFailing(filePath)
+}
+
+// processDocuments calls process for the raw files, documentWorkers at a time,
+// and collects the errors. It stops handing out files once docling has no slot
+// and reports that it did; files already handed out still finish.
+func processDocuments(ctx context.Context, rawFilePaths []string, process func(rawFilePath string) error) ([]error, bool) {
+	logger := log.FromContext(ctx)
+	var mu sync.Mutex
+	var documentProcessingErrors []error
+	var doclingFull atomic.Bool
+	var wg sync.WaitGroup
+	workerSlots := make(chan struct{}, documentWorkers)
+	handedOut := 0
+	for _, rawFilePath := range rawFilePaths {
+		workerSlots <- struct{}{}
+		// Stop rather than continue, so the requeue polls the in-flight tasks and frees their slots.
+		if doclingFull.Load() {
+			<-workerSlots
+			break
+		}
+		handedOut++
+		wg.Go(func() {
+			defer func() { <-workerSlots }()
+			// controller-runtime recovers panics only on the reconcile goroutine.
+			defer func() {
+				if panicErr := recover(); panicErr != nil {
+					mu.Lock()
+					defer mu.Unlock()
+					documentProcessingErrors = append(documentProcessingErrors,
+						fmt.Errorf("processing %s panicked: %v", rawFilePath, panicErr))
+				}
+			}()
+			err := process(rawFilePath)
+			if errors.Is(err, docling.ErrSemaphoreUnavailable) {
+				doclingFull.Store(true)
+				return
+			}
+			if err != nil {
+				mu.Lock()
+				defer mu.Unlock()
+				documentProcessingErrors = append(documentProcessingErrors, err)
+				logger.Error(err, "failed to process document", "document", rawFilePath)
+			}
+		})
+	}
+	wg.Wait()
+	if doclingFull.Load() {
+		logger.Info("docling is at capacity, deferring the remaining documents", "remaining", len(rawFilePaths)-handedOut)
+	}
+	return documentProcessingErrors, doclingFull.Load()
+}
+
+func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFilePath string, documentProcessorCR *operatorv1alpha1.DocumentProcessor, doclingCfg *docling.DoclingConfig, inputPath, outputPath string, fs *filestore.FileStore, status *statusGuard) error {
 	logger := log.FromContext(ctx)
 	logger.Info("processing document", "rawFilePath", rawFilePath)
 
 	// check if the document needs to be converted
-	needsConversion, err := r.needsConversion(ctx, rawFilePath, documentProcessorCR, inputPath, outputPath, fs)
+	needsConversion, err := r.needsConversion(ctx, rawFilePath, documentProcessorCR, inputPath, outputPath, fs, status)
 	if err != nil {
 		logger.Error(err, "failed to check if document needs conversion")
 		return err
@@ -473,6 +684,14 @@ func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFi
 		return err
 	}
 
+	if documentProcessorCR.Spec.DocumentProcessorConfig.PassesThrough(rawFilePath) {
+		if err := storePassThrough(ctx, fs, rawFilePath, rawMeta, inputPath, outputPath); err != nil {
+			return err
+		}
+		logger.Info("stored document as its own markdown", "rawFilePath", rawFilePath)
+		return status.countProcessed(ctx)
+	}
+
 	// create a new job for the document
 	fileURL, err := fs.GetFileURL(ctx, rawFilePath)
 	if err != nil {
@@ -481,9 +700,8 @@ func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFi
 	}
 	response, err := doclingClient.ConvertFile(ctx, fileURL, *doclingCfg)
 	if err != nil {
-		if strings.Contains(err.Error(), docling.SemaphoreAcquireError) {
-			logger.Info("semaphore full, will try again later", "filePath", rawFilePath)
-			return nil
+		if errors.Is(err, docling.ErrSemaphoreUnavailable) {
+			return err
 		}
 		written, storeErr := writeFailedConversionResult(ctx, rawFilePath, rawMeta, conversionRequestFailureReason(err),
 			documentProcessorCR.Spec.DocumentProcessorConfig.DoclingConfig, inputPath, outputPath, fs)
@@ -491,7 +709,7 @@ func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFi
 			return errors.Join(err, storeErr)
 		}
 		if written {
-			if patchErr := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+			if patchErr := status.patch(ctx, func() {
 				documentProcessorCR.Status.FilesProcessed++
 			}); patchErr != nil {
 				return errors.Join(err, patchErr)
@@ -502,14 +720,12 @@ func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFi
 
 	logger.Info("docling task has been accepted, adding job to status", "taskID", response.TaskID, "filePath", rawFilePath)
 
-	// if the job already exists, then get the conversion attempt count else set to 1
-	conversionAttempt := 1
-	job := documentProcessorCR.GetJobByFilePath(rawFilePath)
-	if job != nil {
-		conversionAttempt = job.Attempts + 1
-	}
-
-	if err := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+	if err := status.patch(ctx, func() {
+		// if the job already exists, then get the conversion attempt count else set to 1
+		conversionAttempt := 1
+		if job := documentProcessorCR.GetJobByFilePath(rawFilePath); job != nil {
+			conversionAttempt = job.Attempts + 1
+		}
 		documentProcessorCR.AddOrUpdateJob(operatorv1alpha1.Job{
 			FilePath:          rawFilePath,
 			FileIdentifier:    rawMeta.UID,
@@ -528,7 +744,7 @@ func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFi
 	return nil
 }
 
-func (r *DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFilePath string, documentProcessorCR *operatorv1alpha1.DocumentProcessor, inputPath, outputPath string, fs *filestore.FileStore) (bool, error) {
+func (*DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFilePath string, documentProcessorCR *operatorv1alpha1.DocumentProcessor, inputPath, outputPath string, fs *filestore.FileStore, status *statusGuard) (bool, error) {
 	logger := log.FromContext(ctx)
 
 	logger.Info("checking if document should be converted", "filePath", rawFilePath)
@@ -560,6 +776,7 @@ func (r *DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFi
 		return false, err
 	}
 	fileUID := rawMeta.UID
+	converter, doclingConfig := expectedConversion(&documentProcessorCR.Spec.DocumentProcessorConfig, rawFilePath)
 
 	// does the converted file exist in the output directory?
 	convertedFilePath := unstructured.RemapToOutputDir(
@@ -585,8 +802,8 @@ func (r *DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFi
 		fileToConvertMetadata := unstructured.ConvertedFileMetadata{
 			RawFilePath:       rawFilePath,
 			FileIdentifier:    fileUID,
-			DocumentConverter: unstructured.DocumentConverterDocling,
-			DoclingConfig:     documentProcessorCR.Spec.DocumentProcessorConfig.DoclingConfig,
+			DocumentConverter: converter,
+			DoclingConfig:     doclingConfig,
 		}
 
 		// A failure record is not a usable conversion, so it falls through to the
@@ -597,8 +814,8 @@ func (r *DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFi
 			logger.Info("converted file has the same configuration, no conversion needed", "filePath", rawFilePath)
 			// A lost job left behind by a conversion that did finish would
 			// otherwise stay in status, and keep the resource requeuing, forever.
-			if job := documentProcessorCR.GetJobByFilePath(rawFilePath); job != nil && job.TaskID == "" {
-				if err := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+			if job := status.job(rawFilePath); job != nil && job.TaskID == "" {
+				if err := status.patch(ctx, func() {
 					settleFinishedLostJob(documentProcessorCR, rawFilePath)
 				}); err != nil {
 					return false, fmt.Errorf("dropping stale job for converted file %s: %w", rawFilePath, err)
@@ -609,12 +826,12 @@ func (r *DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFi
 	}
 
 	// let's check if the file exists in the permanently failing files list
-	if documentProcessorCR.IsFilePermanentlyFailing(rawFilePath) {
+	if status.permanentlyFailing(rawFilePath) {
 		logger.Info("file is permanently failing, no conversion needed", "filePath", rawFilePath)
 		return false, nil
 	}
 
-	job := documentProcessorCR.GetJobByFilePath(rawFilePath)
+	job := status.job(rawFilePath)
 	if job == nil {
 		logger.Info("job does not exist for the file, it will be converted ...", "filePath", rawFilePath)
 		return true, nil
@@ -623,8 +840,8 @@ func (r *DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFi
 	fileToConvert := unstructured.ConvertedFileMetadata{
 		RawFilePath:       rawFilePath,
 		FileIdentifier:    fileUID,
-		DocumentConverter: unstructured.DocumentConverterDocling,
-		DoclingConfig:     documentProcessorCR.Spec.DocumentProcessorConfig.DoclingConfig,
+		DocumentConverter: converter,
+		DoclingConfig:     doclingConfig,
 	}
 	action, err := existingJobDecision(job, &fileToConvert)
 	if err != nil {
@@ -637,7 +854,7 @@ func (r *DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFi
 	case jobResubmit:
 		return true, nil
 	case jobReplace:
-		if err := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+		if err := status.patch(ctx, func() {
 			documentProcessorCR.DeleteJobByFilePath(rawFilePath)
 		}); err != nil {
 			return false, fmt.Errorf("deleting outdated job for %s: %w", rawFilePath, err)
@@ -649,7 +866,7 @@ func (r *DocumentProcessorReconciler) needsConversion(ctx context.Context, rawFi
 		if err != nil {
 			return false, err
 		}
-		if err := controllerutils.StatusPatch(ctx, r.Client, documentProcessorCR, func() {
+		if err := status.patch(ctx, func() {
 			giveUpOnConversion(documentProcessorCR, rawFilePath, written)
 		}); err != nil {
 			return false, fmt.Errorf("giving up on %s: %w", rawFilePath, err)

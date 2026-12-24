@@ -17,7 +17,9 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"path"
 	"slices"
+	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -291,6 +293,28 @@ func (d *DocumentProcessor) UpdateStatus(message string, err error) {
 type DocumentProcessorConfig struct {
 	Type          string        `json:"type,omitempty"`
 	DoclingConfig DoclingConfig `json:"doclingConfig,omitempty"`
+	// PassThroughFormats lists input formats stored as their own markdown
+	// instead of being sent to docling. "md" covers .md and .markdown files.
+	// +listType=set
+	// +kubebuilder:validation:items:Enum=md
+	// +optional
+	PassThroughFormats []string `json:"passThroughFormats,omitempty"`
+}
+
+// passThroughExtensions maps each PassThroughFormats value to the file
+// extensions it covers.
+var passThroughExtensions = map[string][]string{"md": {".md", ".markdown"}}
+
+// PassesThrough reports whether rawFilePath is in one of PassThroughFormats,
+// judged by its extension, case-insensitively.
+func (c *DocumentProcessorConfig) PassesThrough(rawFilePath string) bool {
+	extension := strings.ToLower(path.Ext(rawFilePath))
+	for _, format := range c.PassThroughFormats {
+		if slices.Contains(passThroughExtensions[format], extension) {
+			return true
+		}
+	}
+	return false
 }
 
 type PictureDescriptionAPIParams struct {

@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sync"
 
@@ -35,9 +36,19 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
+// EnvListFromCache, set to "true", makes ListFilesInPath walk the local cache
+// instead of listing S3. It is only correct while the cache holds every object
+// under the listed path, so a fresh or shared cache silently misses files.
+const EnvListFromCache = "FILESTORE_LIST_FROM_CACHE"
+
+// tempFileName matches the files writeFileAtomic renames into place, which never reach S3.
+var tempFileName = regexp.MustCompile(`\.tmp-[0-9]+$`)
+
 type FileStore struct {
 	// all files will be stored relative to this root
 	root string
+	// listFromCache is set from EnvListFromCache.
+	listFromCache bool
 	// s3 client to connect to S3
 	s3Client *s3.Client
 	// s3 bucket to store files
@@ -62,9 +73,10 @@ func New(_ context.Context, rootPath string, s3Bucket string) (*FileStore, error
 	}
 
 	return &FileStore{
-		root:     rootPath,
-		s3Client: s3Client,
-		s3Bucket: s3Bucket,
+		root:          rootPath,
+		listFromCache: os.Getenv(EnvListFromCache) == "true",
+		s3Client:      s3Client,
+		s3Bucket:      s3Bucket,
 	}, nil
 }
 
@@ -293,6 +305,9 @@ func (fs *FileStore) Delete(ctx context.Context, path string) error {
 // Note: this function is not thread safe and is prone to race conditions
 // as we do not have directory level locks implemented
 func (fs *FileStore) ListFilesInPath(ctx context.Context, path string) ([]string, error) {
+	if fs.listFromCache {
+		return fs.listFilesInCache(path)
+	}
 	objects, err := awsclienthandler.ListObjectsInPrefix(ctx, fs.s3Client, fs.s3Bucket, path)
 	if err != nil {
 		return nil, err
@@ -305,6 +320,52 @@ func (fs *FileStore) ListFilesInPath(ctx context.Context, path string) ([]string
 	files := []string{}
 	for _, object := range objects {
 		files = append(files, *object.Key)
+	}
+	return files, nil
+}
+
+// listFilesInCache returns the cached files under path, smallest first like
+// ListFilesInPath, or none if path is not cached.
+func (fs *FileStore) listFilesInCache(path string) ([]string, error) {
+	type cachedFile struct {
+		key  string
+		size int64
+	}
+	root := filepath.Join(fs.root, path)
+	// S3 lists a missing prefix as empty.
+	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+		return []string{}, nil
+	}
+	var cachedFiles []cachedFile
+	err := filepath.WalkDir(root, func(localPath string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || tempFileName.MatchString(entry.Name()) {
+			return nil
+		}
+		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil // deleted during the walk
+		}
+		if err != nil {
+			return err
+		}
+		key, err := filepath.Rel(fs.root, localPath)
+		if err != nil {
+			return err
+		}
+		cachedFiles = append(cachedFiles, cachedFile{key: filepath.ToSlash(key), size: info.Size()})
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("listing cached files under %s: %w", path, err)
+	}
+
+	slices.SortStableFunc(cachedFiles, func(a, b cachedFile) int { return cmp.Compare(a.size, b.size) })
+	files := make([]string, 0, len(cachedFiles))
+	for _, cached := range cachedFiles {
+		files = append(files, cached.key)
 	}
 	return files, nil
 }

@@ -276,6 +276,44 @@ func TestSetLangchainClient(t *testing.T) {
 	}
 }
 
+// Requests in flight hold slots on the current semaphore, so replacing it while
+// the limit is unchanged would let more requests run than the limit allows.
+func TestSetEmbeddingRequestLimit(t *testing.T) {
+	tests := []struct {
+		name           string
+		currentSize    int64
+		size           int64
+		wantNewLimiter bool
+	}{
+		{name: "the first reconcile builds a limiter", size: 1, wantNewLimiter: true},
+		{name: "an unchanged limit keeps the limiter", currentSize: 4, size: 4},
+		{name: "a changed limit builds a new limiter", currentSize: 4, size: 8, wantNewLimiter: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			previous := embeddingRequests.Load()
+			t.Cleanup(func() { embeddingRequests.Store(previous) })
+			embeddingRequests.Store(nil)
+			if tt.currentSize != 0 {
+				embeddingRequests.Store(newEmbeddingRequestLimiter(tt.currentSize))
+			}
+			current := embeddingRequests.Load()
+
+			setEmbeddingRequestLimit(tt.size)
+
+			got := embeddingRequests.Load()
+			require.NotNil(t, got)
+			assert.Equal(t, tt.size, got.size)
+			if tt.wantNewLimiter {
+				assert.NotSame(t, current, got)
+			} else {
+				assert.Same(t, current, got)
+			}
+		})
+	}
+}
+
 // The embeddings reconciler reads the map while the ControllerConfig reconciles,
 // so it must be swapped whole and never written into.
 func TestSetEmbeddingModelCredentials(t *testing.T) {
@@ -447,7 +485,7 @@ func restoreControllerConfigGlobals(t *testing.T) {
 		controllerConfigSecretRef, controllerConfigNamespace
 	doclingSaved, doclingConfig, langchainSaved := doclingClient, doclingClientConfig, langchainClient
 	embeddings, apiKey, apiURL, modelID := embeddingModelCredentials, vlmAPIKey, vlmAPIURL, vlmModelID
-	vlmPipeline := vlmPipelineCfg.Load()
+	vlmPipeline, embeddingLimiter := vlmPipelineCfg.Load(), embeddingRequests.Load()
 	ldapClient, ldapConfig, driveConfig := LDAPClient, ldapClientConfig, GoogleDriveControllerCfg
 	cacheClient, cacheGeneration := CacheClient, cacheBuiltForGeneration
 	s3Client := awsclienthandler.FileStoreS3Client
@@ -457,6 +495,7 @@ func restoreControllerConfigGlobals(t *testing.T) {
 		doclingClient, doclingClientConfig, langchainClient = doclingSaved, doclingConfig, langchainSaved
 		embeddingModelCredentials, vlmAPIKey, vlmAPIURL, vlmModelID = embeddings, apiKey, apiURL, modelID
 		vlmPipelineCfg.Store(vlmPipeline)
+		embeddingRequests.Store(embeddingLimiter)
 		LDAPClient, ldapClientConfig, GoogleDriveControllerCfg = ldapClient, ldapConfig, driveConfig
 		CacheClient, cacheBuiltForGeneration = cacheClient, cacheGeneration
 		awsclienthandler.FileStoreS3Client = s3Client

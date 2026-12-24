@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -149,8 +150,6 @@ func (r *ChunksGeneratorReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	filePaths = unstructured.ConvertedFilePaths(filePaths)
 
 	chunkingErrors := []error{}
-	skippedFiles := []string{}
-	var filesProcessed int64
 
 	// Collect finished tasks before submitting more, so a completed one gives
 	// its slot back and frees capacity for this pass. The slice is copied
@@ -169,64 +168,18 @@ func (r *ChunksGeneratorReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
-	for _, convertedFilePath := range filePaths {
-		logger.Info("processing converted file", "file", convertedFilePath)
-		processed, err := r.processConvertedFile(ctx, convertedFilePath, chunksGeneratorCR, inputPath, outputPath, fs)
-		if err != nil {
-			// Both chunking paths refuse work at capacity rather than
-			// queueing, so the file waits for the next pass instead of
-			// failing the stage. The langchain match is on text because that
-			// client offers nothing else.
-			if errors.Is(err, docling.ErrSemaphoreUnavailable) ||
-				strings.Contains(err.Error(), langchain.SemaphoreAcquireError) {
-				logger.Error(err, "failed to process converted file, semaphore acquire error, will try again later", "file", convertedFilePath)
-				skippedFiles = append(skippedFiles, convertedFilePath)
-				continue
-			}
-			if errors.Is(err, unstructured.ErrNotAConvertedFile) {
-				// Not every object under the convert stage prefix is a
-				// converted file, and retrying cannot help. Logged at error
-				// level because something put a file here that does not
-				// belong.
-				logger.Error(err, "skipping file that is not a converted file", "file", convertedFilePath)
-				continue
-			}
-			if errors.Is(err, unstructured.ErrNoStructuredDocument) {
-				// A file converted before the structured document was asked
-				// for will not change on its own, and the attempt limit
-				// cannot stop the retries because it only covers failures
-				// after a task id exists. Skipped, not requeued: converting
-				// the file again writes a new converted file, which wakes
-				// this stage.
-				logger.Error(err, "skipping file with no structured document to chunk", "file", convertedFilePath)
-				continue
-			}
-			logger.Error(err, "failed to process converted file", "file", convertedFilePath)
-			written, storeErr := storeChunkingFailure(ctx, fs, chunksGeneratorCR, convertedFilePath, inputPath, outputPath,
-				"chunking failed")
-			if written {
-				filesProcessed++
-			}
-			chunkingErrors = append(chunkingErrors, errors.Join(err, storeErr))
-			continue
-		}
-		if processed {
-			filesProcessed++
-		}
-		logger.Info("successfully processed converted file", "file", convertedFilePath)
-	}
+	status := &chunkStatusGuard{client: r.Client, chunksGeneratorCR: chunksGeneratorCR}
+	skippedFiles, fileErrors := chunkFiles(filePaths, chunkWorkers, func(convertedFilePath string) (bool, error) {
+		return r.chunkFile(ctx, convertedFilePath, chunksGeneratorCR, inputPath, outputPath, fs, status)
+	})
+	chunkingErrors = append(chunkingErrors, fileErrors...)
 
-	// Recorded here rather than in the success patch below, because every
-	// return between the two skips that patch and the count is lost for good:
-	// the next pass finds the artifacts current and never counts them. A
-	// collected task counts itself in the patch that forgets its job.
-	if filesProcessed > 0 {
-		if err := controllerutils.StatusPatch(ctx, r.Client, chunksGeneratorCR, func() {
-			chunksGeneratorCR.Status.FilesProcessed += filesProcessed
-		}); err != nil {
-			logger.Error(err, "failed to record processed files on ChunksGenerator CR status")
-			return r.handleError(ctx, chunksGeneratorCR, err)
-		}
+	// Before the returns below, every one of which would otherwise lose the
+	// count: the next pass finds the artifacts current and never counts them.
+	// A collected task counts itself in the patch that forgets its job.
+	if err := status.flushProcessed(ctx); err != nil {
+		logger.Error(err, "failed to record processed files on ChunksGenerator CR status")
+		return r.handleError(ctx, chunksGeneratorCR, err)
 	}
 
 	if len(chunkingErrors) > 0 {
@@ -275,7 +228,169 @@ func (r *ChunksGeneratorReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	return ctrl.Result{}, nil
 }
 
-func (r *ChunksGeneratorReconciler) processConvertedFile(ctx context.Context, convertedFilePath string, chunksGeneratorCR *operatorv1alpha1.ChunksGenerator, inputPath, outputPath string, fs *filestore.FileStore) (bool, error) {
+const (
+	// chunkWorkers caps how many converted files a pass chunks at once.
+	chunkWorkers = 64
+	// chunksFilesPerStatusUpdate is how many chunked files a pass collects
+	// before patching filesProcessed, which is what wakes the embeddings stage.
+	chunksFilesPerStatusUpdate = 100
+)
+
+// chunkStatusGuard serialises a ChunksGenerator's status between the workers of
+// one pass, since each status patch merge-patches the whole jobs list.
+type chunkStatusGuard struct {
+	mu                sync.Mutex
+	client            client.Client
+	chunksGeneratorCR *operatorv1alpha1.ChunksGenerator
+	// pendingProcessed counts files added to filesProcessed but not yet patched.
+	pendingProcessed int64
+}
+
+// patch applies mutate to the status and persists it.
+func (g *chunkStatusGuard) patch(ctx context.Context, mutate func()) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return controllerutils.StatusPatch(ctx, g.client, g.chunksGeneratorCR, mutate)
+}
+
+// permanentlyFailing reports whether chunking filePath has been given up.
+func (g *chunkStatusGuard) permanentlyFailing(filePath string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.chunksGeneratorCR.IsFilePermanentlyFailing(filePath)
+}
+
+// runningTaskID returns the id of the chunking task running for filePath, or
+// "" if there is none.
+func (g *chunkStatusGuard) runningTaskID(filePath string) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if job := g.chunksGeneratorCR.GetJobByFilePath(filePath); job != nil {
+		return job.TaskID
+	}
+	return ""
+}
+
+// countProcessed adds a file to filesProcessed, patching once every
+// chunksFilesPerStatusUpdate files.
+func (g *chunkStatusGuard) countProcessed(ctx context.Context) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.pendingProcessed++
+	if g.pendingProcessed < chunksFilesPerStatusUpdate {
+		return nil
+	}
+	return g.patchProcessedLocked(ctx)
+}
+
+// flushProcessed patches the files countProcessed has not patched yet.
+func (g *chunkStatusGuard) flushProcessed(ctx context.Context) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.pendingProcessed == 0 {
+		return nil
+	}
+	return g.patchProcessedLocked(ctx)
+}
+
+// patchProcessedLocked requires mu. The count is reset even when the patch
+// fails: the in-memory status already holds it, and the next patch that changes
+// filesProcessed sends the whole value.
+func (g *chunkStatusGuard) patchProcessedLocked(ctx context.Context) error {
+	pending := g.pendingProcessed
+	g.pendingProcessed = 0
+	return controllerutils.StatusPatch(ctx, g.client, g.chunksGeneratorCR, func() {
+		g.chunksGeneratorCR.Status.FilesProcessed += pending
+	})
+}
+
+// chunkFiles calls chunk for each file, workers at a time, and returns the files
+// it reported skipped and the errors it returned. A panic becomes an error.
+func chunkFiles(filePaths []string, workers int, chunk func(convertedFilePath string) (bool, error)) ([]string, []error) {
+	var mu sync.Mutex
+	skippedFiles := []string{}
+	var chunkingErrors []error
+	var wg sync.WaitGroup
+	workerSlots := make(chan struct{}, workers)
+	for _, convertedFilePath := range filePaths {
+		workerSlots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-workerSlots }()
+			// controller-runtime recovers panics only on the reconcile goroutine.
+			defer func() {
+				if panicErr := recover(); panicErr != nil {
+					mu.Lock()
+					defer mu.Unlock()
+					chunkingErrors = append(chunkingErrors, fmt.Errorf("chunking %s panicked: %v", convertedFilePath, panicErr))
+				}
+			}()
+			skipped, err := chunk(convertedFilePath)
+			mu.Lock()
+			defer mu.Unlock()
+			if skipped {
+				skippedFiles = append(skippedFiles, convertedFilePath)
+			}
+			if err != nil {
+				chunkingErrors = append(chunkingErrors, err)
+			}
+		})
+	}
+	wg.Wait()
+	return skippedFiles, chunkingErrors
+}
+
+// chunkFile chunks one converted file and sorts the outcome: skipped reports a
+// file left for the next pass, and an error a file that failed this pass.
+func (r *ChunksGeneratorReconciler) chunkFile(ctx context.Context, convertedFilePath string, chunksGeneratorCR *operatorv1alpha1.ChunksGenerator, inputPath, outputPath string, fs *filestore.FileStore, status *chunkStatusGuard) (bool, error) {
+	logger := log.FromContext(ctx)
+	logger.Info("processing converted file", "file", convertedFilePath)
+	processed, err := r.processConvertedFile(ctx, convertedFilePath, chunksGeneratorCR, inputPath, outputPath, fs, status)
+	if err != nil {
+		// Both chunking paths refuse work at capacity rather than
+		// queueing, so the file waits for the next pass instead of
+		// failing the stage. The langchain match is on text because that
+		// client offers nothing else.
+		if errors.Is(err, docling.ErrSemaphoreUnavailable) ||
+			strings.Contains(err.Error(), langchain.SemaphoreAcquireError) {
+			logger.Error(err, "failed to process converted file, semaphore acquire error, will try again later", "file", convertedFilePath)
+			return true, nil
+		}
+		if errors.Is(err, unstructured.ErrNotAConvertedFile) {
+			// Not every object under the convert stage prefix is a
+			// converted file, and retrying cannot help. Logged at error
+			// level because something put a file here that does not
+			// belong.
+			logger.Error(err, "skipping file that is not a converted file", "file", convertedFilePath)
+			return false, nil
+		}
+		if errors.Is(err, unstructured.ErrNoStructuredDocument) {
+			// A file converted before the structured document was asked
+			// for will not change on its own, and the attempt limit
+			// cannot stop the retries because it only covers failures
+			// after a task id exists. Skipped, not requeued: converting
+			// the file again writes a new converted file, which wakes
+			// this stage.
+			logger.Error(err, "skipping file with no structured document to chunk", "file", convertedFilePath)
+			return false, nil
+		}
+		logger.Error(err, "failed to process converted file", "file", convertedFilePath)
+		written, storeErr := storeChunkingFailure(ctx, fs, chunksGeneratorCR, convertedFilePath, inputPath, outputPath,
+			"chunking failed")
+		if written {
+			storeErr = errors.Join(storeErr, status.countProcessed(ctx))
+		}
+		return false, errors.Join(err, storeErr)
+	}
+	if processed {
+		if err := status.countProcessed(ctx); err != nil {
+			return false, err
+		}
+	}
+	logger.Info("successfully processed converted file", "file", convertedFilePath)
+	return false, nil
+}
+
+func (*ChunksGeneratorReconciler) processConvertedFile(ctx context.Context, convertedFilePath string, chunksGeneratorCR *operatorv1alpha1.ChunksGenerator, inputPath, outputPath string, fs *filestore.FileStore, status *chunkStatusGuard) (bool, error) {
 	logger := log.FromContext(ctx)
 	logger.Info("processing converted file", "file", convertedFilePath)
 
@@ -284,7 +399,7 @@ func (r *ChunksGeneratorReconciler) processConvertedFile(ctx context.Context, co
 	// Given up on after repeated failures. Its chunks file does not exist, so
 	// every check below says it needs chunking, and without this it is
 	// resubmitted on every reconcile for as long as the resource lives.
-	if chunksGeneratorCR.IsFilePermanentlyFailing(convertedFilePath) {
+	if status.permanentlyFailing(convertedFilePath) {
 		logger.Info("skipping file that has permanently failed chunking", "file", convertedFilePath)
 		return false, nil
 	}
@@ -294,9 +409,9 @@ func (r *ChunksGeneratorReconciler) processConvertedFile(ctx context.Context, co
 	// would start it again on every requeue, each start taking another slot
 	// and orphaning the task id it overwrites. A job with no task id is a
 	// failed attempt and falls through to be resubmitted.
-	if job := chunksGeneratorCR.GetJobByFilePath(convertedFilePath); job != nil && job.TaskID != "" {
+	if taskID := status.runningTaskID(convertedFilePath); taskID != "" {
 		logger.Info("chunking task already running for file, nothing to start",
-			"file", convertedFilePath, "taskID", job.TaskID)
+			"file", convertedFilePath, "taskID", taskID)
 		return false, nil
 	}
 
@@ -332,7 +447,7 @@ func (r *ChunksGeneratorReconciler) processConvertedFile(ctx context.Context, co
 	// to write yet: record the task and let a later reconcile collect it. The
 	// file does not count as processed until then.
 	if result.Pending() {
-		return false, r.recordChunkJob(ctx, chunksGeneratorCR, convertedFile, convertedFilePath, config, result.TaskID)
+		return false, recordChunkJob(ctx, status, convertedFile, convertedFilePath, config, result.TaskID)
 	}
 
 	if err := storeChunks(ctx, convertedFile, config, result.Chunks,
@@ -518,22 +633,22 @@ func chunkingOptionsFrom(config operatorv1alpha1.HybridChunkerConfig) docling.Ch
 // recordChunkJob saves a task the chunker started, so a later reconcile can
 // collect it. The configuration travels with the job because the spec can
 // change while the task runs.
-func (r *ChunksGeneratorReconciler) recordChunkJob(
-	ctx context.Context, chunksGeneratorCR *operatorv1alpha1.ChunksGenerator,
+func recordChunkJob(
+	ctx context.Context, status *chunkStatusGuard,
 	convertedFile *unstructured.ConvertedFile, convertedFilePath string,
 	config operatorv1alpha1.ChunksGeneratorConfig, taskID string,
 ) error {
 	log.FromContext(ctx).Info("chunking task accepted", "taskID", taskID, "file", convertedFilePath)
 
-	// A job left behind by a failed attempt carries the count forward. The
-	// count is the only record of how many times this file has been tried,
-	// so restarting it at one here would retry forever.
-	attempt := 1
-	if previous := chunksGeneratorCR.GetJobByFilePath(convertedFilePath); previous != nil {
-		attempt = previous.Attempts + 1
-	}
-
-	return controllerutils.StatusPatch(ctx, r.Client, chunksGeneratorCR, func() {
+	chunksGeneratorCR := status.chunksGeneratorCR
+	return status.patch(ctx, func() {
+		// A job left behind by a failed attempt carries the count forward. The
+		// count is the only record of how many times this file has been tried,
+		// so restarting it at one here would retry forever.
+		attempt := 1
+		if previous := chunksGeneratorCR.GetJobByFilePath(convertedFilePath); previous != nil {
+			attempt = previous.Attempts + 1
+		}
 		chunksGeneratorCR.AddOrUpdateJob(operatorv1alpha1.ChunkJob{
 			FilePath:              convertedFilePath,
 			FileIdentifier:        convertedFile.ConvertedDocument.Metadata.FileIdentifier,

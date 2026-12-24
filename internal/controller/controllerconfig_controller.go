@@ -93,6 +93,10 @@ var (
 	ldapClientConfig        ldap.Config
 	cacheBuiltForGeneration int64
 	groupsReaderCredential  []byte
+
+	// embeddingRequests is swapped whole, like vlmPipelineCfg, because every
+	// embedding pass reads it while the ControllerConfig reconciles.
+	embeddingRequests atomic.Pointer[embeddingRequestLimiter]
 )
 
 // vlmPipelineAPIKeySecretKey is the Secret entry holding the credential for
@@ -186,6 +190,8 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	// initialize langchain client
 	setLangchainClient(int64(config.Spec.MaxConcurrentLangchainTasks))
+
+	setEmbeddingRequestLimit(config.Spec.EmbeddingRequestLimit())
 
 	logger.Info(fmt.Sprintf("Data storage bucket: %s, Data storage directory: %s", dataStorageBucket, dataStorageDirectory))
 
@@ -373,6 +379,15 @@ func setLangchainClient(maxConcurrentRequests int64) {
 		return
 	}
 	langchainClient = langchain.NewClient(langchain.ClientConfig{MaxConcurrentRequests: maxConcurrentRequests})
+}
+
+// setEmbeddingRequestLimit sets embeddingRequests, keeping the current limiter
+// while its size is unchanged, for the same reason as setDoclingClient.
+func setEmbeddingRequestLimit(size int64) {
+	if current := embeddingRequests.Load(); current != nil && current.size == size {
+		return
+	}
+	embeddingRequests.Store(newEmbeddingRequestLimiter(size))
 }
 
 // setEmbeddingModelCredentials replaces embeddingModelCredentials when they
