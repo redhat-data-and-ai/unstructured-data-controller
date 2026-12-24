@@ -428,9 +428,9 @@ func snowflakeStage(name string, stageType operatorv1alpha1.StageType, table str
 // match case-insensitively, and a stage with no account joins any.
 func TestFileStatusQueryConfig(t *testing.T) {
 	convertedStage := snowflakeStage("converted", operatorv1alpha1.StageTypeDocumentProcessor, "CONVERTED_MV")
-	convertedStage.QueryConfig.Snowflake.Account = "GDADCLC-TEST"
+	convertedStage.QueryConfig.Snowflake.Account = "MYORG-TEST"
 	chunksStage := snowflakeStage("chunks", operatorv1alpha1.StageTypeChunksGenerator, "CHUNKS_MV")
-	chunksStage.QueryConfig.Snowflake.Account = "gdadclc-test"
+	chunksStage.QueryConfig.Snowflake.Account = "myorg-test"
 	chunksStage.QueryConfig.Snowflake.Database = "chunks-db"
 	chunksStage.QueryConfig.Snowflake.Schema = "staging"
 	pipeline := pipelineWithStages(

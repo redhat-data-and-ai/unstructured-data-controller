@@ -5,7 +5,7 @@ metadata:
   labels:
     app: unstructured-data-mcp-server
 data:
-  # TODO: Replace YOUR_REALM with your actual Red Hat SSO realm
+  # TODO: Replace with the endpoints of your OIDC provider
   SSO_AUTHORIZATION_URL: "<SSO_AUTHORIZATION_URL>"
   SSO_TOKEN_URL: "<SSO_TOKEN_URL>"
   SSO_INTROSPECTION_URL: "<SSO_INTROSPECTION_URL>"
