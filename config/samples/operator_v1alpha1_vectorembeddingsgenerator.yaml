@@ -10,4 +10,4 @@ spec:
   dependsOn:
     - name: chunk
   embeddingGeneratorConfig:
-    modelName: nomic-ai/nomic-embed-text-v1.5
+    modelName: nomic-embed-text-v1.5
