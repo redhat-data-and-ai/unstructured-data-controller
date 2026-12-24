@@ -262,7 +262,7 @@ func testSetup(ctx context.Context, runningProcesses *[]exec.Cmd, config *envcon
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 		defer cancel()
 
-		pullCmd := exec.CommandContext(ctx, "kubectl", "exec", "-n", testNamespace, podName, "--", "ollama", "pull", "nomic-embed-text:latest")
+		pullCmd := exec.CommandContext(ctx, "kubectl", "exec", "-n", testNamespace, podName, "--", "ollama", "pull", "nomic-embed-text:v1.5")
 		if output, err := pullCmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("failed to pull model: %v, output: %s", err, string(output))
 		}
@@ -270,7 +270,7 @@ func testSetup(ctx context.Context, runningProcesses *[]exec.Cmd, config *envcon
 
 		// Copy model to create alias
 		log.Println("Creating model alias...")
-		copyCmd := exec.Command("kubectl", "exec", "-n", testNamespace, podName, "--", "ollama", "cp", "nomic-embed-text:latest", "nomic-embed-text-v1.5")
+		copyCmd := exec.Command("kubectl", "exec", "-n", testNamespace, podName, "--", "ollama", "cp", "nomic-embed-text:v1.5", "nomic-embed-text-v1.5")
 		if output, err := copyCmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("failed to copy model: %v, output: %s", err, string(output))
 		}
