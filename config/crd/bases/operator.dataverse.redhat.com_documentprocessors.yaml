@@ -288,6 +288,12 @@ spec:
                   properties:
                     attempts:
                       type: integer
+                    audioService:
+                      description: |-
+                        AudioService is true when this task was submitted to the recording
+                        docling. Later polls stay on that client, so a document conversion
+                        does not lose its slot when the recording service changes.
+                      type: boolean
                     createdOn:
                       type: string
                     doclingConfig:

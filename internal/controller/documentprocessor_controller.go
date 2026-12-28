@@ -52,6 +52,9 @@ const (
 
 var (
 	maxDoclingConversionAttempts = 3
+	// errRecordingServiceGone is a task whose recording docling is no longer
+	// configured. It is resubmitted rather than polled on the document service.
+	errRecordingServiceGone = errors.New("recording service is not configured")
 )
 
 // DocumentProcessorReconciler reconciles a DocumentProcessor object
@@ -228,7 +231,7 @@ func (r *DocumentProcessorReconciler) reconcileInFlightJobs(ctx context.Context,
 			// would resurrect jobs reconcileJob already settled.
 			// A released slot must not be polled again. Docling has lost the
 			// task, or the result itself is gone, so the next pass resubmits.
-			if errors.Is(err, docling.ErrSlotReleased) {
+			if taskShouldBeSubmittedAgain(err) {
 				lostJobs = append(lostJobs, job)
 				continue
 			}
@@ -313,7 +316,11 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 		}
 	}()
 
-	doclingTaskStatus, doclingResponse, err := clientForFile(job.FilePath).GetConvertedFile(ctx, job.TaskID)
+	recordingClient := clientForJob(job)
+	if job.AudioService && recordingClient == nil {
+		return fmt.Errorf("polling %s: %w", job.FilePath, errRecordingServiceGone)
+	}
+	doclingTaskStatus, doclingResponse, err := recordingClient.GetConvertedFile(ctx, job.TaskID)
 	if err != nil {
 		return err
 	}
@@ -461,9 +468,28 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 	return nil
 }
 
-// clientForFile returns the client that submitted this file. A recording's
-// slot is held on the audio client, so polling it anywhere else would free
-// the wrong slot.
+// taskShouldBeSubmittedAgain reports a poll that must not be repeated.
+// The slot has been given back when this process held it, or the task is
+// gone, or the recording service it was submitted to is gone.
+func taskShouldBeSubmittedAgain(err error) bool {
+	return errors.Is(err, docling.ErrSubmitAgain) ||
+		errors.Is(err, docling.ErrSlotReleased) ||
+		errors.Is(err, errRecordingServiceGone)
+}
+
+// clientForJob returns the client that submitted the job. A recording's slot
+// is held on the audio client, so polling it on the document client would
+// free the wrong slot.
+func clientForJob(job operatorv1alpha1.Job) *docling.Client {
+	if job.AudioService {
+		return audioDoclingClient
+	}
+	return doclingClient
+}
+
+// clientForFile returns the client a new submission uses. A recording's slot
+// is held on the audio client, so polling it anywhere else would free the
+// wrong slot.
 func clientForFile(filePath string) *docling.Client {
 	if docling.IsAudio(filePath) && audioDoclingClient != nil {
 		return audioDoclingClient
@@ -520,7 +546,8 @@ func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFi
 		logger.Error(err, "failed to get file URL")
 		return err
 	}
-	response, err := clientForFile(rawFilePath).ConvertFile(ctx, fileURL, audioDoclingConfig(*doclingCfg, rawFilePath))
+	submitClient := clientForFile(rawFilePath)
+	response, err := submitClient.ConvertFile(ctx, fileURL, audioDoclingConfig(*doclingCfg, rawFilePath))
 	if err != nil {
 		if strings.Contains(err.Error(), docling.SemaphoreAcquireError) {
 			logger.Info("semaphore full, will try again later", "filePath", rawFilePath)
@@ -557,6 +584,7 @@ func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFi
 			DocumentConverter: string(unstructured.DocumentConverterDocling),
 			DoclingConfig:     documentProcessorCR.Spec.DocumentProcessorConfig.DoclingConfig,
 			TaskID:            response.TaskID,
+			AudioService:      submitClient == audioDoclingClient && audioDoclingClient != nil,
 			Status:            response.TaskStatus,
 			CreatedOn:         time.Now().Format(time.RFC3339),
 			Attempts:          conversionAttempt,

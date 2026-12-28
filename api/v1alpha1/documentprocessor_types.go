@@ -172,9 +172,13 @@ type Job struct {
 	DocumentConverter string        `json:"documentConverter,omitempty"`
 	DoclingConfig     DoclingConfig `json:"doclingConfig,omitempty"`
 	TaskID            string        `json:"taskID,omitempty"`
-	Status            string        `json:"status,omitempty"`
-	CreatedOn         string        `json:"createdOn,omitempty"`
-	Attempts          int           `json:"attempts,omitempty"`
+	// AudioService is true when this task was submitted to the recording
+	// docling. Later polls stay on that client, so a document conversion
+	// does not lose its slot when the recording service changes.
+	AudioService bool   `json:"audioService,omitempty"`
+	Status       string `json:"status,omitempty"`
+	CreatedOn    string `json:"createdOn,omitempty"`
+	Attempts     int    `json:"attempts,omitempty"`
 }
 
 // +kubebuilder:object:root=true

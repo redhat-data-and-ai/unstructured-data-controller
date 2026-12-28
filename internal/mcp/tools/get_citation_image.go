@@ -304,7 +304,7 @@ On error: report the exact error to the user and STOP. Do NOT retry with other p
 
 		pages, dropped := citedPages(regions)
 		if len(pages) == 0 {
-			if cue, ok := spokenCue(chunk); ok {
+			if cue, ok := spokenCueFor(args.ChunkID, chunk); ok {
 				return audioCitation(ctx, log, destinations, args.PipelineName, args.ChunkID, cue), nil, nil
 			}
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{
@@ -537,6 +537,25 @@ func (l snowflakeChunkLookup) inChunks(
 
 // spokenCue reads the timed line stamped into the chunk. The time and speaker
 // live in that text, so citation does not need a new warehouse column.
+// spokenCueFor is a timed line from a recording. A document whose text
+// happens to contain the same brackets is left on the page-image path.
+func spokenCueFor(chunkID string, chunk *snowflake.ChunkResult) (docling.Cue, bool) {
+	if !recordingChunk(chunkID) {
+		return docling.Cue{}, false
+	}
+	return spokenCue(chunk)
+}
+
+// recordingChunk reports whether the converted file named by chunkID came
+// from an audio file. The converted object is the raw path plus ".json".
+func recordingChunk(chunkID string) bool {
+	parsed, err := unstructured.ParseChunkID(chunkID)
+	if err != nil {
+		return false
+	}
+	return docling.IsAudio(strings.TrimSuffix(parsed.FilePath, ".json"))
+}
+
 func spokenCue(chunk *snowflake.ChunkResult) (docling.Cue, bool) {
 	if chunk == nil {
 		return docling.Cue{}, false
@@ -601,6 +620,12 @@ func recordingURL(ctx context.Context, destinations *destinationClients, pipelin
 	if rawPath == "" || rawStage == "" {
 		return "", false
 	}
+	// A signed URL does not mean the object was synced. A missing recording
+	// stays a text citation instead of a link that 404s.
+	exists, err := destination.objectExists(ctx, rawPath, rawStage)
+	if err != nil || !exists {
+		return "", false
+	}
 	audio, err := destination.presignStoredFile(ctx, rawPath, rawStage)
 	if err != nil {
 		return "", false
@@ -612,17 +637,15 @@ func recordingURL(ctx context.Context, destinations *destinationClients, pipelin
 // like pipelines/<pipeline>/stages/<stage>/<file>, and the stage selects
 // which destination bucket holds the object.
 func stageOf(filePath string) string {
-	const marker = "stages/"
-	index := strings.Index(filePath, marker)
-	if index < 0 {
-		return ""
+	// pipelines/<name>/stages/<stage>/<file>. The name itself may be
+	// "stages" or end in "stages", so the first substring is not the marker.
+	parts := strings.Split(filePath, "/")
+	for i := 0; i+4 < len(parts); i++ {
+		if parts[i] == "pipelines" && parts[i+2] == "stages" && parts[i+3] != "" {
+			return parts[i+3]
+		}
 	}
-	rest := filePath[index+len(marker):]
-	slash := strings.Index(rest, "/")
-	if slash <= 0 {
-		return ""
-	}
-	return rest[:slash]
+	return ""
 }
 
 // findCitationChunk looks a chunk up in the embeddings view, then in the chunks

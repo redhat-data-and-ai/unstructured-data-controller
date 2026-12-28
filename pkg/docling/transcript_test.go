@@ -18,7 +18,9 @@ package docling
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestStampTranscriptWritesTheTimeIntoTheText(t *testing.T) {
@@ -36,7 +38,7 @@ func TestStampTranscriptWritesTheTimeIntoTheText(t *testing.T) {
 	if !ok {
 		t.Fatal("expected a transcript")
 	}
-	want := "[0.000-1.180] Mary: What's the weather like?"
+	want := "[0.000-1.180] «Mary» What's the weather like?"
 	if markdown != want {
 		t.Fatalf("markdown = %q", markdown)
 	}
@@ -58,6 +60,46 @@ func TestStampTranscriptAcceptsOneTrackObject(t *testing.T) {
 	_, markdown, ok := StampTranscript(raw)
 	if !ok || markdown != "[1.500-2.000] Tuesday" {
 		t.Fatalf("markdown = %q ok=%v", markdown, ok)
+	}
+}
+
+func TestParseCueKeepsAColonInTheWords(t *testing.T) {
+	line := Cue{Start: 1, End: 2, Text: "Note: bring water"}.Line()
+	cue, ok := ParseCue(line)
+	if !ok || cue.Voice != "" || cue.Text != "Note: bring water" {
+		t.Fatalf("parsed %+v ok=%v from %q", cue, ok, line)
+	}
+
+	spoken := Cue{Start: 1, End: 2, Voice: "Speaker 1", Text: "Note: bring water"}.Line()
+	cue, ok = ParseCue(spoken)
+	if !ok || cue.Voice != "Speaker 1" || cue.Text != "Note: bring water" {
+		t.Fatalf("spoken %+v ok=%v from %q", cue, ok, spoken)
+	}
+}
+
+func TestStampTranscriptRepeatsTheCueOnALongLine(t *testing.T) {
+	words := strings.Repeat("word ", 200)
+	raw := []byte(`{"texts":[{"text":"` + words + `","source":{"kind":"track","start_time":1,"end_time":9}}]}`)
+	stamped, markdown, ok := StampTranscript(raw)
+	if !ok {
+		t.Fatal("expected a transcript")
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(stamped, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	items, ok := parsed["texts"].([]any)
+	if !ok || len(items) < 2 {
+		t.Fatalf("texts = %#v", parsed["texts"])
+	}
+	for _, line := range strings.Split(markdown, "\n") {
+		cue, parsedOK := ParseCue(line)
+		if !parsedOK || cue.Start != 1 || cue.End != 9 || cue.Voice != "" {
+			t.Fatalf("line %q parsed %+v", line, cue)
+		}
+		if utf8.RuneCountInString(line) > maxSpokenRunes+len("[1.000-9.000] ") {
+			t.Fatalf("line is still too long: %d", utf8.RuneCountInString(line))
+		}
 	}
 }
 

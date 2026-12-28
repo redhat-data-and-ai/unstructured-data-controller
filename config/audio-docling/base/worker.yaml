@@ -19,6 +19,9 @@ spec:
         app.kubernetes.io/name: audio-docling
         app.kubernetes.io/component: worker
     spec:
+      # RQ finishes the recording it already has after SIGTERM. This matches
+      # docling's default job timeout, so a scale-down does not kill it.
+      terminationGracePeriodSeconds: 14400
       containers:
         - name: worker
           image: ghcr.io/docling-project/docling-serve-cpu:v1.43.0
@@ -44,11 +47,15 @@ spec:
               value: granite_speech_4_1_2b_plus
             - name: DOCLING_SERVE_ALLOWED_ASR_PRESETS
               value: granite_speech_4_1_2b_plus
-            - name: DOCLING_SERVE_ARTIFACTS_PATH
-              value: /models
+            # Leave the image artifacts path alone. Pointing it at an empty
+            # directory makes docling treat the weights as already downloaded
+            # and then fail. The speech model is not in the image, so it
+            # downloads into this cache.
+            - name: HF_HOME
+              value: /cache/huggingface
           volumeMounts:
-            - name: models
-              mountPath: /models
+            - name: cache
+              mountPath: /cache
           # One recording is in memory at a time. The request keeps the model
           # resident. The limit is above it so the decode has room to grow.
           resources:
@@ -59,5 +66,5 @@ spec:
               cpu: "4"
               memory: 20Gi
       volumes:
-        - name: models
+        - name: cache
           emptyDir: {}

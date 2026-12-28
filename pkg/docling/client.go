@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/httpclient"
@@ -44,15 +45,25 @@ const (
 
 	SemaphoreAcquireError = "failed to acquire docling semaphore"
 	SemaphorePanicError   = "semaphore: released more than held"
+
+	// maxResultFetchFailures is how many times a finished task may fail to
+	// return its body before the slot is given back and the task is submitted
+	// again. A 500 that never ends would otherwise hold the slot for good.
+	maxResultFetchFailures = 3
 )
 
 // ErrTaskNotFound reports that docling has no record of a task ID, typically
 // after a docling restart or task expiry.
 var ErrTaskNotFound = errors.New("docling task not found")
 
-// ErrSlotReleased is wrapped around an error when GetConvertedFile has already
-// freed the semaphore slot. The caller must not poll that task id again.
+// ErrSlotReleased is wrapped around an error when GetConvertedFile freed the
+// semaphore slot for this task. The caller must not poll that task id again.
 var ErrSlotReleased = errors.New("docling slot released")
+
+// ErrSubmitAgain means the task should be submitted again. The slot is freed
+// only when this client took it, so a poll of someone else's task cannot
+// give that slot away.
+var ErrSubmitAgain = errors.New("submit the docling task again")
 
 // DoclingHTTPError is returned for a non-200 docling response; match it with errors.As.
 type DoclingHTTPError struct {
@@ -212,9 +223,11 @@ type Client struct {
 	retryHTTPClient *http.Client  // reused across requests for connection pooling
 	pollHTTPClient  *http.Client  // short retry budget, for status polls
 	plainHTTPClient *http.Client  // no retry, for non-idempotent requests like task creation
-	// collected task ids already released their slot. A second poll must not
-	// take one from a conversion that is still running.
-	collected sync.Map
+	// owned task ids are the ones whose slot this client holds. Releasing
+	// anything else would take a slot from a conversion that is still running.
+	owned sync.Map
+	// resultFailures counts unread result bodies for an owned task.
+	resultFailures sync.Map
 }
 
 type DoclingResponse struct {
@@ -302,14 +315,56 @@ func (c *Client) safeRelease() {
 	c.ClientConfig.sem.Release(1)
 }
 
-// releaseOnce frees the slot for taskID a single time. Release subtracts
-// before it panics, so a second call would keep the extra subtraction even
-// after safeRelease recovered.
-func (c *Client) releaseOnce(taskID string) {
-	if _, loaded := c.collected.LoadOrStore(taskID, true); loaded {
+// own records that this client holds the slot for taskID. ConvertFile calls
+// it once docling has accepted the task.
+func (c *Client) own(taskID string) {
+	if taskID == "" {
 		return
 	}
+	c.owned.Store(taskID, struct{}{})
+}
+
+// releaseOnce frees the slot for a task this client owns, and only once.
+// Release subtracts before it panics, so a second call would keep the extra
+// subtraction even after safeRelease recovered. A task this client did not
+// submit is left alone.
+func (c *Client) releaseOnce(taskID string) bool {
+	if _, loaded := c.owned.LoadAndDelete(taskID); !loaded {
+		return false
+	}
+	c.resultFailures.Delete(taskID)
 	c.safeRelease()
+	return true
+}
+
+// resultFailed counts one unread result body. The count stays on the task
+// until the body is read or the slot is given back.
+func (c *Client) resultFailed(taskID string) int {
+	stored, _ := c.resultFailures.LoadOrStore(taskID, &atomic.Int32{})
+	counter, ok := stored.(*atomic.Int32)
+	if !ok {
+		return maxResultFetchFailures
+	}
+	return int(counter.Add(1))
+}
+
+// finishTask wraps err so the controller submits the task again. The slot is
+// returned only when this client still holds it.
+func (c *Client) finishTask(taskID string, err error) error {
+	if c.releaseOnce(taskID) {
+		return errors.Join(ErrSlotReleased, ErrSubmitAgain, err)
+	}
+	return errors.Join(ErrSubmitAgain, err)
+}
+
+// unreadResult keeps the slot while the result may still appear. After
+// maxResultFetchFailures the task is given up so the slot cannot sit on one
+// broken body forever.
+func (c *Client) unreadResult(taskID string, err error) error {
+	if c.resultFailed(taskID) < maxResultFetchFailures {
+		return err
+	}
+	return c.finishTask(taskID, err)
 }
 
 func (c *Client) convertSourceAsyncEndpoint() (string, error) {
@@ -461,7 +516,12 @@ func (c *Client) ConvertFile(
 	if err = json.Unmarshal(body, &asyncResponse); err != nil {
 		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
+	// An empty id would hold the slot until restart: nothing else can free it.
+	if asyncResponse.TaskID == "" {
+		return nil, errors.New("docling accepted the convert request but returned no task id")
+	}
 
+	c.own(asyncResponse.TaskID)
 	success = true
 	return &asyncResponse, nil
 }
@@ -505,11 +565,10 @@ func (c *Client) GetConvertedFile(ctx context.Context, taskID string) (TaskStatu
 	// get the task status
 	isValidStatus, taskStatus, err := c.getTaskStatus(ctx, taskID)
 	if err != nil {
-		// A lost task is over. A failed poll is not, and releasing it would
-		// take a slot from another conversion the next time this id is polled.
+		// A lost task is over. A failed poll is not, and releasing a task this
+		// client did not submit would take a slot from another conversion.
 		if errors.Is(err, ErrTaskNotFound) {
-			c.releaseOnce(taskID)
-			return "", nil, fmt.Errorf("failed to get task status: %w", errors.Join(ErrSlotReleased, err))
+			return "", nil, c.finishTask(taskID, fmt.Errorf("failed to get task status: %w", err))
 		}
 		return "", nil, fmt.Errorf("failed to get task status: %w", err)
 	}
@@ -541,16 +600,16 @@ func (c *Client) GetConvertedFile(ctx context.Context, taskID string) (TaskStatu
 	if err != nil {
 		var httpErr *DoclingHTTPError
 		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
-			c.releaseOnce(taskID)
-			return "", nil, fmt.Errorf("failed to get response body: %w", errors.Join(ErrSlotReleased, err))
+			return "", nil, c.finishTask(taskID, fmt.Errorf("failed to get response body: %w", err))
 		}
-		return "", nil, fmt.Errorf("failed to get response body: %w", err)
+		return "", nil, c.unreadResult(taskID, fmt.Errorf("failed to get response body: %w", err))
 	}
 	defer func() { _ = bodyResponse.Close() }()
 
 	if err := json.NewDecoder(bodyResponse).Decode(&doclingResponse); err != nil {
-		return "", nil, fmt.Errorf("failed to decode response: %w", err)
+		return "", nil, c.unreadResult(taskID, fmt.Errorf("failed to decode response: %w", err))
 	}
+	c.resultFailures.Delete(taskID)
 
 	// now let's free up the semaphore based on task status
 	switch doclingResponse.Status {

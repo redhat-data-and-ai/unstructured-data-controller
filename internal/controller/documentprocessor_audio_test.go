@@ -17,8 +17,10 @@ You may obtain a copy of the License at
 package controller
 
 import (
+	"errors"
 	"testing"
 
+	operatorv1alpha1 "github.com/redhat-data-and-ai/unstructured-data-controller/api/v1alpha1"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/docling"
 )
 
@@ -74,5 +76,41 @@ func TestAudioDoclingConfigPreset(t *testing.T) {
 	document := audioDoclingConfig(docling.DoclingConfig{AsrPreset: "whisper_tiny"}, "notes.pdf")
 	if document.AsrPreset != "whisper_tiny" || document.FromFormats != nil {
 		t.Fatalf("document config = %#v", document)
+	}
+}
+
+func TestClientForJobStaysWithTheServiceThatSubmitted(t *testing.T) {
+	documents := docling.NewClientFromURL(&docling.ClientConfig{URL: "http://docling:5001", MaxConcurrentRequests: 1})
+	recordings := docling.NewClientFromURL(&docling.ClientConfig{URL: "http://audio-docling:5001", MaxConcurrentRequests: 1})
+	previousDocument, previousAudio := doclingClient, audioDoclingClient
+	t.Cleanup(func() { doclingClient, audioDoclingClient = previousDocument, previousAudio })
+	doclingClient = documents
+	audioDoclingClient = nil
+
+	if got := clientForJob(operatorv1alpha1.Job{FilePath: "meeting.wav", AudioService: true}); got != nil {
+		t.Fatal("a recording was polled after its service was removed")
+	}
+	if got := clientForJob(operatorv1alpha1.Job{FilePath: "notes.pdf"}); got != documents {
+		t.Fatal("a document left the document client")
+	}
+
+	audioDoclingClient = recordings
+	if got := clientForJob(operatorv1alpha1.Job{AudioService: true}); got != recordings {
+		t.Fatal("a recording left the audio client")
+	}
+	if got := clientForJob(operatorv1alpha1.Job{FilePath: "meeting.wav"}); got != documents {
+		t.Fatal("a task submitted to the document service followed the file extension")
+	}
+}
+
+func TestTaskShouldBeSubmittedAgain(t *testing.T) {
+	if !taskShouldBeSubmittedAgain(docling.ErrSubmitAgain) {
+		t.Fatal("a task docling has lost was polled again")
+	}
+	if !taskShouldBeSubmittedAgain(errRecordingServiceGone) {
+		t.Fatal("a task with no recording service was polled on the document service")
+	}
+	if taskShouldBeSubmittedAgain(errors.New("status unread")) {
+		t.Fatal("a transient poll was treated as a lost task")
 	}
 }

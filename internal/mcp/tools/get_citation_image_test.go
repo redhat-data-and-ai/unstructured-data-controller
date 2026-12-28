@@ -267,7 +267,7 @@ func TestFindCitationChunk(t *testing.T) {
 
 func TestSpokenCue(t *testing.T) {
 	cue, ok := spokenCue(&snowflake.ChunkResult{
-		ChunkText: "heading\n[1.220-2.980] Speaker 1: Yeah, who are gonna meet up?",
+		ChunkText: "heading\n[1.220-2.980] «Speaker 1» Yeah, who are gonna meet up?",
 	})
 	require.True(t, ok)
 	assert.Equal(t, "Speaker 1", cue.Voice)
@@ -279,11 +279,21 @@ func TestSpokenCue(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = spokenCue(nil)
 	assert.False(t, ok)
+
+	document := &snowflake.ChunkResult{RawText: "[1.000-2.000] example syntax"}
+	_, ok = spokenCueFor("pipelines/audio/stages/convert/notes.pdf.json#0", document)
+	assert.False(t, ok, "a document that happens to contain the brackets is not speech")
+	cue, ok = spokenCueFor("pipelines/audio/stages/convert/meeting.wav.json#0", document)
+	require.True(t, ok)
+	assert.Equal(t, "example syntax", cue.Text)
+	assert.Empty(t, cue.Voice)
 }
 
 func TestStageOf(t *testing.T) {
 	assert.Equal(t, "convert", stageOf("pipelines/audio/stages/convert/meeting.wav.json"))
 	assert.Equal(t, "crawl", stageOf("pipelines/audio/stages/crawl/meeting.wav"))
+	assert.Equal(t, "convert", stageOf("pipelines/audio-stages/stages/convert/meeting.wav.json"))
+	assert.Equal(t, "convert", stageOf("pipelines/stages/stages/convert/meeting.wav.json"))
 	assert.Empty(t, stageOf("meeting.wav"))
 	assert.Empty(t, stageOf("pipelines/audio/stages"))
 }

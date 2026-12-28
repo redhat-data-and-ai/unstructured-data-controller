@@ -24,7 +24,14 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
+
+// maxSpokenRunes is how long one stamped line may be. A chunker that splits a
+// longer line keeps the time only on the first piece, so the rest is written
+// as its own text item with the same cue. 400 runes stays inside a small
+// embedding window.
+const maxSpokenRunes = 400
 
 // DefaultASRPreset is the speech model used when a recording does not name one
 // and no audio docling service is configured. It transcribes and leaves the
@@ -45,7 +52,8 @@ type Cue struct {
 	Text  string
 }
 
-var cueLine = regexp.MustCompile(`^\[(\d+\.\d{3})-(\d+\.\d{3})\] (?:([^:\n]+): )?(.+)$`)
+// The speaker sits in «», so a colon in the words is not read as a speaker.
+var cueLine = regexp.MustCompile(`^\[(\d+\.\d{3})-(\d+\.\d{3})\](?: «([^»]*)»)? (.+)$`)
 
 // IsAudio reports whether path is a recording docling transcribes natively.
 func IsAudio(filePath string) bool {
@@ -61,7 +69,7 @@ func IsAudio(filePath string) bool {
 func (c Cue) Line() string {
 	head := fmt.Sprintf("[%.3f-%.3f]", c.Start, c.End)
 	if c.Voice != "" {
-		return head + " " + c.Voice + ": " + c.Text
+		return head + " «" + c.Voice + "» " + c.Text
 	}
 	return head + " " + c.Text
 }
@@ -100,28 +108,40 @@ func StampTranscript(document []byte) ([]byte, string, bool) {
 	}
 
 	lines := make([]string, 0, len(items))
+	next := make([]any, 0, len(items))
 	stamped := false
 	for _, item := range items {
 		fields, ok := item.(map[string]any)
 		if !ok {
+			next = append(next, item)
 			continue
 		}
 		words := asString(fields["text"])
 		cue, ok := cueFrom(fields["source"], words)
 		if !ok {
+			next = append(next, item)
 			if words != "" {
 				lines = append(lines, words)
 			}
 			continue
 		}
-		line := cue.Line()
-		fields["text"] = line
-		if _, present := fields["orig"]; present {
-			fields["orig"] = line
+		for i, piece := range splitSpoken(words) {
+			target := fields
+			if i > 0 {
+				target = cloneItem(fields)
+			}
+			cue.Text = piece
+			line := cue.Line()
+			target["text"] = line
+			if _, present := target["orig"]; present {
+				target["orig"] = line
+			}
+			next = append(next, target)
+			lines = append(lines, line)
 		}
-		lines = append(lines, line)
 		stamped = true
 	}
+	parsed["texts"] = next
 	if !stamped {
 		return document, "", false
 	}
@@ -161,6 +181,71 @@ func cueFrom(source any, words string) (Cue, bool) {
 		return Cue{}, false
 	}
 	return Cue{Start: start, End: end, Voice: strings.TrimSpace(asString(fields["voice"])), Text: words}, true
+}
+
+func cloneItem(fields map[string]any) map[string]any {
+	clone := make(map[string]any, len(fields))
+	for key, value := range fields {
+		clone[key] = value
+	}
+	return clone
+}
+
+// splitSpoken breaks words on spaces so each piece can carry its own cue.
+// A single word longer than the limit is split by rune.
+func splitSpoken(words string) []string {
+	words = strings.TrimSpace(words)
+	if words == "" || utf8.RuneCountInString(words) <= maxSpokenRunes {
+		return []string{words}
+	}
+	var parts []string
+	var current []string
+	runes := 0
+	flush := func() {
+		if len(current) == 0 {
+			return
+		}
+		parts = append(parts, strings.Join(current, " "))
+		current = nil
+		runes = 0
+	}
+	for _, word := range strings.Fields(words) {
+		wordRunes := utf8.RuneCountInString(word)
+		if runes > 0 && runes+1+wordRunes > maxSpokenRunes {
+			flush()
+		}
+		if wordRunes > maxSpokenRunes {
+			flush()
+			parts = append(parts, splitRunes(word, maxSpokenRunes)...)
+			continue
+		}
+		if runes > 0 {
+			runes++
+		}
+		current = append(current, word)
+		runes += wordRunes
+	}
+	flush()
+	if len(parts) == 0 {
+		return []string{words}
+	}
+	return parts
+}
+
+func splitRunes(word string, limit int) []string {
+	var parts []string
+	buf := make([]rune, 0, limit)
+	for _, r := range word {
+		if len(buf) == limit {
+			parts = append(parts, string(buf))
+			buf = buf[:0]
+		}
+		buf = append(buf, r)
+	}
+	if len(buf) > 0 {
+		parts = append(parts, string(buf))
+	}
+	return parts
 }
 
 func asString(value any) string {
