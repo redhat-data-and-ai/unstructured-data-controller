@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/httpclient"
@@ -48,6 +49,10 @@ const (
 // ErrTaskNotFound reports that docling has no record of a task ID, typically
 // after a docling restart or task expiry.
 var ErrTaskNotFound = errors.New("docling task not found")
+
+// ErrSlotReleased is wrapped around an error when GetConvertedFile has already
+// freed the semaphore slot. The caller must not poll that task id again.
+var ErrSlotReleased = errors.New("docling slot released")
 
 // DoclingHTTPError is returned for a non-200 docling response; match it with errors.As.
 type DoclingHTTPError struct {
@@ -174,6 +179,9 @@ type DoclingConfig struct {
 	PageRange                       []int                    `json:"page_range,omitempty"`
 	MdPageBreakPlaceholder          string                   `json:"md_page_break_placeholder,omitempty"`
 	AbortOnError                    bool                     `json:"abort_on_error"`
+	// AsrPreset selects the speech model docling-serve uses for audio and video.
+	// Empty leaves the server default. A recording sets this; a document does not.
+	AsrPreset string `json:"asr_preset,omitempty"`
 }
 
 type ClientConfig struct {
@@ -204,6 +212,9 @@ type Client struct {
 	retryHTTPClient *http.Client  // reused across requests for connection pooling
 	pollHTTPClient  *http.Client  // short retry budget, for status polls
 	plainHTTPClient *http.Client  // no retry, for non-idempotent requests like task creation
+	// collected task ids already released their slot. A second poll must not
+	// take one from a conversion that is still running.
+	collected sync.Map
 }
 
 type DoclingResponse struct {
@@ -289,6 +300,16 @@ func (c *Client) safeRelease() {
 		_ = recover()
 	}()
 	c.ClientConfig.sem.Release(1)
+}
+
+// releaseOnce frees the slot for taskID a single time. Release subtracts
+// before it panics, so a second call would keep the extra subtraction even
+// after safeRelease recovered.
+func (c *Client) releaseOnce(taskID string) {
+	if _, loaded := c.collected.LoadOrStore(taskID, true); loaded {
+		return
+	}
+	c.safeRelease()
 }
 
 func (c *Client) convertSourceAsyncEndpoint() (string, error) {
@@ -484,19 +505,22 @@ func (c *Client) GetConvertedFile(ctx context.Context, taskID string) (TaskStatu
 	// get the task status
 	isValidStatus, taskStatus, err := c.getTaskStatus(ctx, taskID)
 	if err != nil {
-		c.safeRelease()
+		// A lost task is over. A failed poll is not, and releasing it would
+		// take a slot from another conversion the next time this id is polled.
+		if errors.Is(err, ErrTaskNotFound) {
+			c.releaseOnce(taskID)
+			return "", nil, fmt.Errorf("failed to get task status: %w", errors.Join(ErrSlotReleased, err))
+		}
 		return "", nil, fmt.Errorf("failed to get task status: %w", err)
 	}
 
 	if !isValidStatus {
-		// for some reason invalid task status received, we will return the error and release the semaphore
-		c.safeRelease()
 		return "", nil, fmt.Errorf("invalid task status received for task id: %s", taskID)
 	}
 
 	// Returned as a status, not an error, so the caller counts it as a failed attempt.
 	if taskStatus.TaskStatus == TaskStatusFailure {
-		c.safeRelease()
+		c.releaseOnce(taskID)
 		return TaskStatusFailure, nil, nil
 	}
 
@@ -508,7 +532,6 @@ func (c *Client) GetConvertedFile(ctx context.Context, taskID string) (TaskStatu
 	// let's fetch the result from the task now
 	taskResultURL, err := c.getTaskResultEndpoint(taskID)
 	if err != nil {
-		c.safeRelease()
 		return "", nil, fmt.Errorf("failed to get task result endpoint: %w", err)
 	}
 
@@ -516,13 +539,16 @@ func (c *Client) GetConvertedFile(ctx context.Context, taskID string) (TaskStatu
 	var doclingResponse DoclingResponse
 	bodyResponse, err := c.doDoclingRequest(ctx, c.retryHTTPClient, http.MethodGet, taskResultURL, nil)
 	if err != nil {
-		c.safeRelease()
+		var httpErr *DoclingHTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
+			c.releaseOnce(taskID)
+			return "", nil, fmt.Errorf("failed to get response body: %w", errors.Join(ErrSlotReleased, err))
+		}
 		return "", nil, fmt.Errorf("failed to get response body: %w", err)
 	}
 	defer func() { _ = bodyResponse.Close() }()
 
 	if err := json.NewDecoder(bodyResponse).Decode(&doclingResponse); err != nil {
-		c.safeRelease()
 		return "", nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
@@ -534,13 +560,14 @@ func (c *Client) GetConvertedFile(ctx context.Context, taskID string) (TaskStatu
 	case TaskStatusFailure, TaskStatusSkipped:
 		// free up the semaphore because the processing in docling is completed
 		logger.Error(fmt.Errorf("task failed: task id: %s", taskID), "task failed")
-		c.safeRelease()
+		c.releaseOnce(taskID)
 	case TaskStatusPartialSuccess, TaskStatusSuccess:
 		// free up the semaphore because the processing in docling is completed
 		logger.Info("task completed successfully", "task id", taskID)
-		c.safeRelease()
+		c.releaseOnce(taskID)
 	default:
-		c.safeRelease()
+		// Not a finished task. Releasing and polling again would take a slot
+		// from a conversion that is still running.
 		return "", nil, fmt.Errorf("invalid task status received for task id: %s", taskID)
 	}
 

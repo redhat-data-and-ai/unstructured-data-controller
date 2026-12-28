@@ -1,0 +1,10 @@
+# KEDA reads the Redis password from the Secret. The password is not in git.
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: audio-docling-redis
+spec:
+  secretTargetRef:
+    - parameter: password
+      name: audio-docling-redis
+      key: password

@@ -1,0 +1,7 @@
+# Audio docling transcribes recordings. Documents stay on the ControllerConfig
+# doclingServeURL. One worker stays running. Apply config/audio-docling/scale
+# as well so more workers start when recordings are waiting.
+resources:
+  - base
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization

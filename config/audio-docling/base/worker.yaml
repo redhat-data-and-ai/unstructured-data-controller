@@ -1,0 +1,63 @@
+# One worker stays running with the speech model loaded. Each worker takes one
+# recording. config/audio-docling/scale adds workers while recordings wait.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: audio-docling-worker
+  labels:
+    app.kubernetes.io/name: audio-docling
+    app.kubernetes.io/component: worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: audio-docling
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: audio-docling
+        app.kubernetes.io/component: worker
+    spec:
+      containers:
+        - name: worker
+          image: ghcr.io/docling-project/docling-serve-cpu:v1.43.0
+          command:
+            - docling-serve
+          args:
+            - rq-worker
+          env:
+            - name: DOCLING_SERVE_ENG_KIND
+              value: rq
+            - name: DOCLING_SERVE_ENG_RQ_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: audio-docling-redis
+                  key: url
+            - name: DOCLING_SERVE_ENG_RQ_QUEUE_NAME
+              value: audio
+            - name: DOCLING_SERVE_LOAD_MODELS_AT_BOOT
+              value: "true"
+            - name: DOCLING_SERVE_IDLE_UNLOAD_SECONDS
+              value: "0"
+            - name: DOCLING_SERVE_DEFAULT_ASR_PRESET
+              value: granite_speech_4_1_2b_plus
+            - name: DOCLING_SERVE_ALLOWED_ASR_PRESETS
+              value: granite_speech_4_1_2b_plus
+            - name: DOCLING_SERVE_ARTIFACTS_PATH
+              value: /models
+          volumeMounts:
+            - name: models
+              mountPath: /models
+          # One recording is in memory at a time. The request keeps the model
+          # resident. The limit is above it so the decode has room to grow.
+          resources:
+            requests:
+              cpu: "2"
+              memory: 16Gi
+            limits:
+              cpu: "4"
+              memory: 20Gi
+      volumes:
+        - name: models
+          emptyDir: {}

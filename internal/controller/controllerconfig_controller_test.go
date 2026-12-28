@@ -241,6 +241,73 @@ func TestSetDoclingClient(t *testing.T) {
 	}
 }
 
+func TestSetAudioDoclingClient(t *testing.T) {
+	cfg := docling.ClientConfig{URL: "http://audio-docling:5001", MaxConcurrentRequests: 4, HTTPTimeout: time.Minute}
+	raised := cfg
+	raised.MaxConcurrentRequests = 8
+
+	tests := []struct {
+		name      string
+		hasClient bool
+		cfg       docling.ClientConfig
+		wantNil   bool
+		wantBuilt bool
+	}{
+		{name: "no audio service clears the client", cfg: docling.ClientConfig{}, hasClient: true, wantNil: true},
+		{name: "the first audio service builds a client", cfg: cfg, wantBuilt: true},
+		{name: "an unchanged audio service keeps the client", hasClient: true, cfg: cfg},
+		{name: "a changed audio limit builds a new client", hasClient: true, cfg: raised, wantBuilt: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			previousClient, previousConfig := audioDoclingClient, audioDoclingClientConfig
+			t.Cleanup(func() { audioDoclingClient, audioDoclingClientConfig = previousClient, previousConfig })
+			audioDoclingClient, audioDoclingClientConfig = nil, docling.ClientConfig{}
+			if tt.hasClient {
+				built := cfg
+				audioDoclingClient = docling.NewClientFromURL(&built)
+				audioDoclingClientConfig = cfg
+			}
+			current := audioDoclingClient
+
+			setAudioDoclingClient(tt.cfg)
+
+			if tt.wantNil {
+				assert.Nil(t, audioDoclingClient)
+				assert.Equal(t, docling.ClientConfig{}, audioDoclingClientConfig)
+				return
+			}
+			if !tt.wantBuilt {
+				assert.Same(t, current, audioDoclingClient)
+				return
+			}
+			require.NotNil(t, audioDoclingClient)
+			if current != nil {
+				assert.NotSame(t, current, audioDoclingClient)
+			}
+			assert.Equal(t, tt.cfg, audioDoclingClientConfig)
+		})
+	}
+}
+
+func TestRecordingClientConfig(t *testing.T) {
+	document := docling.ClientConfig{URL: "http://docling:5001", Key: "shared-key", HTTPTimeout: time.Minute}
+	spec := operatorv1alpha1.ControllerConfigSpec{}
+	if got := recordingClientConfig(spec, document); got != (docling.ClientConfig{}) {
+		t.Fatalf("recordingClientConfig() = %#v, want a zero config", got)
+	}
+
+	spec.AudioDoclingServeURL = "http://audio-docling:5001"
+	got := recordingClientConfig(spec, document)
+	if got.URL != spec.AudioDoclingServeURL || got.Key != document.Key || got.HTTPTimeout != document.HTTPTimeout {
+		t.Fatalf("recordingClientConfig() = %#v", got)
+	}
+	if got.MaxConcurrentRequests != int64(operatorv1alpha1.DefaultMaxConcurrentAudioDoclingTasks) {
+		t.Fatalf("MaxConcurrentRequests = %d", got.MaxConcurrentRequests)
+	}
+}
+
 func TestSetLangchainClient(t *testing.T) {
 	tests := []struct {
 		name          string

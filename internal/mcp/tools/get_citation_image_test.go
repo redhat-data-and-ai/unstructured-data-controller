@@ -264,3 +264,26 @@ func TestFindCitationChunk(t *testing.T) {
 		})
 	}
 }
+
+func TestSpokenCue(t *testing.T) {
+	cue, ok := spokenCue(&snowflake.ChunkResult{
+		ChunkText: "heading\n[1.220-2.980] Speaker 1: Yeah, who are gonna meet up?",
+	})
+	require.True(t, ok)
+	assert.Equal(t, "Speaker 1", cue.Voice)
+	assert.Equal(t, "Yeah, who are gonna meet up?", cue.Text)
+	assert.InDelta(t, 1.220, cue.Start, 0.0001)
+	assert.InDelta(t, 2.980, cue.End, 0.0001)
+
+	_, ok = spokenCue(&snowflake.ChunkResult{RawText: "a spreadsheet cell"})
+	assert.False(t, ok)
+	_, ok = spokenCue(nil)
+	assert.False(t, ok)
+}
+
+func TestStageOf(t *testing.T) {
+	assert.Equal(t, "convert", stageOf("pipelines/audio/stages/convert/meeting.wav.json"))
+	assert.Equal(t, "crawl", stageOf("pipelines/audio/stages/crawl/meeting.wav"))
+	assert.Empty(t, stageOf("meeting.wav"))
+	assert.Empty(t, stageOf("pipelines/audio/stages"))
+}

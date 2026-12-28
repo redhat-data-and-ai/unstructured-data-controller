@@ -131,6 +131,7 @@ func (r *DocumentProcessorReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		DocumentTimeout:                 parseFloat64Ptr(cfg.DocumentTimeout),
 		PageRange:                       cfg.PageRange,
 		MdPageBreakPlaceholder:          cfg.MdPageBreakPlaceholder,
+		AsrPreset:                       cfg.AsrPreset,
 	}
 
 	// Inject auth header into wire config only (secret, not stored in metadata).
@@ -225,7 +226,9 @@ func (r *DocumentProcessorReconciler) reconcileInFlightJobs(ctx context.Context,
 		if err := r.reconcileJob(ctx, job, documentProcessorCR, inputPath, outputPath, fs); err != nil {
 			// Collected, not patched here: rebuilding Status.Jobs from this loop
 			// would resurrect jobs reconcileJob already settled.
-			if errors.Is(err, docling.ErrTaskNotFound) {
+			// A released slot must not be polled again. Docling has lost the
+			// task, or the result itself is gone, so the next pass resubmits.
+			if errors.Is(err, docling.ErrSlotReleased) {
 				lostJobs = append(lostJobs, job)
 				continue
 			}
@@ -310,7 +313,7 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 		}
 	}()
 
-	doclingTaskStatus, doclingResponse, err := doclingClient.GetConvertedFile(ctx, job.TaskID)
+	doclingTaskStatus, doclingResponse, err := clientForFile(job.FilePath).GetConvertedFile(ctx, job.TaskID)
 	if err != nil {
 		return err
 	}
@@ -378,6 +381,12 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 			content.RenderedPages = stored
 		}
 
+		// Chunking and embedding only see this text, and citation reads the time
+		// back out of it. A document with no track source is left unchanged.
+		if stamped, markdown, ok := docling.StampTranscript(content.DoclingDocument); ok {
+			content.DoclingDocument = stamped
+			content.Markdown = markdown
+		}
 		content.Markdown = docling.StripImageLinks(content.Markdown)
 
 		convertedFile := unstructured.ConvertedFile{
@@ -452,6 +461,38 @@ func (r *DocumentProcessorReconciler) reconcileJob(ctx context.Context, job oper
 	return nil
 }
 
+// clientForFile returns the client that submitted this file. A recording's
+// slot is held on the audio client, so polling it anywhere else would free
+// the wrong slot.
+func clientForFile(filePath string) *docling.Client {
+	if docling.IsAudio(filePath) && audioDoclingClient != nil {
+		return audioDoclingClient
+	}
+	return doclingClient
+}
+
+// audioDoclingConfig asks docling for its native transcript of a recording.
+// The stage config is left as it is for every other file.
+func audioDoclingConfig(cfg docling.DoclingConfig, filePath string) docling.DoclingConfig {
+	if !docling.IsAudio(filePath) {
+		return cfg
+	}
+	cfg.FromFormats = []string{"audio"}
+	if strings.TrimSpace(cfg.AsrPreset) == "" {
+		// The audio service only allows the speaker model. A recording that
+		// still shares the document service stays on the small preset, which
+		// does not load that model into the document pod.
+		cfg.AsrPreset = docling.DefaultASRPreset
+		if audioDoclingClient != nil {
+			cfg.AsrPreset = docling.SpeakerASRPreset
+		}
+	}
+	if !slices.Contains(cfg.ToFormats, "json") {
+		cfg.ToFormats = append(append([]string{}, cfg.ToFormats...), "json")
+	}
+	return cfg
+}
+
 func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFilePath string, documentProcessorCR *operatorv1alpha1.DocumentProcessor, doclingCfg *docling.DoclingConfig, inputPath, outputPath string, fs *filestore.FileStore) error {
 	logger := log.FromContext(ctx)
 	logger.Info("processing document", "rawFilePath", rawFilePath)
@@ -479,7 +520,7 @@ func (r *DocumentProcessorReconciler) processDocument(ctx context.Context, rawFi
 		logger.Error(err, "failed to get file URL")
 		return err
 	}
-	response, err := doclingClient.ConvertFile(ctx, fileURL, *doclingCfg)
+	response, err := clientForFile(rawFilePath).ConvertFile(ctx, fileURL, audioDoclingConfig(*doclingCfg, rawFilePath))
 	if err != nil {
 		if strings.Contains(err.Error(), docling.SemaphoreAcquireError) {
 			logger.Info("semaphore full, will try again later", "filePath", rawFilePath)

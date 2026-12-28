@@ -59,14 +59,19 @@ func TestGetConvertedFileMapsOnlyAPoll404ToTaskNotFound(t *testing.T) {
 		wantNotFound   bool
 		wantHTTPStatus int
 		// taskEnded is set only where the response proves the task is over, so
-		// freeing its slot is correct. A failed poll proves nothing, so that row
-		// makes no claim about the slot either way.
+		// freeing its slot is correct. slotHeld is a poll that did not finish:
+		// releasing it would take a slot from another conversion on the retry.
 		taskEnded bool
+		slotHeld  bool
 	}{
 		{name: "poll 404 means docling lost the task", pollStatus: http.StatusNotFound,
 			wantNotFound: true, taskEnded: true},
 		{name: "poll 500 is a typed error, not a lost task",
-			pollStatus: http.StatusInternalServerError, wantHTTPStatus: http.StatusInternalServerError},
+			pollStatus: http.StatusInternalServerError, wantHTTPStatus: http.StatusInternalServerError,
+			slotHeld: true},
+		{name: "result 500 leaves the slot held",
+			pollStatus: http.StatusOK, resultStatus: http.StatusInternalServerError,
+			wantHTTPStatus: http.StatusInternalServerError, slotHeld: true},
 		{name: "result 404 is a typed error, not a lost task",
 			pollStatus: http.StatusOK, resultStatus: http.StatusNotFound, wantHTTPStatus: http.StatusNotFound,
 			taskEnded: true},
@@ -103,9 +108,43 @@ func TestGetConvertedFileMapsOnlyAPoll404ToTaskNotFound(t *testing.T) {
 			}
 			if test.taskEnded {
 				requireSlotFree(t, client)
+				assert.ErrorIs(t, err, ErrSlotReleased)
+			}
+			if test.slotHeld {
+				require.False(t, client.ClientConfig.sem.TryAcquire(1), "a poll that did not finish must keep its slot")
+				require.False(t, errors.Is(err, ErrSlotReleased))
 			}
 		})
 	}
+}
+
+func TestGetConvertedFileDoesNotReleaseAFinishedTaskTwice(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v1/status/poll/"):
+			writeStatus(t, w, TaskStatusSuccess)
+		case strings.HasPrefix(r.URL.Path, "/v1/result/"):
+			if _, err := w.Write([]byte(`{"document":{"json_content":{"texts":[]}},"status":"success"}`)); err != nil {
+				t.Errorf("write result: %v", err)
+			}
+		default:
+			t.Errorf("unexpected request to %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClientFromURL(&ClientConfig{URL: server.URL, MaxConcurrentRequests: 1, RetryPolicy: &noRetry})
+	require.True(t, client.ClientConfig.sem.TryAcquire(1), "taking the slot the submit would hold")
+
+	status, _, err := client.GetConvertedFile(context.Background(), "task-1")
+	require.NoError(t, err)
+	assert.Equal(t, TaskStatusSuccess, status)
+	status, _, err = client.GetConvertedFile(context.Background(), "task-1")
+	require.NoError(t, err)
+	assert.Equal(t, TaskStatusSuccess, status)
+
+	require.True(t, client.ClientConfig.sem.TryAcquire(1), "the slot should be free after the first success")
+	require.False(t, client.ClientConfig.sem.TryAcquire(1), "a second poll must not free a slot it does not hold")
 }
 
 func TestGetConvertedFileReportsAPolledFailureAsAStatus(t *testing.T) {

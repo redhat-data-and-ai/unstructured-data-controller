@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: audio-docling
+  labels:
+    app.kubernetes.io/name: audio-docling
+    app.kubernetes.io/component: api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: audio-docling
+      app.kubernetes.io/component: api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: audio-docling
+        app.kubernetes.io/component: api
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/docling-project/docling-serve-cpu:v1.43.0
+          env:
+            - name: DOCLING_SERVE_ENG_KIND
+              value: rq
+            - name: DOCLING_SERVE_ENG_RQ_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: audio-docling-redis
+                  key: url
+            - name: DOCLING_SERVE_ENG_RQ_QUEUE_NAME
+              value: audio
+            # The API only enqueues. The worker owns the speech model, so this
+            # process must not load it or it becomes a second heavy pod.
+            - name: DOCLING_SERVE_LOAD_MODELS_AT_BOOT
+              value: "false"
+            - name: DOCLING_SERVE_ENABLE_UI
+              value: "false"
+            - name: DOCLING_SERVE_DEFAULT_ASR_PRESET
+              value: granite_speech_4_1_2b_plus
+            - name: DOCLING_SERVE_ALLOWED_ASR_PRESETS
+              value: granite_speech_4_1_2b_plus
+            - name: UVICORN_WORKERS
+              value: "1"
+          ports:
+            - name: http
+              containerPort: 5001
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 2Gi

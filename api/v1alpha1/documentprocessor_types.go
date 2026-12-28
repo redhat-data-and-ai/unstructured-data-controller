@@ -445,6 +445,12 @@ type DoclingConfig struct {
 	PageRange []int `json:"page_range,omitempty"`
 	// +optional
 	MdPageBreakPlaceholder string `json:"md_page_break_placeholder,omitempty"`
+	// AsrPreset selects docling's speech model for a recording.
+	// Empty uses granite_speech_4_1_2b_plus when ControllerConfig names an
+	// audio docling service, and whisper_tiny otherwise. A document that is
+	// not audio ignores it.
+	// +optional
+	AsrPreset string `json:"asr_preset,omitempty"`
 	// Deprecated: this field is ignored; abort_on_error is always false.
 	// +optional
 	AbortOnError bool `json:"abort_on_error,omitempty"`

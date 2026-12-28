@@ -1,0 +1,7 @@
+# Requires KEDA. The worker deployment stays at one replica without this.
+resources:
+  - ../base
+  - trigger-authentication.yaml
+  - scaledobject.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization

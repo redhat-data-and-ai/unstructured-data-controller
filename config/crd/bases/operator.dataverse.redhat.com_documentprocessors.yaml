@@ -57,6 +57,13 @@ spec:
                         description: 'Deprecated: this field is ignored; abort_on_error
                           is always false.'
                         type: boolean
+                      asr_preset:
+                        description: |-
+                          AsrPreset selects docling's speech model for a recording.
+                          Empty uses granite_speech_4_1_2b_plus when ControllerConfig names an
+                          audio docling service, and whisper_tiny otherwise. A document that is
+                          not audio ignores it.
+                        type: string
                       do_chart_extraction:
                         type: boolean
                       do_code_enrichment:
@@ -289,6 +296,13 @@ spec:
                           description: 'Deprecated: this field is ignored; abort_on_error
                             is always false.'
                           type: boolean
+                        asr_preset:
+                          description: |-
+                            AsrPreset selects docling's speech model for a recording.
+                            Empty uses granite_speech_4_1_2b_plus when ControllerConfig names an
+                            audio docling service, and whisper_tiny otherwise. A document that is
+                            not audio ignores it.
+                          type: string
                         do_chart_extraction:
                           type: boolean
                         do_code_enrichment:

@@ -1,0 +1,21 @@
+# maxReplicaCount matches DefaultMaxConcurrentAudioDoclingTasks. One queued
+# recording asks for one more worker. The minimum stays at one.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: audio-docling-worker
+spec:
+  scaleTargetRef:
+    name: audio-docling-worker
+  minReplicaCount: 1
+  maxReplicaCount: 4
+  cooldownPeriod: 300
+  triggers:
+    - type: redis
+      authenticationRef:
+        name: audio-docling-redis
+      metadata:
+        address: audio-docling-redis:6379
+        listName: rq:queue:audio
+        listLength: "1"
+        databaseIndex: "0"

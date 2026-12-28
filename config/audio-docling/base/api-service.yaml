@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: audio-docling
+  labels:
+    app.kubernetes.io/name: audio-docling
+    app.kubernetes.io/component: api
+spec:
+  selector:
+    app.kubernetes.io/name: audio-docling
+    app.kubernetes.io/component: api
+  ports:
+    - name: http
+      port: 5001
+      targetPort: http

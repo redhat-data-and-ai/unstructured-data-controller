@@ -207,7 +207,7 @@ Always set mode explicitly, to either "highlight" or "crop". These are two views
   - "crop" returns only the cited regions, cut out with no surrounding page. Use it when the reader only needs the cited text itself. One image per region, so a chunk covering several blocks on one page returns several.
 
 Use this after search_chunks or get_chunks_for_embeddings has given you a chunk_id.
-Not every chunk has one. Only PDFs and images have pages to render, so a chunk from a spreadsheet or a web page has text and no picture, and the tool says so rather than failing.
+Not every chunk has a page image. A recording returns the spoken line, its start and end, and a link to the audio. A spreadsheet or a web page has text and no picture, and the tool says so rather than failing.
 On error: report the exact error to the user and STOP. Do NOT retry with other pipelines or other chunk ids.`,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args getCitationImageArgs) (*mcp.CallToolResult, any, error) {
 		username := ""
@@ -304,6 +304,9 @@ On error: report the exact error to the user and STOP. Do NOT retry with other p
 
 		pages, dropped := citedPages(regions)
 		if len(pages) == 0 {
+			if cue, ok := spokenCue(chunk); ok {
+				return audioCitation(ctx, log, destinations, args.PipelineName, args.ChunkID, cue), nil, nil
+			}
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{
 				Text: fmt.Sprintf("No page image is available for chunk %q. Its source format has no pages to render, or it was processed before page images were stored.", args.ChunkID),
 			}}}, nil, nil
@@ -530,6 +533,96 @@ func (l snowflakeChunkLookup) inChunks(
 	ctx context.Context, table snowflake.Table, chunkID string,
 ) (*snowflake.ChunkResult, error) {
 	return snowflake.GetChunkByIDInChunksView(ctx, l.oauthToken, table.Database, table.Schema, table.Name, chunkID)
+}
+
+// spokenCue reads the timed line stamped into the chunk. The time and speaker
+// live in that text, so citation does not need a new warehouse column.
+func spokenCue(chunk *snowflake.ChunkResult) (docling.Cue, bool) {
+	if chunk == nil {
+		return docling.Cue{}, false
+	}
+	for _, line := range []string{chunk.RawText, chunk.ChunkText} {
+		for _, part := range strings.Split(line, "\n") {
+			if cue, ok := docling.ParseCue(part); ok {
+				return cue, true
+			}
+		}
+	}
+	return docling.Cue{}, false
+}
+
+func audioCitation(
+	ctx context.Context, log *slog.Logger, destinations *destinationClients,
+	pipelineName, chunkID string, cue docling.Cue,
+) *mcp.CallToolResult {
+	text := cue.Text
+	if cue.Voice != "" {
+		text = cue.Voice + ": " + cue.Text
+	}
+	body := fmt.Sprintf("%s\n%.3fs-%.3fs", text, cue.Start, cue.End)
+	if audio, ok := recordingURL(ctx, destinations, pipelineName, chunkID); ok {
+		body += "\n" + audio
+	} else {
+		log.Info("citation has no audio object", "chunk_id", chunkID)
+	}
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: body}}}
+}
+
+// recordingURL presigns the raw recording named by the converted JSON.
+// The chunk id is the converted object. The audio link exists once destination
+// sync has copied both that JSON and the crawl object it points at.
+func recordingURL(ctx context.Context, destinations *destinationClients, pipelineName, chunkID string) (string, bool) {
+	parsed, err := unstructured.ParseChunkID(chunkID)
+	if err != nil {
+		return "", false
+	}
+	stage := stageOf(parsed.FilePath)
+	if stage == "" {
+		return "", false
+	}
+	destination, err := destinations.get(ctx, pipelineName)
+	if err != nil {
+		return "", false
+	}
+	key := unstructured.DestinationKey(parsed.FilePath, stage)
+	if key == "" {
+		return "", false
+	}
+	body, err := destination.fetch(ctx, key)
+	if err != nil {
+		return "", false
+	}
+	var stored unstructured.ConvertedFile
+	if err := json.Unmarshal(body, &stored); err != nil || stored.Validate() != nil {
+		return "", false
+	}
+	rawPath := stored.ConvertedDocument.Metadata.RawFilePath
+	rawStage := stageOf(rawPath)
+	if rawPath == "" || rawStage == "" {
+		return "", false
+	}
+	audio, err := destination.presignStoredFile(ctx, rawPath, rawStage)
+	if err != nil {
+		return "", false
+	}
+	return audio, true
+}
+
+// stageOf returns the stage directory in a pipeline object key. Keys look
+// like pipelines/<pipeline>/stages/<stage>/<file>, and the stage selects
+// which destination bucket holds the object.
+func stageOf(filePath string) string {
+	const marker = "stages/"
+	index := strings.Index(filePath, marker)
+	if index < 0 {
+		return ""
+	}
+	rest := filePath[index+len(marker):]
+	slash := strings.Index(rest, "/")
+	if slash <= 0 {
+		return ""
+	}
+	return rest[:slash]
 }
 
 // findCitationChunk looks a chunk up in the embeddings view, then in the chunks

@@ -46,6 +46,11 @@ spec:
           spec:
             description: ControllerConfigSpec defines the desired state of ControllerConfig.
             properties:
+              audioDoclingServeURL:
+                description: |-
+                  AudioDoclingServeURL is the docling-serve that transcribes recordings.
+                  Documents keep using DoclingServeURL. Empty sends recordings there too.
+                type: string
               cacheDirectory:
                 description: |-
                   deprecated
@@ -161,6 +166,13 @@ spec:
                 required:
                 - server
                 type: object
+              maxConcurrentAudioDoclingTasks:
+                description: |-
+                  MaxConcurrentAudioDoclingTasks is how many recordings the controller
+                  submits at once. Match it to the audio worker's maximum replicas: each
+                  worker runs one recording, and a lower cap leaves workers idle.
+                minimum: 1
+                type: integer
               maxConcurrentDoclingTasks:
                 type: integer
               maxConcurrentLangchainTasks:
