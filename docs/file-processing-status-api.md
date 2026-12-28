@@ -110,7 +110,8 @@ Authentication errors, returned before the request reaches the endpoint, use the
 | 400    | `file_id and file_name are mutually exclusive`                                                | Both given.                                     |
 | 401    | `unauthorized`                                                                                | Token missing, invalid or expired. Refresh and retry. |
 | 404    | `pipeline "<name>" not found`                                                                 | No pipeline with that name.                     |
-| 500    | `pipeline "<name>" is misconfigured`                                                          | No stage of the pipeline reports file status.   |
+| 500    | `pipeline "<name>" is misconfigured`                                                          | No stage of the pipeline has a `queryConfig`, or the pipeline could not be read from Kubernetes. |
 | 500    | `unable to retrieve file processing status, please try again later`                           | No stage could be queried.                      |
+| 500    | `server_error`                                                                                | Token introspection failed, for example because the identity provider is unreachable. Retry later; this is not a token problem. |
 
 If only some stages cannot be queried, the response is still `200` with a `stage_errors` array of `{ "stage": "<name>", "error": "could not be queried" }`. Those stages show `unknown` for every file, and files that only those stages recorded are missing. Show the user that the result is incomplete.
