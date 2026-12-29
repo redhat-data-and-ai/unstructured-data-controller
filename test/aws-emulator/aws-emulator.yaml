@@ -1,0 +1,97 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aws-emulator-proxy
+data:
+  default.conf: |
+    server {
+      listen 4566;
+      client_max_body_size 0;
+      proxy_request_buffering off;
+      proxy_buffering off;
+      location / {
+        proxy_pass https://127.0.0.1:9297;
+        proxy_ssl_verify off;
+        proxy_set_header Host 127.0.0.1:9297;
+        proxy_http_version 1.1;
+        proxy_read_timeout 300s;
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aws-emulator
+  labels:
+    app: aws-emulator
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: aws-emulator
+  template:
+    metadata:
+      labels:
+        app: aws-emulator
+    spec:
+      containers:
+        - name: aws-emulator
+          image: aws-emulator:local
+          imagePullPolicy: Never
+          args: ["-p", "9297", "-b", "127.0.0.1", "-a", "off"]
+          securityContext:
+            runAsUser: 1000
+            runAsNonRoot: true
+          env:
+            - name: HOME
+              value: /home/emulator
+            - name: EMULATOR_BIND_ADDRESS
+              value: "127.0.0.1"
+          resources:
+            requests:
+              memory: 2Gi
+            limits:
+              memory: 2Gi
+          volumeMounts:
+            - name: emulator-data
+              mountPath: /home/emulator/.aws/emulator
+        - name: http-proxy
+          image: nginx:stable-alpine
+          ports:
+            - name: http
+              containerPort: 4566
+          readinessProbe:
+            httpGet:
+              path: /__admin/health
+              port: 4566
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /__admin/health
+              port: 4566
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          volumeMounts:
+            - name: proxy-config
+              mountPath: /etc/nginx/conf.d/default.conf
+              subPath: default.conf
+      volumes:
+        - name: emulator-data
+          emptyDir: {}
+        - name: proxy-config
+          configMap:
+            name: aws-emulator-proxy
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aws-emulator
+spec:
+  selector:
+    app: aws-emulator
+  ports:
+    - name: http
+      port: 4566
+      targetPort: 4566

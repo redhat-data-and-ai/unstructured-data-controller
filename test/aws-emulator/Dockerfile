@@ -5,6 +5,4 @@ RUN curl -fsSL "https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS
     && mkdir -p /home/emulator && chown 1000 /home/emulator
 USER 1000
 ENV HOME=/home/emulator EMULATOR_BIND_ADDRESS=0.0.0.0
-EXPOSE 4566
 ENTRYPOINT ["aws-emulator"]
-CMD ["-p", "4566"]

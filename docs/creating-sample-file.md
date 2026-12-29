@@ -15,7 +15,7 @@ The controller automatically processes unstructured files through a pipeline of 
 
 ## Prerequisites
 
-- Follow [controller setup](setup-unstructured-controller.md) and use the terminal where you [configured the emulator CLI](setup-aws-emulator.md#configure-the-cli).
+- Have local controller running using [Unstructured Data Controller with AWS Emulator](setup-unstructured-controller.md)
 
 ---
 
@@ -23,31 +23,32 @@ The controller automatically processes unstructured files through a pipeline of 
 
 ### Upload a File
 
-If you opened a new terminal or exited the isolated shell, [configure the emulator CLI](setup-aws-emulator.md#configure-the-cli) again. Verify the account before uploading.
-
 ```bash
-aws sts get-caller-identity --query Account --output text
-```
+# Upload to S3 source bucket. Use the terminal where AWS_ENDPOINT_URL is set.
+aws s3 cp test/resources/unstructured/unstructured-files/minimal-document.pdf s3://data-ingestion-bucket/documents/
 
-Upload only if the account is `000000000000`.
-
-```bash
-aws s3 cp test/resources/unstructured/unstructured-files/minimal-document.pdf \
-  s3://data-ingestion-bucket/documents/
+# The pipeline will automatically:
+# 1. Crawl the file from S3
+# 2. Convert it to Markdown
+# 3. Chunk the content
+# 4. Generate embeddings
+# 5. Sync to destination S3
 ```
 
 ### Monitor Progress
 
 ```bash
+# Check pipeline and stage statuses
 kubectl get unstructureddatapipeline -n unstructured-controller-namespace
 kubectl get sourcecrawler -n unstructured-controller-namespace
 kubectl get documentprocessor -n unstructured-controller-namespace
 kubectl get chunksgenerator -n unstructured-controller-namespace
 kubectl get vectorembeddingsgenerator -n unstructured-controller-namespace
 kubectl get destinationsyncer -n unstructured-controller-namespace
-```
 
-View controller logs in the terminal running `make run`. For `403 InvalidAccessKeyId`, [refresh the emulator credentials and restart the controller](setup-aws-emulator.md#stop-and-restart).
+# View controller logs: the controller runs in the terminal where you started
+# it with `make run` (see the setup guide), so its output appears there
+```
 
 ---
 
@@ -58,36 +59,19 @@ Each stage writes to its own directory in the filestore:
 ```
 pipelines/<pipeline-name>/stages/
   crawl/
-    minimal-document.pdf                    # raw file from source
-    minimal-document.pdf.json               # metadata sidecar (ETag-based change tracking)
+    file.pdf                    # raw file from source
+    file.pdf.json               # metadata sidecar (ETag-based change tracking)
   convert/
-    minimal-document.pdf.json               # Markdown conversion
+    file.pdf.json               # Markdown conversion
   chunk/
-    minimal-document.pdf.json               # chunked content
+    file.pdf.json               # chunked content
   embed/
-    minimal-document.pdf.json               # vector embeddings
+    file.pdf.json               # vector embeddings
 ```
 
-### Check the intermediate files
-
-Run the following AWS commands in the emulator-configured Bash shell.
+Destination S3 mirrors this structure. In the terminal where `AWS_ENDPOINT_URL` is set:
 
 ```bash
-aws s3 ls s3://data-storage-bucket/pipelines/my-pipeline/stages/ --recursive
-```
-
-### Verify the S3 output
-
-```bash
-aws s3 ls s3://output-bucket/processed/ --recursive
-```
-
-If the listing is empty, wait for the next S3 poll (up to two minutes) and processing to finish, then try again.
-
-### View the embeddings
-
-Once the embedding file appears, print its contents in the terminal.
-
-```bash
-aws s3 cp s3://output-bucket/processed/stages/embed/minimal-document.pdf.json -
+aws s3 ls s3://output-bucket/processed/stages/embed/
+aws s3 cp s3://output-bucket/processed/stages/embed/minimal-document.pdf.json .
 ```

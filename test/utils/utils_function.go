@@ -26,9 +26,8 @@ func GetControllerConfigResource() *v1alpha1.ControllerConfig {
 			DoclingServeURL:         "http://docling-serve:5001",
 			DataStorageBucket:       "data-storage-bucket",
 			DataStorageBucketRegion: "us-east-1",
-			// localhost points to the controller pod's relay. Docling must reach the same
-			// endpoint through its own relay because the controller signs download URLs with it.
-			DataStorageBucketEndpoint:   "https://localhost:4566",
+			//nolint:revive,nolintlint // local e2e services use HTTP
+			DataStorageBucketEndpoint:   "http://aws-emulator:4566",
 			NomicEndpoint:               "http://ollama-embedding:11434/v1/embeddings",
 			DataStorageDirectory:        "/data/storage",
 			MaxConcurrentDoclingTasks:   3,

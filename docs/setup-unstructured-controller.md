@@ -6,17 +6,10 @@ Simple guide to get the Unstructured Data Controller up and running using [AWS E
 
 - [Docker](https://docs.docker.com/get-docker/) (or Podman with Docker socket)
 - Kubernetes cluster (or Kind for local dev)
-- [AWS CLI](https://aws.amazon.com/cli/)
+- [AWS CLI](https://aws.amazon.com/cli/) v2
 - [Docling-server](https://github.com/docling-project/docling-serve) using `pip install "docling-serve[ui]"`
 - [Ollama](https://ollama.com/) for embedding models
 - `kubectl` and access to a Kubernetes cluster where the unstructured-data-controller is deployed
-- **AWS Emulator setup:** Follow [Setup AWS Emulator](setup-aws-emulator.md) first if you haven't already.
-
-For a new local Kind cluster, use the same name each time you create it.
-
-```bash
-kind create cluster --name unstructured-data-controller
-```
 
 ### 1. Create Namespace
 
@@ -24,9 +17,14 @@ kind create cluster --name unstructured-data-controller
 kubectl create namespace unstructured-controller-namespace
 ```
 
+Then follow [Setup AWS Emulator](setup-aws-emulator.md). Keep its port-forward running.
+
 ## 2. Run docling locally
 
+Docling refuses to fetch private addresses unless they are allowlisted. The controller hands it a file URL on `127.0.0.1:4566`.
+
 ```bash
+export DOCLINGCORE_ALLOWED_PRIVATE_IPS='["127.0.0.1"]'
 docling-serve run --enable-ui
 ```
 
@@ -62,13 +60,12 @@ mkdir -p tmp/cache/
 
 ```bash
 make install  # install CRDs
-export AWS_CA_BUNDLE="$HOME/.aws/emulator/4566/ca.pem"
 make run      # run controller locally
 ```
 
 ## 7. Create the ControllerConfig
 
-The ControllerConfig sets up operator-level infrastructure (filestore, docling, concurrency limits):
+The ControllerConfig sets up operator-level infrastructure (filestore, docling, concurrency limits). `doclingServeURL` is `http://127.0.0.1:5001` because `make run` and `docling-serve` are both on this machine. `nomicEndpoint` is `http://127.0.0.1:11434/v1/embeddings` for the local Ollama server:
 
 ```bash
 kubectl apply -f config/samples/operator_v1alpha1_controllerconfig.yaml -n unstructured-controller-namespace
@@ -77,7 +74,7 @@ kubectl apply -f config/samples/operator_v1alpha1_controllerconfig.yaml -n unstr
 Verify it's healthy:
 
 ```bash
-kubectl get controllerconfig controllerconfig -n unstructured-controller-namespace -o yaml
+kubectl get controllerconfig controllerconfig -o yaml
 ```
 
 The status should show `ConfigReady` with `status: "True"`.
