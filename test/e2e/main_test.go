@@ -24,7 +24,6 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -44,7 +43,7 @@ var (
 	testenv         env.Environment
 	kindClusterName string
 	// Port-forward of the emulator Service. Pods use http://aws-emulator:4566.
-	emulatorURL = "http://localhost:4566"
+	awsEmulatorUrl = "http://localhost:4566"
 )
 
 const (
@@ -116,61 +115,6 @@ func TestMain(m *testing.M) {
 	os.Exit(testenv.Run(m))
 }
 
-// deployControllerImage applies the controller manifests with image, without
-// editing config/deploy/kustomization.yaml in the repository.
-func deployControllerImage(ctx context.Context, image, namespace string) error {
-	root, err := os.Getwd()
-	if err != nil {
-		return err
-	}
-	tmp, err := os.MkdirTemp("", "udc-deploy-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmp)
-
-	copyConfig := exec.CommandContext(ctx, "cp", "-a", "config", filepath.Join(tmp, "config"))
-	if out, copyErr := copyConfig.CombinedOutput(); copyErr != nil {
-		return fmt.Errorf("copy deploy config: %w: %s", copyErr, out)
-	}
-
-	kustomize := filepath.Join(root, "bin", "kustomize")
-	deployDir := filepath.Join(tmp, "config", "deploy")
-	editImage := exec.CommandContext(ctx, kustomize, "edit", "set", "image", "controller="+image)
-	editImage.Dir = deployDir
-	if out, editErr := editImage.CombinedOutput(); editErr != nil {
-		return fmt.Errorf("set controller image: %w: %s", editErr, out)
-	}
-	editNamespace := exec.CommandContext(ctx, kustomize, "edit", "set", "namespace", namespace)
-	editNamespace.Dir = deployDir
-	if out, editErr := editNamespace.CombinedOutput(); editErr != nil {
-		return fmt.Errorf("set deploy namespace: %w: %s", editErr, out)
-	}
-
-	build := exec.CommandContext(ctx, kustomize, "build", deployDir)
-	apply := exec.CommandContext(ctx, "kubectl", "apply", "-f", "-")
-	apply.Stdin, err = build.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	var stderr strings.Builder
-	build.Stderr = &stderr
-	apply.Stderr = &stderr
-	if err = build.Start(); err != nil {
-		return err
-	}
-	if err = apply.Start(); err != nil {
-		return err
-	}
-	if err = build.Wait(); err != nil {
-		return fmt.Errorf("kustomize build: %w: %s", err, stderr.String())
-	}
-	if err = apply.Wait(); err != nil {
-		return fmt.Errorf("kubectl apply: %w: %s", err, stderr.String())
-	}
-	return nil
-}
-
 func testSetup(ctx context.Context, runningProcesses *[]exec.Cmd, config *envconf.Config) error {
 	// change dir for Makefile or it will fail
 	if err := os.Chdir("../../"); err != nil {
@@ -191,10 +135,10 @@ func testSetup(ctx context.Context, runningProcesses *[]exec.Cmd, config *envcon
 	}
 
 	log.Println("Deploying operator with CRDs installed...")
-	// Edit a copy. make deploy rewrites config/deploy/kustomization.yaml.
-	if err := deployControllerImage(ctx, image, testNamespace); err != nil {
-		log.Printf("Failed to deploy operator: %s", err)
-		return err
+	deployCommand := fmt.Sprintf("make IMG=%s deploy", image)
+	if p := utils.RunCommandContext(ctx, deployCommand); p.Err() != nil {
+		log.Printf("Failed to deploy operator: %s", p.Err())
+		return p.Err()
 	}
 
 	log.Println("Verifying deployment exists...")

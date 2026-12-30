@@ -51,7 +51,7 @@ spec:
               value: "127.0.0.1"
           resources:
             requests:
-              memory: 2Gi
+              memory: 768Mi
             limits:
               memory: 2Gi
           volumeMounts:

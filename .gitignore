@@ -31,6 +31,3 @@ go.work
 !.claude/skills/
 !.claude/CLAUDE.md
 tmp/
-
-# Local MCP server settings. Never commit credentials.
-.env

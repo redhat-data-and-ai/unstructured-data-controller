@@ -137,7 +137,6 @@ setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
 			echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
 			$(KIND) create cluster --name $(KIND_CLUSTER) ;; \
 	esac
-	$(CONTAINER_TOOL) build -t aws-emulator:local test/aws-emulator
 
 ifneq ($(SKIP_CLUSTER_SETUP),true)
 test-e2e: export IMG = example.com/unstructured-data-controller:e2e
@@ -145,7 +144,7 @@ test-e2e: docker-build
 endif
 
 .PHONY: test-e2e
-test-e2e: setup-test-e2e ## Run the e2e tests. Expected an isolated environment using Kind.
+test-e2e: setup-test-e2e docker-build-aws-emulator ## Run the e2e tests. Expected an isolated environment using Kind.
 ifneq ($(SKIP_CLUSTER_SETUP),true)
 	$(KIND) load docker-image "$(IMG)" --name "$(KIND_CLUSTER)"
 	$(KUBECTL) create namespace unstructured-controller-namespace --dry-run=client -o yaml | $(KUBECTL) apply -f -
@@ -202,6 +201,10 @@ docker-build-mcp: ## Build docker image for the MCP server.
 .PHONY: docker-push-mcp
 docker-push-mcp: ## Push docker image for the MCP server.
 	$(CONTAINER_TOOL) push ${IMG_MCP}
+
+.PHONY: docker-build-aws-emulator
+docker-build-aws-emulator: ## Build the AWS Emulator image used for local development and e2e tests.
+	$(CONTAINER_TOOL) build -t aws-emulator:local test/aws-emulator
 
 # PLATFORMS defines the target platforms for the manager image be built to provide support to multiple
 # architectures. (i.e. make docker-buildx IMG=myregistry/mypoperator:0.0.1). To use this option you need to:

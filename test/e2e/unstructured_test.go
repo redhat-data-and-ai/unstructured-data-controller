@@ -80,7 +80,7 @@ func TestUnstructuredDataLoad(t *testing.T) {
 				Region:          "us-east-1",
 				AccessKeyID:     "test",
 				SecretAccessKey: "test",
-				Endpoint:        emulatorURL,
+				Endpoint:        awsEmulatorUrl,
 			}
 
 			err = awsclienthandler.NewSourceS3ClientFromConfig(ctx, e2eAWS)
