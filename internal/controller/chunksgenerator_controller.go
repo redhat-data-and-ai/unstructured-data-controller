@@ -431,7 +431,7 @@ func chunkerFor(config operatorv1alpha1.ChunksGeneratorConfig) (unstructured.Chu
 
 // retrieveConvertedFile reads a converted file and checks it is one.
 func retrieveConvertedFile(
-	ctx context.Context, convertedFilePath string, fs *filestore.FileStore,
+	ctx context.Context, convertedFilePath string, fs outputStore,
 ) (*unstructured.ConvertedFile, error) {
 	raw, err := fs.Retrieve(ctx, convertedFilePath)
 	if err != nil {
@@ -664,8 +664,18 @@ func chunksAlreadyWritten(
 	}
 
 	stored := chunksFile.ChunksDocument.Metadata
-	return stored.ChunkingTool == unstructured.ChunkingToolForStrategy(job.ChunksGeneratorConfig.Strategy) &&
-		cmp.Equal(stored.ChunksGeneratorConfig, job.ChunksGeneratorConfig), nil
+	if stored.ChunkingTool != unstructured.ChunkingToolForStrategy(job.ChunksGeneratorConfig.Strategy) ||
+		!cmp.Equal(stored.ChunksGeneratorConfig, job.ChunksGeneratorConfig) || stored.ConvertedFileMetadata == nil {
+		return false, nil
+	}
+
+	// Chunks of an earlier conversion are not this job's output. Taking them as
+	// such forgets the job unpolled, leaking its slot, while needsChunking resubmits.
+	convertedFile, err := retrieveConvertedFile(ctx, job.FilePath, fs)
+	if err != nil {
+		return false, err
+	}
+	return stored.ConvertedFileMetadata.Equal(convertedFile.ConvertedDocument.Metadata), nil
 }
 
 // failStuckChunkJob counts an attempt against a job that cannot even be asked

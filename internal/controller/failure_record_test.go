@@ -131,13 +131,13 @@ func TestConversionRequestFailureReason(t *testing.T) {
 func TestChunksAlreadyWrittenIgnoresFailureRecords(t *testing.T) {
 	config := operatorv1alpha1.ChunksGeneratorConfig{Strategy: operatorv1alpha1.ChunkingStrategyDoclingHybrid}
 	job := operatorv1alpha1.ChunkJob{FilePath: "a.json", ChunksGeneratorConfig: config}
+	converted := &unstructured.ConvertedFileMetadata{RawFilePath: "a.pdf", FileIdentifier: "v1"}
 	metadata := &unstructured.ChunksFileMetadata{
 		ChunkingTool: unstructured.ChunkingToolForStrategy(config.Strategy), ChunksGeneratorConfig: config,
+		ConvertedFileMetadata: converted,
 	}
 	stored := func(document unstructured.ChunksDocument) fakeOutputs {
-		data, err := json.Marshal(unstructured.ChunksFile{ChunksDocument: &document})
-		require.NoError(t, err)
-		return fakeOutputs{files: map[string]string{"out": string(data)}}
+		return chunksAndConvertedFiles(t, document, converted)
 	}
 
 	tests := []struct {
@@ -158,6 +158,75 @@ func TestChunksAlreadyWrittenIgnoresFailureRecords(t *testing.T) {
 			assert.Equal(t, test.want, written)
 		})
 	}
+}
+
+// Chunks left from an earlier conversion of the file must not pass for a
+// running job's output, or the job is forgotten unpolled and its slot leaks.
+func TestChunksAlreadyWrittenRequiresCurrentConversion(t *testing.T) {
+	config := operatorv1alpha1.ChunksGeneratorConfig{Strategy: operatorv1alpha1.ChunkingStrategyDoclingHybrid}
+	job := operatorv1alpha1.ChunkJob{FilePath: "a.json", ChunksGeneratorConfig: config}
+	current := &unstructured.ConvertedFileMetadata{RawFilePath: "a.pdf", FileIdentifier: "v2"}
+	chunksOf := func(converted *unstructured.ConvertedFileMetadata) unstructured.ChunksDocument {
+		return unstructured.ChunksDocument{
+			Metadata: &unstructured.ChunksFileMetadata{
+				ChunkingTool: unstructured.ChunkingToolForStrategy(config.Strategy), ChunksGeneratorConfig: config,
+				ConvertedFileMetadata: converted,
+			},
+			Chunks: &unstructured.Chunks{Text: []string{"a"}},
+		}
+	}
+	otherDocling := *current
+	otherDocling.DoclingConfig = operatorv1alpha1.DoclingConfig{DoOCR: true}
+
+	tests := []struct {
+		name    string
+		store   fakeOutputs
+		want    bool
+		wantErr string
+	}{
+		{name: "chunks of the current conversion",
+			store: chunksAndConvertedFiles(t, chunksOf(current), current), want: true},
+		{name: "chunks of an earlier conversion of the file",
+			store: chunksAndConvertedFiles(t, chunksOf(&unstructured.ConvertedFileMetadata{
+				RawFilePath: "a.pdf", FileIdentifier: "v1"}), current)},
+		{name: "chunks of a conversion under another docling config",
+			store: chunksAndConvertedFiles(t, chunksOf(&otherDocling), current)},
+		{name: "chunks with no record of their conversion",
+			store: chunksAndConvertedFiles(t, chunksOf(nil), current)},
+		{name: "a converted file that cannot be read is an error",
+			store:   chunksAndConvertedFiles(t, chunksOf(current), nil),
+			wantErr: "decoding converted file a.json: unexpected end of JSON input"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			written, err := chunksAlreadyWritten(context.Background(), job, "out", test.store)
+			if test.wantErr != "" {
+				require.EqualError(t, err, test.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, test.want, written)
+		})
+	}
+}
+
+// chunksAndConvertedFiles stores document at "out" and, unless converted is
+// nil, a converted file with that metadata at "a.json".
+func chunksAndConvertedFiles(
+	t *testing.T, document unstructured.ChunksDocument, converted *unstructured.ConvertedFileMetadata,
+) fakeOutputs {
+	t.Helper()
+	chunks, err := json.Marshal(unstructured.ChunksFile{ChunksDocument: &document})
+	require.NoError(t, err)
+	files := map[string]string{"out": string(chunks)}
+	if converted != nil {
+		convertedFile, err := json.Marshal(unstructured.ConvertedFile{ConvertedDocument: &unstructured.ConvertedDocument{
+			Metadata: converted, Content: &unstructured.Content{Markdown: "a"},
+		}})
+		require.NoError(t, err)
+		files["a.json"] = string(convertedFile)
+	}
+	return fakeOutputs{files: files}
 }
 
 // A chunks file that cannot be decoded is an error, not a failure record
