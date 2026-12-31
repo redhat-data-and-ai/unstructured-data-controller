@@ -673,7 +673,10 @@ func chunksAlreadyWritten(
 	// such forgets the job unpolled, leaking its slot, while needsChunking resubmits.
 	convertedFile, err := retrieveConvertedFile(ctx, job.FilePath, fs)
 	if err != nil {
-		return false, err
+		// Unproven, not done: collecting lets failChunkJob bound the retries.
+		log.FromContext(ctx).Info("cannot read converted file to check stored chunks, collecting the task",
+			"file", job.FilePath, "error", err.Error())
+		return false, nil
 	}
 	return stored.ConvertedFileMetadata.Equal(convertedFile.ConvertedDocument.Metadata), nil
 }
