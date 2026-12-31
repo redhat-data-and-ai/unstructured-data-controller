@@ -4,11 +4,10 @@ package kms
 
 import (
 	"context"
-	"fmt"
-	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
+	"github.com/aws/aws-sdk-go-v2/service/kms/schemas"
 	"github.com/aws/aws-sdk-go-v2/service/kms/types"
+	smithy "github.com/aws/smithy-go"
 	"github.com/aws/smithy-go/middleware"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // Returns a unique asymmetric data key pair for use outside of KMS. This
@@ -29,11 +28,13 @@ import (
 // or a KMS key in a custom key store. To get the type and origin of your KMS key,
 // use the DescribeKeyoperation.
 //
-// Use the KeyPairSpec parameter to choose an RSA or Elliptic Curve (ECC) data key
-// pair. In China Regions, you can also choose an SM2 data key pair. KMS recommends
-// that you use ECC key pairs for signing, and use RSA and SM2 key pairs for either
-// encryption or signing, but not both. However, KMS cannot enforce any
-// restrictions on the use of data key pairs outside of KMS.
+// Use the KeyPairSpec parameter to choose an RSA, ECC, ML-KEM, or ML-DSA data key
+// pair. In the China Regions, you can also choose an SM2 data key pair. Use ECC
+// key pairs for either ECDSA signing or ECDH key agreement, but not both. Use RSA
+// key pairs for either encryption or signing, but not both. Use SM2 key pairs for
+// encryption, signing, or ECDH key agreement, but only one of these purposes.
+// However, KMS cannot enforce any restrictions on the use of data key pairs
+// outside of KMS.
 //
 // If you are using the data key pair to encrypt data, or for any operation where
 // you don't immediately need a private key, consider using the GenerateDataKeyPairWithoutPlaintextoperation.
@@ -48,6 +49,10 @@ import (
 // is used to encrypt the private key. The public key is a DER-encoded X.509
 // SubjectPublicKeyInfo, as specified in [RFC 5280]. The private key is a DER-encoded PKCS8
 // PrivateKeyInfo, as specified in [RFC 5958].
+//
+// For ML-KEM and ML-DSA data key pairs, the DER-encoded PKCS8 PrivateKeyInfo
+// contains the private key in seed format. The private key length is the same for
+// all key pair specs within each family.
 //
 // GenerateDataKeyPair also supports [Amazon Web Services Nitro Enclaves], which provide an isolated compute
 // environment in Amazon EC2. To call GenerateDataKeyPair for an Amazon Web
@@ -145,12 +150,13 @@ type GenerateDataKeyPairInput struct {
 
 	// Determines the type of data key pair that is generated.
 	//
-	// The KMS rule that restricts the use of asymmetric RSA and SM2 KMS keys to
-	// encrypt and decrypt or to sign and verify (but not both), the rule that permits
-	// you to use ECC KMS keys only to sign and verify, and the rule that permits you
-	// to use ML-DSA key pairs to sign and verify only are not effective on data key
-	// pairs, which are used outside of KMS. The SM2 key spec is only available in
-	// China Regions.
+	// RSA KMS keys can be used for either encryption and decryption or signing and
+	// verification. ECC KMS keys can be used for signing and verification or, for
+	// supported key specs, key agreement. SM2 KMS keys can be used for encryption and
+	// decryption, signing and verification, or key agreement. Each KMS key is limited
+	// to one of these usages, but these restrictions do not apply to data key pairs,
+	// which are used outside of KMS. The SM2 key spec is only available in the China
+	// Regions. The ML-KEM and ML-DSA key specs are not available in the China Regions.
 	//
 	// This member is required.
 	KeyPairSpec types.DataKeyPairSpec
@@ -225,6 +231,35 @@ type GenerateDataKeyPairInput struct {
 	noSmithyDocumentSerde
 }
 
+func (v *GenerateDataKeyPairInput) Serialize(s smithy.ShapeSerializer) {
+	s.WriteStruct(schemas.GenerateDataKeyPairRequest)
+	v.SerializeMembers(s)
+	s.CloseStruct()
+}
+
+func (v *GenerateDataKeyPairInput) SerializeMembers(s smithy.ShapeSerializer) {
+	if v.DryRun != nil {
+		s.WriteBool(schemas.GenerateDataKeyPairRequest_DryRun, *v.DryRun)
+	}
+	if v.EncryptionContext != nil {
+		serializeEncryptionContextType(s, schemas.GenerateDataKeyPairRequest_EncryptionContext, v.EncryptionContext)
+	}
+	if v.GrantTokens != nil {
+		serializeGrantTokenList(s, schemas.GenerateDataKeyPairRequest_GrantTokens, v.GrantTokens)
+	}
+	if v.KeyId != nil {
+		s.WriteString(schemas.GenerateDataKeyPairRequest_KeyId, *v.KeyId)
+	}
+	if v.KeyPairSpec != "" {
+		s.WriteString(schemas.GenerateDataKeyPairRequest_KeyPairSpec, string(v.KeyPairSpec))
+	}
+	if v.Recipient != nil {
+		s.WriteStruct(schemas.GenerateDataKeyPairRequest_Recipient)
+		v.Recipient.SerializeMembers(s)
+		s.CloseStruct()
+	}
+}
+
 type GenerateDataKeyPairOutput struct {
 
 	// The plaintext private data key encrypted with the public key from the
@@ -274,77 +309,84 @@ type GenerateDataKeyPairOutput struct {
 	noSmithyDocumentSerde
 }
 
+func (v *GenerateDataKeyPairOutput) Serialize(s smithy.ShapeSerializer) {
+	s.WriteStruct(schemas.GenerateDataKeyPairResponse)
+	v.SerializeMembers(s)
+	s.CloseStruct()
+}
+
+func (v *GenerateDataKeyPairOutput) SerializeMembers(s smithy.ShapeSerializer) {
+	if v.CiphertextForRecipient != nil {
+		s.WriteBlob(schemas.GenerateDataKeyPairResponse_CiphertextForRecipient, v.CiphertextForRecipient)
+	}
+	if v.KeyId != nil {
+		s.WriteString(schemas.GenerateDataKeyPairResponse_KeyId, *v.KeyId)
+	}
+	if v.KeyMaterialId != nil {
+		s.WriteString(schemas.GenerateDataKeyPairResponse_KeyMaterialId, *v.KeyMaterialId)
+	}
+	if v.KeyPairSpec != "" {
+		s.WriteString(schemas.GenerateDataKeyPairResponse_KeyPairSpec, string(v.KeyPairSpec))
+	}
+	if v.PrivateKeyCiphertextBlob != nil {
+		s.WriteBlob(schemas.GenerateDataKeyPairResponse_PrivateKeyCiphertextBlob, v.PrivateKeyCiphertextBlob)
+	}
+	if v.PrivateKeyPlaintext != nil {
+		s.WriteBlob(schemas.GenerateDataKeyPairResponse_PrivateKeyPlaintext, v.PrivateKeyPlaintext)
+	}
+	if v.PublicKey != nil {
+		s.WriteBlob(schemas.GenerateDataKeyPairResponse_PublicKey, v.PublicKey)
+	}
+}
+func (v *GenerateDataKeyPairOutput) Deserialize(d smithy.ShapeDeserializer) error {
+	return smithy.ReadStruct(d, schemas.GenerateDataKeyPairResponse, func(s *smithy.Schema) error {
+		switch s {
+		case schemas.GenerateDataKeyPairResponse_CiphertextForRecipient:
+			return d.ReadBlob(schemas.GenerateDataKeyPairResponse_CiphertextForRecipient, &v.CiphertextForRecipient)
+		case schemas.GenerateDataKeyPairResponse_KeyId:
+			v.KeyId = new(string)
+			return d.ReadString(schemas.GenerateDataKeyPairResponse_KeyId, v.KeyId)
+		case schemas.GenerateDataKeyPairResponse_KeyMaterialId:
+			v.KeyMaterialId = new(string)
+			return d.ReadString(schemas.GenerateDataKeyPairResponse_KeyMaterialId, v.KeyMaterialId)
+		case schemas.GenerateDataKeyPairResponse_KeyPairSpec:
+			var ev string
+			if err := d.ReadString(schemas.GenerateDataKeyPairResponse_KeyPairSpec, &ev); err != nil {
+				return err
+			}
+			v.KeyPairSpec = types.DataKeyPairSpec(ev)
+			return nil
+		case schemas.GenerateDataKeyPairResponse_PrivateKeyCiphertextBlob:
+			return d.ReadBlob(schemas.GenerateDataKeyPairResponse_PrivateKeyCiphertextBlob, &v.PrivateKeyCiphertextBlob)
+		case schemas.GenerateDataKeyPairResponse_PrivateKeyPlaintext:
+			return d.ReadBlob(schemas.GenerateDataKeyPairResponse_PrivateKeyPlaintext, &v.PrivateKeyPlaintext)
+		case schemas.GenerateDataKeyPairResponse_PublicKey:
+			return d.ReadBlob(schemas.GenerateDataKeyPairResponse_PublicKey, &v.PublicKey)
+		}
+		return nil
+	})
+}
 func (c *Client) addOperationGenerateDataKeyPairMiddlewares(stack *middleware.Stack, options Options) (err error) {
-	if err := stack.Serialize.Add(&setOperationInputMiddleware{}, middleware.After); err != nil {
+	if err := stack.Serialize.Add(&serializeRequestMiddleware{options: &options, operationSchema: smithy.NewOperationSchema(schemas.GenerateDataKeyPair, schemas.GenerateDataKeyPairRequest, schemas.GenerateDataKeyPairResponse)}, middleware.After); err != nil {
 		return err
 	}
-	err = stack.Serialize.Add(&awsAwsjson11_serializeOpGenerateDataKeyPair{}, middleware.After)
-	if err != nil {
+	if err := stack.Deserialize.Add(&deserializeResponseMiddleware{options: &options, operationSchema: smithy.NewOperationSchema(schemas.GenerateDataKeyPair, schemas.GenerateDataKeyPairRequest, schemas.GenerateDataKeyPairResponse), output: &GenerateDataKeyPairOutput{}}, middleware.After); err != nil {
 		return err
-	}
-	err = stack.Deserialize.Add(&awsAwsjson11_deserializeOpGenerateDataKeyPair{}, middleware.After)
-	if err != nil {
-		return err
-	}
-	if err := addProtocolFinalizerMiddlewares(stack, options, "GenerateDataKeyPair"); err != nil {
-		return fmt.Errorf("add protocol finalizers: %v", err)
 	}
 
-	if err = addlegacyEndpointContextSetter(stack, options); err != nil {
-		return err
-	}
-	if err = addSetLoggerMiddleware(stack, options); err != nil {
-		return err
-	}
-	if err = addClientRequestID(stack); err != nil {
-		return err
-	}
-	if err = addComputeContentLength(stack); err != nil {
-		return err
-	}
 	if err = addResolveEndpointMiddleware(stack, options); err != nil {
 		return err
 	}
 	if err = addComputePayloadSHA256(stack); err != nil {
 		return err
 	}
-	if err = addRetry(stack, options, c); err != nil {
-		return err
-	}
-	if err = addRawResponseToMetadata(stack); err != nil {
-		return err
-	}
-	if err = addRecordResponseTiming(stack); err != nil {
-		return err
-	}
-	if err = addSpanRetryLoop(stack, options); err != nil {
-		return err
-	}
-	if err = addClientUserAgent(stack, options); err != nil {
-		return err
-	}
-	if err = smithyhttp.AddErrorCloseResponseBodyMiddleware(stack); err != nil {
-		return err
-	}
-	if err = smithyhttp.AddCloseResponseBodyMiddleware(stack); err != nil {
-		return err
-	}
-	if err = addSetLegacyContextSigningOptionsMiddleware(stack); err != nil {
-		return err
-	}
-	if err = addUserAgentRetryMode(stack, options); err != nil {
+	if err = addRecordResponseTiming(stack, options); err != nil {
 		return err
 	}
 	if err = addCredentialSource(stack, options); err != nil {
 		return err
 	}
 	if err = addOpGenerateDataKeyPairValidationMiddleware(stack); err != nil {
-		return err
-	}
-	if err = stack.Initialize.Add(newServiceMetadataMiddleware_opGenerateDataKeyPair(options.Region), middleware.Before); err != nil {
-		return err
-	}
-	if err = addRecursionDetection(stack); err != nil {
 		return err
 	}
 	if err = addRequestIDRetrieverMiddleware(stack); err != nil {
@@ -359,22 +401,8 @@ func (c *Client) addOperationGenerateDataKeyPairMiddlewares(stack *middleware.St
 	if err = addDisableHTTPSMiddleware(stack, options); err != nil {
 		return err
 	}
-	if err = addInterceptBeforeRetryLoop(stack, options); err != nil {
-		return err
-	}
-	if err = addInterceptAttempt(stack, options); err != nil {
-		return err
-	}
 	if err = addInterceptors(stack, options); err != nil {
 		return err
 	}
 	return nil
-}
-
-func newServiceMetadataMiddleware_opGenerateDataKeyPair(region string) *awsmiddleware.RegisterServiceMetadata {
-	return &awsmiddleware.RegisterServiceMetadata{
-		Region:        region,
-		ServiceID:     ServiceID,
-		OperationName: "GenerateDataKeyPair",
-	}
 }
