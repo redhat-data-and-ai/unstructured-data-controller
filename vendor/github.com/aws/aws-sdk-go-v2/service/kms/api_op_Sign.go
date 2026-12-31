@@ -4,11 +4,10 @@ package kms
 
 import (
 	"context"
-	"fmt"
-	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
+	"github.com/aws/aws-sdk-go-v2/service/kms/schemas"
 	"github.com/aws/aws-sdk-go-v2/service/kms/types"
+	smithy "github.com/aws/smithy-go"
 	"github.com/aws/smithy-go/middleware"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // Creates a [digital signature] for a message or message digest by using the private key in an
@@ -32,8 +31,8 @@ import (
 //   - Use the Message parameter to specify the message or message digest to sign.
 //     You can submit messages of up to 4096 bytes. To sign a larger message, generate
 //     a hash digest of the message, and then provide the hash digest in the Message
-//     parameter. To indicate whether the message is a full message, a digest, or an
-//     ML-DSA EXTERNAL_MU, use the MessageType parameter.
+//     parameter. To indicate whether the message is a full message, a digest, an
+//     ML-DSA EXTERNAL_MU, or an Ed25519ph pre-hash, use the MessageType parameter.
 //
 //   - Choose a signing algorithm that is compatible with the KMS key.
 //
@@ -115,7 +114,8 @@ type SignInput struct {
 	// To sign a larger message, provide a message digest.
 	//
 	// If you provide a message digest, use the DIGEST value of MessageType to prevent
-	// the digest from being hashed again while signing.
+	// the digest from being hashed again while signing. For ED25519_PH_SHA_512,
+	// provide the SHA-512 digest and use the PRE_HASH value instead.
 	//
 	// This member is required.
 	Message []byte
@@ -151,33 +151,45 @@ type SignInput struct {
 	// Tells KMS whether the value of the Message parameter should be hashed as part
 	// of the signing algorithm. Use RAW for unhashed messages; use DIGEST for message
 	// digests, which are already hashed; use EXTERNAL_MU for 64-byte representative μ
-	// used in ML-DSA signing as defined in NIST FIPS 204 Section 6.2.
+	// used in ML-DSA signing as defined in NIST FIPS 204 Section 6.2; use PRE_HASH
+	// for the 64-byte SHA-512 digest of a message used in ED25519_PH_SHA_512
+	// (HashEdDSA) signing as defined in NIST FIPS 186-5 Section 7.8.
 	//
 	// When the value of MessageType is RAW , KMS uses the standard signing algorithm,
 	// which begins with a hash function. When the value is DIGEST , KMS skips the
 	// hashing step in the signing algorithm. When the value is EXTERNAL_MU KMS skips
 	// the concatenated hashing of the public key hash and the message done in the
-	// ML-DSA signing algorithm.
+	// ML-DSA signing algorithm. When the value is PRE_HASH , KMS skips the SHA-512
+	// hash of the message done in the HashEdDSA signing algorithm.
 	//
-	// Use the DIGEST or EXTERNAL_MU value only when the value of the Message
-	// parameter is a message digest. If you use the DIGEST value with an unhashed
-	// message, the security of the signing operation can be compromised.
+	// Use the DIGEST , EXTERNAL_MU , or PRE_HASH value only when the value of the
+	// Message parameter is a message digest. If you use the DIGEST value with an
+	// unhashed message, the security of the signing operation can be compromised.
 	//
 	// When using ECC_NIST_EDWARDS25519 KMS keys:
 	//
-	//   - ED25519_SHA_512 signing algorithm requires KMS MessageType:RAW
+	//   - The ED25519_SHA_512 signing algorithm requires MessageType:RAW .
 	//
-	//   - ED25519_PH_SHA_512 signing algorithm requires KMS MessageType:DIGEST
+	//   - The ED25519_PH_SHA_512 signing algorithm accepts MessageType:RAW for a full
+	//   message and MessageType:PRE_HASH for the 64-byte SHA-512 digest of a message.
+	//   Both produce the same standard HashEdDSA signature. Use PRE_HASH to sign
+	//   messages larger than 4096 bytes.
 	//
 	// When you specify the ED25519_PH_SHA_512 signing algorithm with
 	// MessageType:DIGEST , KMS still performs the SHA-512 prehash described in [Step 1 of Section 7.8.1 in FIPS 186-5]. This
-	// means the input is hashed twice: once by you and once by KMS.
+	// means the input is hashed twice: once by you and once by KMS. To sign a SHA-512
+	// digest without hashing it again, use MessageType:PRE_HASH .
 	//
 	// When the value of MessageType is DIGEST , the length of the Message value must
 	// match the length of hashed messages for the specified signing algorithm.
 	//
 	// When the value of MessageType is EXTERNAL_MU the length of the Message value
 	// must be 64 bytes.
+	//
+	// When the value of MessageType is PRE_HASH , the signing algorithm must be
+	// ED25519_PH_SHA_512 and the length of the Message value must be 64 bytes. In the
+	// China Regions, ED25519_PH_SHA_512 supports only MessageType:DIGEST . RAW and
+	// PRE_HASH are not available.
 	//
 	// You can submit a message digest and omit the MessageType or specify RAW so the
 	// digest is hashed again while signing. However, this can cause verification
@@ -201,6 +213,33 @@ type SignInput struct {
 	MessageType types.MessageType
 
 	noSmithyDocumentSerde
+}
+
+func (v *SignInput) Serialize(s smithy.ShapeSerializer) {
+	s.WriteStruct(schemas.SignRequest)
+	v.SerializeMembers(s)
+	s.CloseStruct()
+}
+
+func (v *SignInput) SerializeMembers(s smithy.ShapeSerializer) {
+	if v.DryRun != nil {
+		s.WriteBool(schemas.SignRequest_DryRun, *v.DryRun)
+	}
+	if v.GrantTokens != nil {
+		serializeGrantTokenList(s, schemas.SignRequest_GrantTokens, v.GrantTokens)
+	}
+	if v.KeyId != nil {
+		s.WriteString(schemas.SignRequest_KeyId, *v.KeyId)
+	}
+	if v.Message != nil {
+		s.WriteBlob(schemas.SignRequest_Message, v.Message)
+	}
+	if v.MessageType != "" {
+		s.WriteString(schemas.SignRequest_MessageType, string(v.MessageType))
+	}
+	if v.SigningAlgorithm != "" {
+		s.WriteString(schemas.SignRequest_SigningAlgorithm, string(v.SigningAlgorithm))
+	}
 }
 
 type SignOutput struct {
@@ -237,77 +276,63 @@ type SignOutput struct {
 	noSmithyDocumentSerde
 }
 
+func (v *SignOutput) Serialize(s smithy.ShapeSerializer) {
+	s.WriteStruct(schemas.SignResponse)
+	v.SerializeMembers(s)
+	s.CloseStruct()
+}
+
+func (v *SignOutput) SerializeMembers(s smithy.ShapeSerializer) {
+	if v.KeyId != nil {
+		s.WriteString(schemas.SignResponse_KeyId, *v.KeyId)
+	}
+	if v.Signature != nil {
+		s.WriteBlob(schemas.SignResponse_Signature, v.Signature)
+	}
+	if v.SigningAlgorithm != "" {
+		s.WriteString(schemas.SignResponse_SigningAlgorithm, string(v.SigningAlgorithm))
+	}
+}
+func (v *SignOutput) Deserialize(d smithy.ShapeDeserializer) error {
+	return smithy.ReadStruct(d, schemas.SignResponse, func(s *smithy.Schema) error {
+		switch s {
+		case schemas.SignResponse_KeyId:
+			v.KeyId = new(string)
+			return d.ReadString(schemas.SignResponse_KeyId, v.KeyId)
+		case schemas.SignResponse_Signature:
+			return d.ReadBlob(schemas.SignResponse_Signature, &v.Signature)
+		case schemas.SignResponse_SigningAlgorithm:
+			var ev string
+			if err := d.ReadString(schemas.SignResponse_SigningAlgorithm, &ev); err != nil {
+				return err
+			}
+			v.SigningAlgorithm = types.SigningAlgorithmSpec(ev)
+			return nil
+		}
+		return nil
+	})
+}
 func (c *Client) addOperationSignMiddlewares(stack *middleware.Stack, options Options) (err error) {
-	if err := stack.Serialize.Add(&setOperationInputMiddleware{}, middleware.After); err != nil {
+	if err := stack.Serialize.Add(&serializeRequestMiddleware{options: &options, operationSchema: smithy.NewOperationSchema(schemas.Sign, schemas.SignRequest, schemas.SignResponse)}, middleware.After); err != nil {
 		return err
 	}
-	err = stack.Serialize.Add(&awsAwsjson11_serializeOpSign{}, middleware.After)
-	if err != nil {
+	if err := stack.Deserialize.Add(&deserializeResponseMiddleware{options: &options, operationSchema: smithy.NewOperationSchema(schemas.Sign, schemas.SignRequest, schemas.SignResponse), output: &SignOutput{}}, middleware.After); err != nil {
 		return err
-	}
-	err = stack.Deserialize.Add(&awsAwsjson11_deserializeOpSign{}, middleware.After)
-	if err != nil {
-		return err
-	}
-	if err := addProtocolFinalizerMiddlewares(stack, options, "Sign"); err != nil {
-		return fmt.Errorf("add protocol finalizers: %v", err)
 	}
 
-	if err = addlegacyEndpointContextSetter(stack, options); err != nil {
-		return err
-	}
-	if err = addSetLoggerMiddleware(stack, options); err != nil {
-		return err
-	}
-	if err = addClientRequestID(stack); err != nil {
-		return err
-	}
-	if err = addComputeContentLength(stack); err != nil {
-		return err
-	}
 	if err = addResolveEndpointMiddleware(stack, options); err != nil {
 		return err
 	}
 	if err = addComputePayloadSHA256(stack); err != nil {
 		return err
 	}
-	if err = addRetry(stack, options, c); err != nil {
-		return err
-	}
-	if err = addRawResponseToMetadata(stack); err != nil {
-		return err
-	}
-	if err = addRecordResponseTiming(stack); err != nil {
-		return err
-	}
-	if err = addSpanRetryLoop(stack, options); err != nil {
-		return err
-	}
-	if err = addClientUserAgent(stack, options); err != nil {
-		return err
-	}
-	if err = smithyhttp.AddErrorCloseResponseBodyMiddleware(stack); err != nil {
-		return err
-	}
-	if err = smithyhttp.AddCloseResponseBodyMiddleware(stack); err != nil {
-		return err
-	}
-	if err = addSetLegacyContextSigningOptionsMiddleware(stack); err != nil {
-		return err
-	}
-	if err = addUserAgentRetryMode(stack, options); err != nil {
+	if err = addRecordResponseTiming(stack, options); err != nil {
 		return err
 	}
 	if err = addCredentialSource(stack, options); err != nil {
 		return err
 	}
 	if err = addOpSignValidationMiddleware(stack); err != nil {
-		return err
-	}
-	if err = stack.Initialize.Add(newServiceMetadataMiddleware_opSign(options.Region), middleware.Before); err != nil {
-		return err
-	}
-	if err = addRecursionDetection(stack); err != nil {
 		return err
 	}
 	if err = addRequestIDRetrieverMiddleware(stack); err != nil {
@@ -322,22 +347,8 @@ func (c *Client) addOperationSignMiddlewares(stack *middleware.Stack, options Op
 	if err = addDisableHTTPSMiddleware(stack, options); err != nil {
 		return err
 	}
-	if err = addInterceptBeforeRetryLoop(stack, options); err != nil {
-		return err
-	}
-	if err = addInterceptAttempt(stack, options); err != nil {
-		return err
-	}
 	if err = addInterceptors(stack, options); err != nil {
 		return err
 	}
 	return nil
-}
-
-func newServiceMetadataMiddleware_opSign(region string) *awsmiddleware.RegisterServiceMetadata {
-	return &awsmiddleware.RegisterServiceMetadata{
-		Region:        region,
-		ServiceID:     ServiceID,
-		OperationName: "Sign",
-	}
 }
