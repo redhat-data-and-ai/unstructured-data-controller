@@ -98,6 +98,13 @@ help: ## Display this help.
 
 ##@ Development
 
+.PHONY: local-dev-setup local-dev-cleanup
+local-dev-setup: ## Set up a Kind cluster, AWS Emulator, Docling, Ollama and the sample pipeline, then run the controller.
+	bash scripts/local-dev-setup.sh
+
+local-dev-cleanup: ## Delete the cluster and local cache created by local-dev-setup.
+	bash scripts/local-dev-cleanup.sh
+
 .PHONY: manifests
 manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
 	$(CONTROLLER_GEN) rbac:roleName=manager-role crd webhook paths="./..." output:crd:artifacts:config=config/crd/bases
