@@ -1,0 +1,8 @@
+resources:
+  - redis-service.yaml
+  - redis-deployment.yaml
+  - api-service.yaml
+  - api-deployment.yaml
+  - worker.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization

@@ -172,9 +172,13 @@ type Job struct {
 	DocumentConverter string        `json:"documentConverter,omitempty"`
 	DoclingConfig     DoclingConfig `json:"doclingConfig,omitempty"`
 	TaskID            string        `json:"taskID,omitempty"`
-	Status            string        `json:"status,omitempty"`
-	CreatedOn         string        `json:"createdOn,omitempty"`
-	Attempts          int           `json:"attempts,omitempty"`
+	// AudioService is true when this task was submitted to the recording
+	// docling. Later polls stay on that client, so a document conversion
+	// does not lose its slot when the recording service changes.
+	AudioService bool   `json:"audioService,omitempty"`
+	Status       string `json:"status,omitempty"`
+	CreatedOn    string `json:"createdOn,omitempty"`
+	Attempts     int    `json:"attempts,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -445,6 +449,12 @@ type DoclingConfig struct {
 	PageRange []int `json:"page_range,omitempty"`
 	// +optional
 	MdPageBreakPlaceholder string `json:"md_page_break_placeholder,omitempty"`
+	// AsrPreset selects docling's speech model for a recording.
+	// Empty uses granite_speech_4_1_2b_plus when ControllerConfig names an
+	// audio docling service, and whisper_tiny otherwise. A document that is
+	// not audio ignores it.
+	// +optional
+	AsrPreset string `json:"asr_preset,omitempty"`
 	// Deprecated: this field is ignored; abort_on_error is always false.
 	// +optional
 	AbortOnError bool `json:"abort_on_error,omitempty"`

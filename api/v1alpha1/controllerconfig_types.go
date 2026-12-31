@@ -77,6 +77,16 @@ type ControllerConfigSpec struct {
 	DoclingServeURL             string `json:"doclingServeURL,omitempty"`
 	MaxConcurrentDoclingTasks   int    `json:"maxConcurrentDoclingTasks,omitempty"`
 	MaxConcurrentLangchainTasks int    `json:"maxConcurrentLangchainTasks,omitempty"`
+	// AudioDoclingServeURL is the docling-serve that transcribes recordings.
+	// Documents keep using DoclingServeURL. Empty sends recordings there too.
+	// +optional
+	AudioDoclingServeURL string `json:"audioDoclingServeURL,omitempty"`
+	// MaxConcurrentAudioDoclingTasks is how many recordings the controller
+	// submits at once. Match it to the audio worker's maximum replicas: each
+	// worker runs one recording, and a lower cap leaves workers idle.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxConcurrentAudioDoclingTasks *int `json:"maxConcurrentAudioDoclingTasks,omitempty"`
 	// +optional
 	DoclingHTTPTimeout *int `json:"doclingHTTPTimeout,omitempty"`
 
@@ -200,6 +210,20 @@ type GoogleDriveAccount struct {
 // DefaultSourceCrawlerFilesPerStatusUpdate is used when
 // SourceCrawlerFilesPerStatusUpdate is not set.
 const DefaultSourceCrawlerFilesPerStatusUpdate = 15
+
+// DefaultMaxConcurrentAudioDoclingTasks is the recording submit cap when
+// MaxConcurrentAudioDoclingTasks is unset. config/audio-docling scales the
+// same number of workers.
+const DefaultMaxConcurrentAudioDoclingTasks = 4
+
+// AudioDoclingTaskLimit returns how many recordings may be submitted at once.
+// A missing or non-positive value uses DefaultMaxConcurrentAudioDoclingTasks.
+func (s *ControllerConfigSpec) AudioDoclingTaskLimit() int {
+	if s.MaxConcurrentAudioDoclingTasks == nil || *s.MaxConcurrentAudioDoclingTasks < 1 {
+		return DefaultMaxConcurrentAudioDoclingTasks
+	}
+	return *s.MaxConcurrentAudioDoclingTasks
+}
 
 // SourceCrawlerFilesPerUpdate returns SourceCrawlerFilesPerStatusUpdate, or
 // DefaultSourceCrawlerFilesPerStatusUpdate when it is not set.

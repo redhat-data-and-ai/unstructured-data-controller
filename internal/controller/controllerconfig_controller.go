@@ -69,6 +69,7 @@ var modelMap = map[Model]ModelCredentials{
 
 var (
 	doclingClient             *docling.Client
+	audioDoclingClient        *docling.Client
 	langchainClient           *langchain.Client
 	embeddingModelCredentials = map[Model]ModelCredentials{}
 	vlmAPIKey                 string
@@ -89,10 +90,11 @@ var (
 
 	// What each shared client above was last built from, so a reconcile
 	// rebuilds it only when that input changes.
-	doclingClientConfig     docling.ClientConfig
-	ldapClientConfig        ldap.Config
-	cacheBuiltForGeneration int64
-	groupsReaderCredential  []byte
+	doclingClientConfig      docling.ClientConfig
+	audioDoclingClientConfig docling.ClientConfig
+	ldapClientConfig         ldap.Config
+	cacheBuiltForGeneration  int64
+	groupsReaderCredential   []byte
 )
 
 // vlmPipelineAPIKeySecretKey is the Secret entry holding the credential for
@@ -183,6 +185,7 @@ func (r *ControllerConfigReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		doclingConfig.Key = doclingKey
 	}
 	setDoclingClient(doclingConfig)
+	setAudioDoclingClient(recordingClientConfig(config.Spec, doclingConfig))
 
 	// initialize langchain client
 	setLangchainClient(int64(config.Spec.MaxConcurrentLangchainTasks))
@@ -355,6 +358,22 @@ func googleDriveMaxRetries(driveConfig *operatorv1alpha1.GoogleDriveControllerCo
 	return driveConfig.MaxRetries
 }
 
+// recordingClientConfig is the client for recordings, or a zero config when
+// they share the document service. The key is the same one: both services
+// read DOCLING_USER_KEY.
+func recordingClientConfig(spec operatorv1alpha1.ControllerConfigSpec, document docling.ClientConfig) docling.ClientConfig {
+	audioURL := strings.TrimSpace(spec.AudioDoclingServeURL)
+	if audioURL == "" {
+		return docling.ClientConfig{}
+	}
+	return docling.ClientConfig{
+		URL:                   audioURL,
+		Key:                   document.Key,
+		MaxConcurrentRequests: int64(spec.AudioDoclingTaskLimit()),
+		HTTPTimeout:           document.HTTPTimeout,
+	}
+}
+
 // setDoclingClient sets doclingClient, keeping the current one while its
 // configuration is unchanged. Tasks in flight hold slots on that client's
 // semaphore, so a new client would let docling run more than its limit.
@@ -364,6 +383,22 @@ func setDoclingClient(cfg docling.ClientConfig) {
 	}
 	doclingClientConfig = cfg
 	doclingClient = docling.NewClientFromURL(&cfg)
+}
+
+// setAudioDoclingClient sets the recording client. A zero URL clears it, and
+// recordings then use the document client. An unchanged configuration keeps
+// the client so in-flight recordings hold their semaphore slots.
+func setAudioDoclingClient(cfg docling.ClientConfig) {
+	if strings.TrimSpace(cfg.URL) == "" {
+		audioDoclingClient = nil
+		audioDoclingClientConfig = docling.ClientConfig{}
+		return
+	}
+	if audioDoclingClient != nil && cfg == audioDoclingClientConfig {
+		return
+	}
+	audioDoclingClientConfig = cfg
+	audioDoclingClient = docling.NewClientFromURL(&cfg)
 }
 
 // setLangchainClient sets langchainClient, keeping the current one while its

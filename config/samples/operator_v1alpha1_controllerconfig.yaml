@@ -8,6 +8,10 @@ metadata:
 spec:
   secretRef: operator-secret
   doclingServeURL: "http://docling-serve:5001"
+  # Recordings go here. Documents stay on doclingServeURL. Apply
+  # config/audio-docling first. The cap matches that deployment's max workers.
+  # audioDoclingServeURL: "http://audio-docling:5001"
+  # maxConcurrentAudioDoclingTasks: 4
   dataStorageBucket: "data-storage-bucket"
   dataStorageDirectory: "tmp/cache/"
   maxConcurrentDoclingTasks: 5

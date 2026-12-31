@@ -25,6 +25,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
+	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/awsclienthandler"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/logger"
 	"github.com/redhat-data-and-ai/unstructured-data-controller/pkg/unstructured"
 )
@@ -88,6 +89,14 @@ func storedObjectKey(prefix, storedPath, stageName string) (string, error) {
 		return "", fmt.Errorf("object key %q is not a plain relative path", key)
 	}
 	return path.Join(prefix, key), nil
+}
+
+func (d *destinationClient) objectExists(ctx context.Context, storedPath, stageName string) (bool, error) {
+	fullKey, err := storedObjectKey(d.prefix, storedPath, stageName)
+	if err != nil {
+		return false, err
+	}
+	return awsclienthandler.ObjectExists(ctx, d.s3Client, d.bucket, fullKey)
 }
 
 // presignStoredFile returns a short-lived URL for the crawler's stored copy of
